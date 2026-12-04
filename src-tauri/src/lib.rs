@@ -268,7 +268,9 @@ fn config_file_path() -> PathBuf {
 pub fn load_app_config() -> AppConfig {
     let p = config_file_path();
     if p.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        // 经 BOM 剥除读取：用户用记事本 / PowerShell 5.1 手改过的 settings.json 常带 UTF-8 BOM，
+        // serde_json 遇到即解析失败 → 回退默认值 → 用户随手一保存就把整对象抹回默认
+        if let Ok(raw) = commands::shared::read_text_strip_bom(&p) {
             if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
                 return cfg;
             }

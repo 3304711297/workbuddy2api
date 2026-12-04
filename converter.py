@@ -427,7 +427,7 @@ def load_app_settings(force: bool = False) -> dict:
     if not force and sig == _settings_sig and _settings_cache:
         return _settings_cache
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             _settings_cache = data
             _settings_sig = sig
@@ -522,7 +522,7 @@ def _read_all_accounts(force: bool = False) -> tuple[str, dict[str, dict]]:
     if not force and sig == _accounts_sig and _accounts_cache[1]:
         return _accounts_cache
     try:
-        cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
         active_uid = cfg.get("active_uid") or ""
         accounts = cfg.get("accounts") or {}
         if isinstance(accounts, dict):
@@ -540,7 +540,7 @@ def _set_active_account(target_uid: str) -> bool:
     if not acc_path.is_file():
         return False
     try:
-        cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
         if target_uid not in cfg.get("accounts", {}):
             return False
         cfg["active_uid"] = target_uid
@@ -558,7 +558,7 @@ def _set_active_account(target_uid: str) -> bool:
 def _is_valid_auth_json(path: Path) -> bool:
     """校验文件为合法 JSON 且包含凭据特征键（auth 或 accessToken 或 token）。"""
     try:
-        content = path.read_text(encoding="utf-8", errors="ignore").strip()
+        content = path.read_text(encoding="utf-8-sig", errors="ignore").strip()
         if content.startswith("{") and content.endswith("}"):
             data = json.loads(content)
             if isinstance(data, dict) and ("auth" in data or "accessToken" in data or "token" in data):
@@ -683,6 +683,45 @@ def _get_turing_device_token() -> Optional[str]:
 # Auth 凭据管理（读 + 自动刷新 + 回写）
 # ---------------------------------------------------------------------------
 
+def _refresh_dead_kind(data) -> str:
+    """把 refresh 失败的上游原文归成短标签，供日志与报错文案区分「死法」。
+
+    借鉴 misakano7545/workbuddy2api-panel `369526f1`（其 issue #296）：上游对「真被吊销」
+    （`invalid_grant: refresh token revoked`，平台批量清 session，重登即恢复）与「网关层直接回 HTML 页」
+    （边缘拦截，RT 可能还活着）共用同一个 12153 信封，运维动作正好相反，只有原文能分开。
+    标签只进文案与日志，不进状态机、不改任何惩罚逻辑。
+    """
+    if isinstance(data, str):
+        text = data.lower()
+    else:
+        try:
+            text = json.dumps(data, ensure_ascii=False).lower()
+        except (TypeError, ValueError):
+            text = str(data).lower()
+    for needle, kind in (
+        ("revoked", "revoked"),
+        ("expired", "expired"),
+        ("invalid_grant", "invalid_grant"),
+        ("12153", "12153"),
+        ("<html", "gateway_html"),
+    ):
+        if needle in text:
+            return kind
+    return "non_json" if isinstance(data, str) else "unknown"
+
+
+def _refresh_failure_detail(status: int, data) -> str:
+    """refresh 失败的可行动文案：HTTP 状态 + 死法标签 + 上游原文（两处刷新路径共用）。
+
+    非字典（网关回的 HTML 页、JSON 数组）不能直接 `.get`——旧实现会 AttributeError，
+    文案里什么都看不出来。原文截断，避免把整页 HTML 写进日志。
+    """
+    if isinstance(data, dict):
+        return f"HTTP {status}，code={data.get('code')}，kind={_refresh_dead_kind(data)}：{data.get('msg', data)}"
+    shape = "非 JSON 响应" if isinstance(data, str) else "响应不是 JSON 对象"
+    return f"HTTP {status}，kind={_refresh_dead_kind(data)}（{shape}）：{_truncate(_sanitize_log_text(str(data)), 120)}"
+
+
 class CredentialManager:
     """从 auth 文件或 accounts.json 读取凭据；token 临近过期时自动刷新并回写。"""
 
@@ -704,7 +743,7 @@ class CredentialManager:
         try:
             acc_path = _accounts_file()
             if acc_path.is_file():
-                cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+                cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
                 _, session = _load_active_session(cfg)
                 if session and isinstance(session, dict):
                     return session
@@ -715,7 +754,7 @@ class CredentialManager:
             raise RuntimeError(
                 "无可用凭据：accounts.json 缺少有效活跃会话，且未找到 legacy .info 文件"
             )
-        with open(self.path, "r", encoding="utf-8") as f:
+        with open(self.path, "r", encoding="utf-8-sig") as f:
             return _decrypt_session_at_rest(json.load(f))
 
     def _load_if_stale(self):
@@ -780,7 +819,7 @@ class CredentialManager:
         acc_path = _accounts_file()
         if acc_path.is_file():
             try:
-                cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+                cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
                 accounts = cfg.get("accounts") or {}
                 active_uid = cfg.get("active_uid")
                 current_active = active_uid
@@ -833,11 +872,15 @@ class CredentialManager:
         try:
             with httpx.Client(timeout=15) as c:
                 r = c.post(url, headers=headers, json={})
-            data = r.json()
         except Exception as e:
             raise RuntimeError(f"刷新 token 网络失败：{e}")
-        if data.get("code") != 0 or not data.get("data"):
-            raise RuntimeError(f"刷新 token 失败：{data.get('msg', data)}")
+        try:
+            data = r.json()
+        except ValueError:
+            # 网关/边缘层直接回 HTML 页不是「网络失败」：分开报，否则运维会去查网络而不是查账号
+            data = r.text or ""
+        if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
+            raise RuntimeError(f"刷新 token 失败（{_refresh_failure_detail(r.status_code, data)}）")
         new_auth = data["data"]
         # 继承部分字段
         new_auth["domain"] = new_auth.get("domain") or auth.get("domain")
@@ -963,12 +1006,16 @@ class CredentialManager:
             try:
                 with httpx.Client(timeout=15) as c:
                     r = c.post(url, headers=headers, json={})
-                data = r.json()
             except Exception as e:
                 _log(f"刷新账号 {uid[:8]}... 异常: {e}")
                 return
-            if data.get("code") != 0 or not data.get("data"):
-                _log(f"刷新账号 {uid[:8]}... 响应异常: {data.get('msg', data)}")
+            try:
+                data = r.json()
+            except ValueError:
+                # 网关/边缘层直接回 HTML 页不是「异常」：与 _refresh 同口径带死法标签，便于分辨吊销与拦截
+                data = r.text or ""
+            if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
+                _log(f"刷新账号 {uid[:8]}... 响应异常（{_refresh_failure_detail(r.status_code, data)}）")
                 return
             new_auth = data["data"]
             new_auth["domain"] = new_auth.get("domain") or auth.get("domain")
@@ -981,7 +1028,7 @@ class CredentialManager:
             acc_path = _accounts_file()
             if acc_path.is_file():
                 try:
-                    cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+                    cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
                     if uid in cfg.get("accounts", {}):
                         cfg["accounts"][uid]["auth"] = new_auth
                         tmp_acc = acc_path.with_suffix(acc_path.suffix + ".tmp")
@@ -1041,7 +1088,7 @@ def _load_model_settings(force: bool = False) -> dict:
     if not force and sig == _model_settings_sig and _model_settings_cache:
         return _model_settings_cache
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             _model_settings_cache = data
             _model_settings_sig = sig
@@ -1079,7 +1126,7 @@ def _load_availability(force: bool = False) -> dict:
     if not force and sig == _availability_sig:
         return _availability_cache
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             _availability_cache = data
             _availability_sig = sig
@@ -1188,7 +1235,7 @@ def _active_uid() -> str:
     if not acc_path.is_file():
         return ""
     try:
-        cfg = json.loads(acc_path.read_text(encoding="utf-8"))
+        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
         return str(cfg.get("active_uid") or "").strip()
     except Exception:
         return ""
@@ -1338,7 +1385,7 @@ async def _fetch_remote_models(*, transport=None) -> list[str]:
         try:
             path = _accounts_file()
             if path.is_file():
-                cfg = json.loads(path.read_text(encoding="utf-8"))
+                cfg = json.loads(path.read_text(encoding="utf-8-sig"))
                 uid, session = _load_active_session(cfg)
                 auth = session.get("auth") or {}
                 token = auth.get("accessToken") or ""
@@ -2707,7 +2754,7 @@ async def api_usage_summary(
             path = _accounts_file()
             if not path.is_file():
                 return {"error": f"accounts.json 不存在: {path}"}
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
             uid, session = _load_active_session(cfg)
         except json.JSONDecodeError as e:
             return {"error": f"accounts.json 解析失败: {e}"}
@@ -3822,6 +3869,32 @@ def _release_probe(uid: str, model: str) -> None:
         _PROBE_INFLIGHT.discard((uid, model))
 
 
+# 全池冷却（单飞探针在途）时给后来者的 Retry-After（秒）。
+# 固定短值：账号没有故障，只是要等探针那一次上游往返的结果；不能按冷却剩余时间给
+# （6004 冷却动辄几分钟，会让客户端白等）。取值对齐 misakano7545/workbuddy2api-panel b5f33e82
+# 的 poolBusyRetryAfterSec（上游实测：把「忙」报成 503 让下游 3 小时重试 660 次 vs 网关只拒 38 次）。
+_ALL_COOLDOWN_RETRY_AFTER_SEC = 5
+
+
+def _all_cooldown_response(protocol: str, model_name: str) -> JSONResponse:
+    """全池冷却（探针在途）的 429 + Retry-After 响应，按协议成形（openai / anthropic）。
+
+    借鉴 misakano7545/workbuddy2api-panel `b5f33e82`（pool_busy）与 `4f4cd0bf` 的 429 出口：
+    把「忙 / 冷却」报成 503「服务不可用」，标准客户端会按服务端故障重试，重试又把探针窗口
+    压满，正反馈。429 是标准的「过载，稍后重试」语义，客户端会照 Retry-After 退避。
+    必须用 JSONResponse 而不是 HTTPException(detail=...)：后者会被 FastAPI 包成
+    {"detail": {"error": ...}}，OpenAI SDK 读不到 error 字段。
+    与 11140 连坐暂停的 503（`RestrictionHoldMiddleware`，「停手、别重试」）语义不同，不得合并。
+    """
+    message = f"模型 {model_name} 所有账号均处于冷却中，正在执行单飞探测自愈，请稍后重试"
+    headers = {"Retry-After": str(_ALL_COOLDOWN_RETRY_AFTER_SEC)}
+    if protocol == "anthropic":
+        content = {"type": "error", "error": {"type": "rate_limit_error", "message": message}}
+    else:
+        content = {"error": {"message": message, "type": "rate_limit_error", "code": "all_accounts_cooldown"}}
+    return JSONResponse(status_code=429, content=content, headers=headers)
+
+
 def _clear_account_cooldown(uid: str, model: str, req_start_ms: float | None = None) -> None:
     with _RATE_LIMIT_LOCK:
         entry = _ACCOUNT_COOLDOWNS.get((uid, model))
@@ -4689,16 +4762,7 @@ async def chat_completions(request: Request,
         _select_account_sync, rotator, cred, model_name, override_uid, override_strat
     )
     if not headers:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "error": {
-                    "message": f"模型 {model_name} 所有账号均处于冷却中，正在执行单飞探测自愈，请稍后重试",
-                    "type": "server_error",
-                    "code": "all_accounts_cooldown",
-                }
-            },
-        )
+        return _all_cooldown_response("openai", model_name)
     active_hdr = {"X-WorkBuddy-Active-Account": uid} if uid else {}
     url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
     t0 = time.time()
@@ -5000,16 +5064,7 @@ async def anthropic_messages(
         _select_account_sync, rotator, cred, model_name, override_uid, override_strat
     )
     if not headers:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": f"模型 {model_name} 所有账号均处于冷却中，正在执行单飞探测自愈，请稍后重试",
-                },
-            },
-        )
+        return _all_cooldown_response("anthropic", model_name)
     active_hdr = {"X-WorkBuddy-Active-Account": uid} if uid else {}
     url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
     t0 = time.time()
@@ -5282,16 +5337,7 @@ async def openai_responses(
         _select_account_sync, rotator, cred, model_name, override_uid, override_strat
     )
     if not headers:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "error": {
-                    "message": f"模型 {model_name} 所有账号均处于冷却中，正在执行单飞探测自愈，请稍后重试",
-                    "type": "server_error",
-                    "code": "all_accounts_cooldown",
-                }
-            },
-        )
+        return _all_cooldown_response("openai", model_name)
     active_hdr = {"X-WorkBuddy-Active-Account": uid} if uid else {}
 
     url = _upstream_url(UPSTREAM_CHAT_PATH, headers)

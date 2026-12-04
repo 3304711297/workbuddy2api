@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::shared::{local_app_dir, load_accounts_state};
+use super::shared::{load_accounts_state, local_app_dir, read_text_strip_bom};
 
 // ---------------------------------------------------------------------------
 // 积分与模型数据模型
@@ -231,7 +231,7 @@ fn model_settings_db_path() -> PathBuf {
 pub fn load_model_settings() -> HashMap<String, serde_json::Value> {
     let p = model_settings_db_path();
     if p.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        if let Ok(raw) = read_text_strip_bom(&p) {
             if let Ok(m) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&raw) {
                 return m;
             }
@@ -277,7 +277,7 @@ fn load_unavailable_models(active_uid: &str) -> std::collections::HashSet<String
     if !p.exists() {
         return unavailable;
     }
-    let raw = match std::fs::read_to_string(&p) {
+    let raw = match read_text_strip_bom(&p) {
         Ok(r) => r,
         Err(_) => return unavailable,
     };

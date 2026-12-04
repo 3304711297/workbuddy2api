@@ -18,10 +18,10 @@ Tauri v2 桌面应用 + Python 反代内核。
 ## 2. 改完怎么验证（缺一不可）
 
 ```bash
-./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：868 passed 为当前基线 (含长思考超时、防惊群与「安装包内置运行时」契约)
+./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：901 passed 为当前基线 (含长思考超时、防惊群、BOM 配置读取、全池冷却 429 与「安装包内置运行时」契约)
 ./.venv/Scripts/python.exe tests/run_isolated_tests.py   # 同上，但在「禁真实 DNS/socket + 用户目录指向临时目录 + 清空 WORKBUDDY* 环境变量」下再跑一遍
 npm test                                          # 前端：272 passed（node --test）
-cd src-tauri && cargo test --quiet                # Rust：130 passed
+cd src-tauri && cargo test --quiet                # Rust：131 passed
 ```
 
 ⚠️ **裸 `python -m pytest` 会失败**（`No module named pytest`）——`python` 命中的是
@@ -807,6 +807,8 @@ workbuddy2api.exe (GUI)
   `commands::auth::tests::auth_poll_persists_absolute_expiry_for_relative_token_ttl`、
   `refresh_uses_new_relative_ttl_instead_of_stale_absolute_expiry` 与接线断言。
 
+  ⚠️ **refresh 失败文案必须带「死法标签」（2026-12-04 吸收 misakano7545 `369526f1`）**：上游对「真被吊销」（`invalid_grant: refresh token revoked`，平台批量清 session，重登即恢复）与「网关层直接回 HTML 页」（边缘拦截，RT 可能还活着）共用同一个 12153 信封，运维动作相反。旧实现把 `r.json()` 失败也抓成「刷新 token 网络失败」——边缘拦截被报成网络故障。两处刷新路径（`CredentialManager._refresh` / `_refresh_session_tokens`）统一经 `_refresh_failure_detail(status, data)`：网络异常 → 「网络失败」；非 JSON 响应 → 「非 JSON 响应 / kind=gateway_html」+ HTTP 状态；JSON 失败 → `code=` + `kind=`（revoked / expired / invalid_grant / 12153 / unknown）+ 原文。**标签只进文案与日志，不进状态机、不改惩罚逻辑**；非字典响应不得直接 `.get`（旧实现会 AttributeError）。契约锁定：`tests/test_refresh_failure_dead_kind.py`。
+
   ⚠️ **上游出口按账号区域路由（2026-11-07 吸收 Leexunhuan743 fork `637c9d6d`）**：
   国际版账号（`realm=global` 或 `domain` 属于 `workbuddy.ai` / `codebuddy.ai` 家族）
   必须走 `https://www.workbuddy.ai`；国内账号继续 `copilot.tencent.com`。
@@ -878,4 +880,7 @@ workbuddy2api.exe (GUI)
      - 内部冷却判断优先由 `time.monotonic()` 驱动，免疫系统时间跳变；
      - `DeferredHeaderStreamingResponse` 挂起首包确认，确保流式 failover 场景下响应头准确同步最终生效的 `X-WorkBuddy-Active-Account`；
      - 严格保持既有 `/api/rate_limit` 三态契约不变。契约锁定：`tests/test_header_override_and_cooldown_probe.py`（16 条单测）。
+    - **全池冷却的后来者回 429 + Retry-After(5s)，不是 503**（2026-12-04 吸收 misakano7545 `b5f33e82`/`4f4cd0bf`）：账号没有故障，只是在等单飞探针那一次上游往返；503 会让标准客户端按「服务端故障」重试，重试又把探针窗口压满（上游实测 3 小时 660 次重试 vs 38 次拒绝）。统一走 `_all_cooldown_response(protocol, model)`：OpenAI 形状 `{"error":{"type":"rate_limit_error","code":"all_accounts_cooldown"}}`（必须 JSONResponse——`HTTPException(detail=...)` 会被 FastAPI 包成 `{"detail": ...}`，SDK 读不到 error），Anthropic 形状 `rate_limit_error`；该响应**不写 usage**（否则 `err429_today` 会把本地冷却算成上游 6004）。`_ALL_COOLDOWN_RETRY_AFTER_SEC` 取固定短值，不得改成冷却剩余时间；11140 连坐暂停的 503（`RestrictionHoldMiddleware`，「停手、别重试」）语义不同，不得合并。契约锁定：`tests/test_all_cooldown_429_retry_after.py`。
+
+- **配置读取边界剥 BOM（2026-12-04 吸收 misakano7545 `ede60451`，改动必读）**：Windows 记事本「UTF-8 带 BOM」另存、PowerShell 5.1 `Set-Content -Encoding UTF8` / `Out-File` 手改过的 settings.json / accounts.json / model_settings.json / model_availability.json / legacy .info 以 `\ufeff` 开头，`json.loads` 与 `serde_json::from_str` 都直接失败——而本仓所有读取点失败后都是**静默回退默认值**（比上游的 Fatalf 更隐蔽）：settings.json 回退默认后用户随手一保存即整对象抹掉 port / api_key / 调度策略，accounts.json 回退空表 = 「没有账号」。规则：**Python 侧读用户可手改的 JSON 一律 `encoding="utf-8-sig"`**（无 BOM 文件行为不变；写回仍是 `utf-8` 无 BOM，等于顺手剥净），**Rust 侧一律经 `shared::read_text_strip_bom()`**（`load_app_config` / `load_accounts_state` / `load_model_settings` / `load_unavailable_models`；`update.rs` 状态文件的同款兜底属历史遗留，不合并）。新增读取点必须照此办理；JSONL 日志（usage / snapshots）由本程序自己写，不需要。契约锁定：`tests/test_bom_tolerant_config_reads.py` + `shared.rs::strips_leading_bom_and_leaves_bomless_text_untouched`。
 

@@ -156,7 +156,7 @@ fn desktop_auth_info_path() -> PathBuf {
 pub(super) fn load_accounts_state() -> AccountsState {
     let p = accounts_db_path();
     if p.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        if let Ok(raw) = read_text_strip_bom(&p) {
             if let Ok(st) = serde_json::from_str::<AccountsState>(&raw) {
                 return st;
             }
@@ -171,7 +171,7 @@ pub(super) fn load_accounts_state() -> AccountsState {
 
     let desktop_info = desktop_auth_info_path();
     if desktop_info.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&desktop_info) {
+        if let Ok(raw) = read_text_strip_bom(&desktop_info) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(uid) = val.pointer("/account/uid").and_then(|v| v.as_str()) {
                     let uid_str = uid.to_string();
@@ -241,9 +241,60 @@ pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
     Ok(())
 }
 
+/// 读取文本文件并剥掉**一个**前导 UTF-8 BOM（`EF BB BF` → `\u{feff}`）。
+///
+/// Windows 记事本「UTF-8 带 BOM」另存、Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` /
+/// `Out-File`（默认带 BOM）手改过的 JSON 以 `\u{feff}` 开头，`serde_json::from_str` 直接失败——
+/// 而本仓各读取点失败后都是**静默回退默认值**：settings.json 回退 `AppConfig::default()`
+/// （界面显示默认值，用户随手一保存就把 port / api_key / 调度策略整对象抹回默认），
+/// accounts.json 回退空表（=「没有账号」）。用户手改得到的文件统一在读取边界剥 BOM
+/// （借鉴 misakano7545/workbuddy2api-panel `ede60451` 的 safefile.stripBOM）。
+/// `update.rs` 的更新状态文件读取有自己的同款兜底（历史原因，不在此合并）。
+pub(crate) fn read_text_strip_bom(path: &Path) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    Ok(match raw.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => raw,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_leading_bom_and_leaves_bomless_text_untouched() {
+        let dir = std::env::temp_dir().join(format!("wb2a_bom_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let with_bom = dir.join("with_bom.json");
+        std::fs::write(&with_bom, "\u{feff}{\"port\":9000}").unwrap();
+        let stripped = read_text_strip_bom(&with_bom).unwrap();
+        assert_eq!(stripped, "{\"port\":9000}", "必须剥掉前导 BOM");
+        // 剥掉后 serde_json 必须能解析（这正是 helper 存在的理由）
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stripped).unwrap()["port"],
+            9000
+        );
+
+        // 对照组：不剥 BOM 时 serde_json 确实失败（否则上面的断言等于没验证）
+        let raw = std::fs::read_to_string(&with_bom).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&raw).is_err());
+
+        let plain = dir.join("plain.json");
+        std::fs::write(&plain, "{\"port\":8787}").unwrap();
+        assert_eq!(read_text_strip_bom(&plain).unwrap(), "{\"port\":8787}", "无 BOM 文件原样返回");
+
+        // 只剥一个：正文里出现的 U+FEFF（零宽不换行空格）不属于 BOM，不得被误删
+        let inner = dir.join("inner.json");
+        std::fs::write(&inner, "{\"s\":\"a\u{feff}b\"}").unwrap();
+        assert_eq!(read_text_strip_bom(&inner).unwrap(), "{\"s\":\"a\u{feff}b\"}");
+
+        // 文件不存在：原样透传 io::Error，调用方的 `if let Ok` 回退逻辑不变
+        assert!(read_text_strip_bom(&dir.join("missing.json")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn upstream_base_follows_realm_then_domain() {
