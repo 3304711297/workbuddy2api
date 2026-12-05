@@ -304,16 +304,121 @@ fn client(use_env_proxy: bool) -> Result<reqwest::Client, String> {
     builder.build().map_err(|e| e.to_string())
 }
 
+fn pick_github_token_env(github_token: Option<&str>, gh_token: Option<&str>) -> Option<String> {
+    [github_token, gh_token]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_git_credential_password(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let val = line.trim_end_matches('\r').strip_prefix("password=")?;
+        let trimmed = val.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn apply_no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn read_gh_cli_token() -> Option<String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["auth", "token"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    apply_no_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+fn read_git_credential_token() -> Option<String> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    apply_no_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"protocol=https\nhost=github.com\n\n");
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_git_credential_password(&stdout)
+}
+
+/// 自动探测本机 GitHub Token（环境变量 -> `gh auth token` -> `git credential fill`），
+/// 避免未认证请求受限于出口 IP 60 次/小时配额而在公共代理下触发 403 限流。
+fn resolve_github_token() -> Option<String> {
+    let env_gh = std::env::var("GITHUB_TOKEN").ok();
+    let env_cli = std::env::var("GH_TOKEN").ok();
+    pick_github_token_env(env_gh.as_deref(), env_cli.as_deref())
+        .or_else(read_gh_cli_token)
+        .or_else(read_git_credential_token)
+}
+
+fn build_github_request(
+    c: &reqwest::Client,
+    url: &str,
+    accept: Option<&str>,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = c
+        .get(url)
+        .header("Accept", accept.unwrap_or("application/vnd.github+json"));
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    req
+}
+
 async fn fetch_github(url: &str, accept: Option<&str>) -> Result<reqwest::Response, String> {
+    let token = tokio::task::spawn_blocking(resolve_github_token)
+        .await
+        .ok()
+        .flatten();
     let mut last_err = String::new();
     // 先走标准环境代理（HTTP_PROXY/HTTPS_PROXY），失败再强制直连：
     // 国内直连 api.github.com 常不稳，而代理未开时直连反而可用，两条都试过才算失败。
     for use_env_proxy in [true, false] {
-        let req = client(use_env_proxy)?
-            .get(url)
-            .header("Accept", accept.unwrap_or("application/vnd.github+json"));
+        let c = client(use_env_proxy)?;
+        let req = build_github_request(&c, url, accept, token.as_deref());
         match req.send().await {
             Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp)
+                if token.is_some()
+                    && resp.status() == reqwest::StatusCode::UNAUTHORIZED =>
+            {
+                // 本机缓存了失效/过期 token 时回退匿名请求，避免挡死检查更新
+                match build_github_request(&c, url, accept, None).send().await {
+                    Ok(anon_resp) if anon_resp.status().is_success() => return Ok(anon_resp),
+                    Ok(anon_resp) => last_err = format!("HTTP {}", anon_resp.status()),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
             Ok(resp) => last_err = format!("HTTP {}", resp.status()),
             Err(e) => last_err = e.to_string(),
         }
@@ -1733,6 +1838,65 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    // ── GitHub Token 自动探测（避免匿名 IP 60 次/小时触发 403 限流）──────────
+
+    #[test]
+    fn parse_git_credential_password_extracts_nonempty_password() {
+        let stdout = "protocol=https\r\nhost=github.com\r\nusername=3304711297\r\npassword=gho_test_token_123\r\n\r\n";
+        assert_eq!(
+            parse_git_credential_password(stdout).as_deref(),
+            Some("gho_test_token_123")
+        );
+        assert_eq!(
+            parse_git_credential_password("protocol=https\nhost=github.com\npassword=\n"),
+            None
+        );
+        assert_eq!(
+            parse_git_credential_password("protocol=https\nhost=github.com\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn read_github_token_from_env_prefers_github_token_then_gh_token() {
+        assert_eq!(
+            pick_github_token_env(Some("  ghp_primary "), Some("ghp_fallback")).as_deref(),
+            Some("ghp_primary")
+        );
+        assert_eq!(
+            pick_github_token_env(Some("   "), Some("gho_fallback")).as_deref(),
+            Some("gho_fallback")
+        );
+        assert_eq!(pick_github_token_env(None, Some("")), None);
+        assert_eq!(pick_github_token_env(None, None), None);
+    }
+
+    #[test]
+    fn build_github_request_attaches_bearer_token_only_when_present() {
+        let c = client(false).unwrap();
+        let req_with = build_github_request(&c, "https://api.github.com/test", None, Some("ghp_abc"))
+            .build()
+            .unwrap();
+        assert_eq!(
+            req_with.headers().get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer ghp_abc")
+        );
+        assert_eq!(
+            req_with.headers().get("accept").and_then(|v| v.to_str().ok()),
+            Some("application/vnd.github+json")
+        );
+
+        let req_without =
+            build_github_request(&c, "https://api.github.com/test", Some("application/vnd.github.sha"), None)
+                .build()
+                .unwrap();
+        assert!(req_without.headers().get("authorization").is_none());
+        assert_eq!(
+            req_without.headers().get("accept").and_then(|v| v.to_str().ok()),
+            Some("application/vnd.github.sha")
+        );
     }
 
 }
