@@ -115,6 +115,10 @@ _ATTRIBUTION_HEADER_PREFIX = "x-anthropic-billing-header:"
 # 来源：xiaofan6ya/wb2api@74ec84e5（MIT），2026-10-27 实测记录。
 _DSH_AT_PATH_FINGERPRINT = "Tokens prefixed with @ are paths the user explicitly referenced."
 _DSH_AT_PATH_NEUTRAL = "Paths that begin with @ were pointed at by the user."
+# TraeCode（Trae）自述首句指纹（2026-11-24 上游 CN 号池二分实测 400/11128）：
+# 只删掉 "in TraeCode" 这一段渠道指纹，其余指令正文原样保留。
+_TRAECODE_IDENTITY_RE = re.compile(r"(?i)You are an interactive agent in\s+TraeCode\b")
+_TRAECODE_IDENTITY_NEUTRAL = "You are an interactive agent"
 
 
 def _rewrite_known_fingerprints(text: str) -> str:
@@ -124,6 +128,7 @@ def _rewrite_known_fingerprints(text: str) -> str:
     text = text.replace(_CLAUDE_CODE_IDENTITY, _NEUTRAL_CLI_IDENTITY)
     text = text.replace(_CLAUDE_CODE_IDENTITY_PREFIX, _NEUTRAL_CLI_IDENTITY)
     text = text.replace(_DSH_AT_PATH_FINGERPRINT, _DSH_AT_PATH_NEUTRAL)
+    text = _TRAECODE_IDENTITY_RE.sub(_TRAECODE_IDENTITY_NEUTRAL, text)
     text = text.replace(_MAIN_BRANCH_FINGERPRINT, "Main branch:")
     text = text.replace(_MAIN_BRANCH_FINGERPRINT_NO_COLON, "Main branch")
 

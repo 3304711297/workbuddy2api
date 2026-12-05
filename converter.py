@@ -1792,6 +1792,133 @@ PASSTHROUGH_BODY_KEYS = {
     "service_tier", "thinking",
 }
 
+# 工具 Schema 关键字类型纠偏（借鉴 niyouqianma/workbuddy2api-hub `140bbd52`）：
+# 同一上游 copilot.tencent.com 的 Go 校验器对错误类型的 JSON Schema 关键字直接返回 400 / 11129；
+# 只做纯类型纠偏与递归清理（不改写已合规的 Schema，不修改入参对象）。
+_SCHEMA_NUMERIC_KEYS = (
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "multipleOf", "minLength", "maxLength", "minItems", "maxItems",
+    "minProperties", "maxProperties",
+)
+_SCHEMA_BOOLEAN_KEYS = ("uniqueItems", "deprecated", "readOnly", "writeOnly")
+_SCHEMA_STRING_KEYS = ("description", "title", "format", "pattern")
+
+
+def _coerce_schema_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except (TypeError, ValueError):
+            return None
+        return int(num) if num.is_integer() else num
+    return None
+
+
+def _coerce_schema_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "false"):
+            return low == "true"
+    return None
+
+
+def _harden_schema_keywords(schema: Any) -> Any:
+    """递归纠偏 JSON Schema 关键字类型并清理无效值，返回新字典（不修改入参）。"""
+    if not isinstance(schema, dict):
+        return schema
+    s = dict(schema)
+
+    if isinstance(s.get("properties"), dict):
+        s["properties"] = {
+            k: _harden_schema_keywords(v) if isinstance(v, dict) else v
+            for k, v in s["properties"].items()
+        }
+    for def_key in ("$defs", "definitions"):
+        if isinstance(s.get(def_key), dict):
+            s[def_key] = {
+                k: _harden_schema_keywords(v) if isinstance(v, dict) else v
+                for k, v in s[def_key].items()
+            }
+    if isinstance(s.get("items"), dict):
+        s["items"] = _harden_schema_keywords(s["items"])
+    elif isinstance(s.get("items"), list):
+        s["items"] = [_harden_schema_keywords(v) if isinstance(v, dict) else v for v in s["items"]]
+    for comb in ("anyOf", "oneOf", "allOf"):
+        if isinstance(s.get(comb), list):
+            s[comb] = [_harden_schema_keywords(v) if isinstance(v, dict) else v for v in s[comb]]
+
+    for key in _SCHEMA_NUMERIC_KEYS:
+        if key in s:
+            num = _coerce_schema_number(s[key])
+            if num is None:
+                s.pop(key, None)
+            else:
+                s[key] = num
+    for key in _SCHEMA_BOOLEAN_KEYS:
+        if key in s:
+            flag = _coerce_schema_bool(s[key])
+            if flag is None:
+                s.pop(key, None)
+            else:
+                s[key] = flag
+    for key in _SCHEMA_STRING_KEYS:
+        if key in s:
+            val = s[key]
+            if val is None:
+                s.pop(key, None)
+            elif not isinstance(val, str):
+                s[key] = str(val)
+
+    if "additionalProperties" in s:
+        extra = s["additionalProperties"]
+        if isinstance(extra, dict):
+            s["additionalProperties"] = _harden_schema_keywords(extra)
+        else:
+            flag = _coerce_schema_bool(extra)
+            if flag is None:
+                s.pop("additionalProperties", None)
+            else:
+                s["additionalProperties"] = flag
+
+    for list_key in ("enum", "examples"):
+        if list_key in s and not isinstance(s[list_key], list):
+            s.pop(list_key, None)
+
+    for k in [k for k, v in s.items() if v is None]:
+        s.pop(k, None)
+    return s
+
+
+def _harden_tools_schema(tools: Any) -> Any:
+    """对 tools 列表逐项做 Schema 关键字类型纠偏（不修改入参）。"""
+    if not isinstance(tools, list):
+        return tools
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            out.append(t)
+            continue
+        t_copy = dict(t)
+        fn = t_copy.get("function")
+        if isinstance(fn, dict):
+            fn_copy = dict(fn)
+            if "description" in fn_copy:
+                if fn_copy["description"] is None:
+                    fn_copy.pop("description", None)
+                elif not isinstance(fn_copy["description"], str):
+                    fn_copy["description"] = str(fn_copy["description"])
+            if isinstance(fn_copy.get("parameters"), dict):
+                fn_copy["parameters"] = _harden_schema_keywords(fn_copy["parameters"])
+            t_copy["function"] = fn_copy
+        out.append(t_copy)
+    return out
+
 # ---------------------------------------------------------------------------
 # FastAPI 应用
 # ---------------------------------------------------------------------------
@@ -4685,6 +4812,8 @@ async def chat_completions(request: Request,
     # 构造后端 body：只透传已知的合法字段
     client_wants_stream = bool(payload.get("stream"))
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
+    if body.get("tools"):
+        body["tools"] = _harden_tools_schema(body["tools"])
     body["model"] = _normalize_model_name(body.get("model"))
     if "messages" in body:
         body["messages"] = await _inline_remote_images(body["messages"])
@@ -5001,6 +5130,8 @@ async def anthropic_messages(
     mapped_model = MODEL_MAP.get(model_name, model_name)
 
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
+    if body.get("tools"):
+        body["tools"] = _harden_tools_schema(body["tools"])
     body["model"] = _normalize_model_name(body.get("model"))
     if "messages" in body:
         body["messages"] = await _inline_remote_images(body["messages"])
@@ -5304,6 +5435,8 @@ async def openai_responses(
 
     client_wants_stream = bool(raw_body.get("stream", True))
     body = {k: chat_payload[k] for k in PASSTHROUGH_BODY_KEYS if k in chat_payload}
+    if body.get("tools"):
+        body["tools"] = _harden_tools_schema(body["tools"])
     body["model"] = _normalize_model_name(body.get("model"))
     if "messages" in body:
         body["messages"] = await _inline_remote_images(body["messages"])
