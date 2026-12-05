@@ -6502,6 +6502,26 @@ class _SseLineBuffer:
         return [line]
 
 
+def _usage_requested(body: dict) -> bool:
+    """判断发往上游的请求是否要求下发末帧 usage（缺省为 True，仅显式 include_usage=False 时为 False）。"""
+    if not isinstance(body, dict):
+        return True
+    opts = body.get("stream_options")
+    if not isinstance(opts, dict) or opts.get("include_usage") is None:
+        return True
+    return bool(opts.get("include_usage"))
+
+
+def _has_usage_payload(usage: dict | None) -> bool:
+    """末帧 usage 是否包含任意有效 token 读数（防空字典 `{}` 误判为已收到 usage）。"""
+    if not isinstance(usage, dict) or not usage:
+        return False
+    return any(
+        _usage_int(usage.get(k)) is not None
+        for k in ("total_tokens", "prompt_tokens", "completion_tokens")
+    )
+
+
 async def _stream_upstream(url: str, headers: dict, body: dict,
                            model_name: str = "?", t0: float = 0.0, rid: str = "",
                            rotator: Optional[Any] = None, uid: str = "",
@@ -6527,7 +6547,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
 
     def _feed_and_coalesce(chunk: bytes):
         """字节 chunk → 行缓冲 → 单趟事件解析/统计/清洗 → reasoning 合并 → (转发事件列表)。"""
-        nonlocal buf, finish_reason, saw_filter, ttft_ms, attempt_saw_progress, saw_done
+        nonlocal buf, finish_reason, saw_filter, ttft_ms, attempt_saw_progress, saw_done, saw_tool_calls
         for line in line_buf.feed(chunk):
             buf += line + b"\n"
         # buf 现在累积了完整行；按空行切完整 SSE 事件
@@ -6595,6 +6615,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                         if nm:
                             tool_names.append(nm)
                     if delta.get("tool_calls"):
+                        saw_tool_calls = True
                         attempt_saw_progress = True
                     if not attempt_saw_progress and _progress_reached():
                         attempt_saw_progress = True
@@ -6635,6 +6656,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
     attempt_content: list[str] = []    # 本轮累积正文，供长度阈值与空拒答判定复用
     total_events = 0                   # 本轮收到的成帧事件总数（空流哨兵用）
     saw_done = False                   # 本轮是否收到上游 [DONE] 终止标记（截断哨兵用）
+    saw_tool_calls = False             # 本轮是否收到过 tool_calls 分片（缺失末帧 usage 观测用）
 
     def _progress_reached() -> bool:
         """本轮是否已出现可放行客户端的实质推进。
@@ -6676,7 +6698,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
 
     def _reset_attempt_state() -> None:
         """丢弃本轮的缓冲与统计，为新一次尝试腾出干净状态。"""
-        nonlocal buf, finish_reason, ttft_ms, err_msg, attempt_saw_progress, saw_filter, total_events, saw_done, line_buf
+        nonlocal buf, finish_reason, ttft_ms, err_msg, attempt_saw_progress, saw_filter, total_events, saw_done, saw_tool_calls, line_buf
         pending_events.clear()
         attempt_content.clear()
         tool_names.clear()
@@ -6689,6 +6711,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
         attempt_saw_progress = False
         total_events = 0
         saw_done = False
+        saw_tool_calls = False
         # saw_filter 是「本次尝试」的观测：跨尝试残留会污染最终日志标签
         # （重试成功仍显示「内容审核拦截」），必须一并清除。
         saw_filter = False
@@ -6891,10 +6914,19 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
              + (f" | tool_calls={tool_names}" if tool_names else "")
              + f" | tokens={usage.get('total_tokens', '?')}")
         _log_payload(f"{prefix}── RESPONSE RAW SSE ──\n{b''.join(raw_parts).decode('utf-8','replace')}")
-        _record_usage_once(actual_model, ok=(err_msg is None), t0=t0,
+        # 工具调用流缺末帧 usage 观测（借鉴 misakano7545 b749db66）：
+        # 客户端拿到半截 tool_calls 参数只能拒跑，状态码与已发字节不动、不惩罚账号，
+        # 只把用量记录收敛为异常，让面板能看见真实发生率。
+        record_ok = (err_msg is None)
+        record_err = err_msg
+        if err_msg is None and saw_tool_calls and not _has_usage_payload(usage) and _usage_requested(body):
+            record_ok = False
+            record_err = "tool_calls stream interrupted before usage"
+            _log(f"{prefix}⚠️ 工具调用流在末帧 usage 前结束（finish={finish_reason}，客户端拿到的参数可能半截）")
+        _record_usage_once(actual_model, ok=record_ok, t0=t0,
                            input_tokens=usage.get("prompt_tokens"),
                            output_tokens=usage.get("completion_tokens"),
-                           ttft_ms=ttft_ms, error=err_msg,
+                           ttft_ms=ttft_ms, error=record_err,
                            requested_model=req_m,
                            fallback_reason=fallback_reason)
     except (asyncio.CancelledError, GeneratorExit):
