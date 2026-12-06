@@ -16,6 +16,35 @@ pub mod commands;
 
 pub struct ProxyHandle(pub Mutex<Option<Child>>);
 
+/// 进程内「首次开窗」门控：只有进程启动后第一次打开主窗口能拿到 `true`。
+///
+/// 存在意义：`auto_start_proxy` 只应在应用首次启动时生效。用户把窗口关到托盘、
+/// 在托盘里手动停掉内核后再点开界面时，前端必须**不得**把内核重新拉起
+/// （否则「停止」永远无效）。托盘重建窗口属于同一进程内的第二次开窗，必须返回 false。
+pub struct InitialStartupGate(std::sync::atomic::AtomicBool);
+
+impl InitialStartupGate {
+    pub fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(true))
+    }
+
+    /// 原子地取走首次启动权：首个调用者得 `true`，其余一律 `false`。
+    pub fn claim(&self) -> bool {
+        self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Default for InitialStartupGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[tauri::command]
+fn claim_initial_startup(state: State<'_, InitialStartupGate>) -> bool {
+    state.claim()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
@@ -259,6 +288,105 @@ fn track_window_resize(app: &tauri::AppHandle, logical_w: f64, logical_h: f64) {
     }
 }
 
+/// 立即把 latest 中的最新逻辑尺寸落盘（跳过 500ms 去抖）。
+///
+/// 存在意义：窗口关闭/销毁时距离最后一次 resize 往往不足 500ms，去抖 worker
+/// 还没写盘窗口就没了 —— 记忆尺寸会永久丢失。关闭路径必须同步 flush 一次。
+pub(crate) fn flush_window_size_with_sink<F: FnOnce(f64, f64)>(
+    state: &WindowSizeState,
+    sink: F,
+) {
+    let (w, h) = state.get_latest();
+    // 从未记录过尺寸（latest 仍是初值 0×0）时不得写盘，否则会用 0×0 覆盖既有记忆
+    if w > 0.0 && h > 0.0 {
+        sink(w, h);
+    }
+}
+
+fn flush_window_size_now(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<WindowSizeState>() {
+        flush_window_size_with_sink(&state, save_window_size);
+    }
+}
+
+/// 主窗口是否需要重建：窗口已不存在（已销毁到托盘）时才重建。
+fn should_recreate_main_window(window_exists: bool) -> bool {
+    !window_exists
+}
+
+/// 是否拦截 `ExitRequested`。
+///
+/// - `code == None`：最后一个窗口被销毁触发的自然退出请求。HideToTray 下必须拦截
+///   （保活 Rust 主进程 + 托盘 + 内核）；但 `close_action=Quit` 的关窗路径必须放行，
+///   否则「关闭窗口即退出」失效。
+/// - `code == Some(_)`：显式 `app.exit(n)`（托盘「退出」、更新交接），必须放行。
+fn should_prevent_exit(code: Option<i32>, quit_requested: bool) -> bool {
+    code.is_none() && !quit_requested
+}
+
+/// 关窗时是否走「直接退出」语义（由 `close_action` 决定）。
+pub struct ExitIntent(std::sync::atomic::AtomicBool);
+
+impl ExitIntent {
+    pub fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+    pub fn mark_quit(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_quit(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Default for ExitIntent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 显示主窗口；窗口已被销毁（HideToTray）时按 tauri.conf.json 的 "main" 配置重建，
+/// 并套用记忆的逻辑尺寸。托盘菜单 / 单实例回调 / 托盘左键三处入口共用此助手。
+pub fn show_or_recreate_main_window(app: &tauri::AppHandle) {
+    if !should_recreate_main_window(app.get_webview_window("main").is_some()) {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        return;
+    }
+
+    let Some(cfg) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+    else {
+        return;
+    };
+
+    match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
+        Ok(builder) => match builder.build() {
+            Ok(window) => {
+                if let Some((w, h)) = load_window_size() {
+                    let _ = window.set_size(tauri::LogicalSize::new(w, h));
+                }
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Err(e) => {
+                eprintln!("重建主窗口失败: {e}");
+            }
+        },
+        Err(e) => {
+            eprintln!("读取主窗口配置失败: {e}");
+        }
+    }
+}
+
 fn config_file_path() -> PathBuf {
     // 复用 commands 的路径工具：LOCALAPPDATA 环境变量优先，避免硬编码用户目录
     let dir = commands::local_app_dir();
@@ -346,16 +474,15 @@ pub fn run_app() {
         // 单实例锁必须最先注册：第二次启动进程会把参数转发给首个实例后自动退出，
         // 此回调在首个实例内触发，把已存在的主窗口带到前台
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            // 窗口可能已被销毁到托盘：必须走「显示或重建」统一入口
+            show_or_recreate_main_window(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .manage(ProxyHandle(Mutex::new(None)))
         .manage(AppConfigState(Mutex::new(initial_config)))
         .manage(WindowSizeState::default())
+        .manage(InitialStartupGate::new())
+        .manage(ExitIntent::new())
         .setup(|app| {
             // 系统托盘右键菜单（完全对齐代理内核标准交互）
             let open_item = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
@@ -394,11 +521,8 @@ pub fn run_app() {
                     let proxy_opt = app_handle.try_state::<ProxyHandle>();
                     match event.id().as_ref() {
                         "open" => {
-                            if let Some(window) = app_handle.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
-                            }
+                            // 窗口可能已被销毁到托盘：必须走「显示或重建」统一入口
+                            show_or_recreate_main_window(app_handle);
                         }
                         "toggle_core" => {
                             if let Some(handle) = proxy_opt {
@@ -467,15 +591,19 @@ pub fn run_app() {
                         ..
                     } = event
                     {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let is_visible = window.is_visible().unwrap_or(false);
-                            if is_visible {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
+                        // 可见 → 销毁（destroy 绕过 CloseRequested，不会触发 close_action=Quit 的退出语义，
+                        // 也不会受 close_action 配置影响）；不可见/已销毁 → 显示或重建。
+                        let visible = app_handle
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        if visible {
+                            flush_window_size_now(app_handle);
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                let _ = window.destroy();
                             }
+                        } else {
+                            show_or_recreate_main_window(app_handle);
                         }
                     }
                 })
@@ -518,8 +646,12 @@ pub fn run_app() {
                 }
             }
 
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if let WindowEvent::CloseRequested { .. } = event {
                 let app = window.app_handle();
+                // 关闭前同步落盘最新逻辑尺寸：去抖 worker 可能还没到 500ms 静默期，
+                // 窗口销毁后记忆尺寸会永久丢失（Review Focus #4）
+                flush_window_size_now(app);
+
                 let config = if let Some(st) = app.try_state::<AppConfigState>() {
                     st.0.lock().map(|c| c.clone()).unwrap_or_default()
                 } else {
@@ -528,14 +660,17 @@ pub fn run_app() {
 
                 match config.close_action {
                     CloseAction::HideToTray => {
-                        // 阻止默认关闭行为，仅隐藏窗口到系统托盘
-                        api.prevent_close();
-                        let _ = window.hide();
+                        // 放行关闭：窗口与 WebView2 进程被销毁，后台内存/显存全部释放；
+                        // Rust 主进程、托盘与内核由 run 回调里的 ExitRequested.prevent_exit 保活。
                     }
                     CloseAction::Quit => {
                         // 关闭窗口即退出：同样不能阻塞主线程，理由见托盘 "quit" 分支
                         if let Some(handle) = app.try_state::<ProxyHandle>() {
                             commands::stop_for_exit(&handle);
+                        }
+                        // 标记退出意图：run 回调里不得 prevent_exit，否则「关窗即退出」失效
+                        if let Some(intent) = app.try_state::<ExitIntent>() {
+                            intent.mark_quit();
                         }
                         // 允许正常关闭与退出
                     }
@@ -545,6 +680,7 @@ pub fn run_app() {
         .invoke_handler(tauri::generate_handler![
             get_app_settings,
             save_app_settings,
+            claim_initial_startup,
             // 登录与授权
             commands::auth_begin,
             commands::auth_poll,
@@ -588,8 +724,111 @@ pub fn run_app() {
             commands::app_update_state,
             commands::app_update_resume
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                let quit_requested = app
+                    .try_state::<ExitIntent>()
+                    .map(|i| i.is_quit())
+                    .unwrap_or(false);
+                if should_prevent_exit(code, quit_requested) {
+                    // 最后一个窗口被销毁（HideToTray）触发的自然退出请求：拦截它，
+                    // 让 Rust 主进程 + 托盘 + 内核继续存活；托盘可重建窗口。
+                    // ⚠️ prevent_exit 必须在回调同步路径上调用（异步调用会 panic）。
+                    api.prevent_exit();
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod window_lifecycle_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn initial_startup_gate_returns_true_only_once() {
+        let gate = InitialStartupGate::new();
+        assert!(gate.claim(), "进程内首次开窗必须返回 true");
+        assert!(!gate.claim(), "第二次（托盘重开）必须返回 false");
+        assert!(!gate.claim(), "后续所有开窗都必须返回 false");
+    }
+
+    #[test]
+    fn initial_startup_gate_is_atomic_across_threads() {
+        let gate = Arc::new(InitialStartupGate::new());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let g = gate.clone();
+                std::thread::spawn(move || g.claim())
+            })
+            .collect();
+        let winners = handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|v| *v)
+            .count();
+        assert_eq!(winners, 1, "并发开窗也只允许一个线程拿到首次启动权");
+    }
+
+    #[test]
+    fn recreate_decision_matches_window_existence() {
+        assert!(should_recreate_main_window(false), "窗口不存在时必须重建");
+        assert!(
+            !should_recreate_main_window(true),
+            "窗口已存在时必须复用，不得重复创建"
+        );
+    }
+
+    #[test]
+    fn flush_window_size_writes_latest_logical_size() {
+        let state = WindowSizeState::new(30);
+        state.update(1024.0, 768.0);
+        let calls = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+        let sink = calls.clone();
+        flush_window_size_with_sink(&state, move |w, h| {
+            sink.lock().unwrap().push((w, h));
+        });
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(1024.0, 768.0)]);
+    }
+
+    #[test]
+    fn flush_window_size_skips_uninitialized_state() {
+        let state = WindowSizeState::new(30);
+        let calls = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+        let sink = calls.clone();
+        flush_window_size_with_sink(&state, move |w, h| {
+            sink.lock().unwrap().push((w, h));
+        });
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "从未记录过尺寸时不得写盘（避免用 0×0 覆盖记忆尺寸）"
+        );
+    }
+
+    #[test]
+    fn exit_gate_prevents_only_window_driven_exit() {
+        // 最后一个窗口被销毁（HideToTray）触发的自然退出请求：必须拦截，保活托盘与内核
+        assert!(
+            should_prevent_exit(None, false),
+            "窗口关闭触发的 ExitRequested(code=None) 必须 prevent_exit"
+        );
+        // close_action=Quit 的关窗路径：必须放行，否则「关闭窗口即退出」失效
+        assert!(
+            !should_prevent_exit(None, true),
+            "Quit 关窗路径必须放行退出"
+        );
+        // 托盘「退出」与更新器 app.exit(0)：带显式退出码，必须放行
+        assert!(
+            !should_prevent_exit(Some(0), false),
+            "显式 app.exit(0) 必须放行（更新交接链路依赖它）"
+        );
+        assert!(
+            !should_prevent_exit(Some(0), true),
+            "显式退出码优先于关窗标记"
+        );
+    }
 }
 
 #[cfg(test)]
