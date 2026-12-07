@@ -1,10 +1,18 @@
 <script lang="ts">
   import { copyToClipboard, invokeTauri } from '../lib/api/tauri';
   import type { CloseAction, LogLevel, ModelListMode } from '../lib/api/types';
+  import { app, type SettingsSub } from '../lib/stores/app.svelte.ts';
   import { settings } from '../lib/stores/settings.svelte.ts';
   import { toast } from '../lib/stores/toast.svelte.ts';
 
   const CREDENTIALS_DIR_HINT = '%LOCALAPPDATA%\\workbuddy2api';
+
+  const SETTINGS_TABS: Array<{ id: SettingsSub; label: string }> = [
+    { id: 'network', label: '网络与端点' },
+    { id: 'security', label: '安全与鉴权' },
+    { id: 'models', label: '模型与窗口' },
+    { id: 'logging', label: '日志与运行时' },
+  ];
 
   let portDraft = $state<string | number>(settings.cfg.port);
   let apiKeyDraft = $state(settings.cfg.api_key);
@@ -15,10 +23,6 @@
     apiKeyDraft = settings.cfg.api_key;
     snapshotsKeepDraft = settings.cfg.snapshots_keep;
   });
-
-  function scrollToSection(id: string) {
-    document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-  }
 
   async function commitPort(e?: Event) {
     const rawStr = String(portDraft ?? '').trim();
@@ -181,22 +185,30 @@
 </script>
 
 <div class="settings-layout">
-  <nav class="settings-anchors" aria-label="设置分组导航">
-    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-network')}>
-      网络与端点
-    </button>
-    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-security')}>
-      安全与鉴权
-    </button>
-    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-models')}>
-      模型与窗口
-    </button>
-    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-logging')}>
-      日志与运行时
-    </button>
-  </nav>
+  <div class="settings-anchors" role="tablist" aria-label="设置分组导航" aria-orientation="vertical">
+    {#each SETTINGS_TABS as tab}
+      <button
+        type="button"
+        role="tab"
+        id={`settings-tab-${tab.id}`}
+        class="settings-anchor-btn"
+        class:active={app.settingsSub === tab.id}
+        aria-selected={app.settingsSub === tab.id}
+        aria-controls="settings-tabpanel"
+        onclick={() => app.setWorkspace('settings', tab.id)}
+      >
+        {tab.label}
+      </button>
+    {/each}
+  </div>
 
-  <div class="workspace-stack">
+  <div
+    id="settings-tabpanel"
+    class="workspace-stack"
+    role="tabpanel"
+    aria-labelledby={`settings-tab-${app.settingsSub}`}
+  >
+    {#if app.settingsSub === 'network'}
     <section id="settings-network" class="card">
       <div class="card-header">
         <h2 class="card-title">网络与端点</h2>
@@ -257,7 +269,7 @@
         </label>
       </div>
     </section>
-
+    {:else if app.settingsSub === 'security'}
     <section id="settings-security" class="card">
       <div class="card-header">
         <h2 class="card-title">安全与鉴权</h2>
@@ -315,7 +327,7 @@
         </label>
       </div>
     </section>
-
+    {:else if app.settingsSub === 'models'}
     <section id="settings-models" class="card">
       <div class="card-header">
         <h2 class="card-title">模型清单与窗口行为</h2>
@@ -391,7 +403,7 @@
         </div>
       </div>
     </section>
-
+    {:else}
     <section id="settings-logging" class="card">
       <div class="card-header">
         <h2 class="card-title">日志、快照与高级运行时</h2>
@@ -472,5 +484,6 @@
         </p>
       </div>
     </section>
+    {/if}
   </div>
 </div>

@@ -21,7 +21,7 @@ Tauri v2 桌面应用 + Python 反代内核。
 ./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：930 passed 为当前基线 (含长思考超时、防惊群、BOM 配置读取、全池冷却 429、tool_calls 缺 usage 观测、Schema 关键字类型纠偏与「安装包内置运行时」契约)
 ./.venv/Scripts/python.exe tests/run_isolated_tests.py   # 同上，但在「禁真实 DNS/socket + 用户目录指向临时目录 + 清空 WORKBUDDY* 环境变量」下再跑一遍
 npm run check                                     # 前端类型与 Svelte 模板检查：svelte-check 0 errors
-npm test                                          # 前端：node --test 272 passed + vitest 23 files (60 tests) passed
+npm test                                          # 前端：node --test 273 passed + vitest 23 files (63 tests) passed
 cd src-tauri && cargo test --locked --quiet       # Rust：140 passed
 ```
 

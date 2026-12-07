@@ -64,6 +64,20 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(mockInvoke).not.toHaveBeenCalledWith('check_app_update', expect.anything());
   });
 
+  test('checkHealth 必须向 Rust proxy_health 传入当前端口参数（缺 port 会被 serde 拒绝导致永远显示未运行）', async () => {
+    settings.cfg.port = 9123;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      return {};
+    });
+
+    const ok = await app.checkHealth();
+    expect(ok).toBe(true);
+    expect(app.running).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_health', { port: 9123 });
+  });
+
   test('startProxy 期间三按钮互斥禁用，且 proxy_start 返回后直到 checkHealth 收口前 btn-start 仍保持禁用', async () => {
     let resolveStart!: (v: string) => void;
     let resolveHealth!: (v: unknown) => void;
@@ -97,6 +111,7 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canStart).toBe(false);
 
     await vi.advanceTimersByTimeAsync(600);
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_health', { port: 8787 });
     resolveHealth({ status: 'ok' });
     await Promise.resolve();
     await Promise.resolve();
@@ -105,6 +120,81 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canStart).toBe(false);
     expect(app.canStop).toBe(true);
     expect(app.canRestart).toBe(true);
+  });
+
+  test('内核冷启动超过 600ms 时自动重试健康探测直到就绪；且忽略早发出的 proxy-status-changed 抢跑', async () => {
+    const statusListener: { cb?: (payload: { running?: boolean }) => void } = {};
+    mockListen.mockImplementation(async (_name: string, cb: (payload: { running?: boolean }) => void) => {
+      statusListener.cb = cb;
+      return () => {};
+    });
+
+    let healthAttempt = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return false;
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'app_update_resume') return null;
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_start') {
+        // 模拟 Rust proxy_start 在子进程刚 spawn 时立即发出事件
+        statusListener.cb?.({ running: true });
+        return 'started(port 8787)';
+      }
+      if (cmd === 'proxy_health') {
+        healthAttempt += 1;
+        // boot 时 1 次离线；startProxy 后 600ms 第 1 次仍未绑端口，1100ms 第 2 次才就绪
+        if (healthAttempt <= 2) throw new Error('connection refused');
+        return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      }
+      return {};
+    });
+
+    await app.boot();
+    expect(app.running).toBe(false);
+    healthAttempt = 1; // 仅保留 startProxy 后的首次拒绝
+
+    await app.startProxy();
+    // 600ms 首次探测仍拒绝：保持 awaitingPostActionHealth，不回亮启动按钮
+    await vi.advanceTimersByTimeAsync(600);
+    expect(app.running).toBe(false);
+    expect(app.canStart).toBe(false);
+
+    // 500ms 后重试探测成功：状态翻为运行中
+    await vi.advanceTimersByTimeAsync(500);
+    expect(app.running).toBe(true);
+    expect(app.canStop).toBe(true);
+  });
+
+  test('系统托盘触发启动内核发出 proxy-status-changed 时同样执行冷启动重试探测', async () => {
+    const statusListener: { cb?: (payload: { running?: boolean }) => void } = {};
+    mockListen.mockImplementation(async (_name: string, cb: (payload: { running?: boolean }) => void) => {
+      statusListener.cb = cb;
+      return () => {};
+    });
+
+    let ready = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return false;
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'app_update_resume') return null;
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_health') {
+        if (!ready) throw new Error('connection refused');
+        return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      }
+      return {};
+    });
+
+    await app.boot();
+    expect(app.running).toBe(false);
+
+    statusListener.cb?.({ running: true });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(app.running).toBe(false);
+
+    ready = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(app.running).toBe(true);
   });
 
   test('stopProxy 作废在途的陈旧 checkHealth 响应，防止状态回跳运行中', async () => {

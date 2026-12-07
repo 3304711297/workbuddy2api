@@ -112,6 +112,13 @@ test('snapshot_replay 必须以 camelCase 传 apiKey（Rust 形参 api_key）', 
   );
 });
 
+test('proxy_health 必须传入 port 参数（Rust 形参 port: u16 非可选，缺键即被反序列化拒绝）', () => {
+  const APP_STORE = read('src/lib/stores/app.svelte.ts');
+  const call = /invokeTauri(?:<[^>]+>)?\(\s*'proxy_health'\s*,\s*\{([^}]*)\}/.exec(APP_STORE);
+  assert.ok(call, 'app.svelte.ts 未找到 proxy_health 调用');
+  assert.ok(/\bport\b/.test(call[1]), 'proxy_health 载荷必须显式传入 port 参数');
+});
+
 // ---------------------------------------------------------------------------
 // ③ hourly 桶字段契约：前端只能消费后端实际产出的字段
 // ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ vi.mock('../../src/lib/api/tauri', () => ({
 }));
 
 import SettingsView from '../../src/views/SettingsView.svelte';
+import { app } from '../../src/lib/stores/app.svelte.ts';
 import { settings } from '../../src/lib/stores/settings.svelte.ts';
 import { toast } from '../../src/lib/stores/toast.svelte.ts';
 
@@ -24,9 +25,10 @@ describe('SettingsView', () => {
     mockInvoke.mockReset();
     toast.clear();
     settings.resetForTest();
+    app.resetForTest();
   });
 
-  test('端口越界拒绝保存；无 API Key 阻止 LAN；使用 CSPRNG 生成 Key；文案契约完整', async () => {
+  test('按分类标签分页显示：点击对应标签仅渲染该分类面板；校验端口/LAN/CSPRNG/模型清单/高级提示', async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
       if (cmd === 'save_app_settings') return 'ok';
@@ -35,6 +37,18 @@ describe('SettingsView', () => {
 
     render(SettingsView);
     await tick();
+
+    // 默认选中「网络与端点」，仅显示 #settings-network，其它分类面板不得同时堆积在同一页
+    const tabNetwork = screen.getByRole('tab', { name: '网络与端点' });
+    const tabSecurity = screen.getByRole('tab', { name: '安全与鉴权' });
+    const tabModels = screen.getByRole('tab', { name: '模型与窗口' });
+    const tabLogging = screen.getByRole('tab', { name: '日志与运行时' });
+
+    expect(tabNetwork).toHaveAttribute('aria-selected', 'true');
+    expect(document.getElementById('settings-network')).not.toBeNull();
+    expect(document.getElementById('settings-security')).toBeNull();
+    expect(document.getElementById('settings-models')).toBeNull();
+    expect(document.getElementById('settings-logging')).toBeNull();
 
     // 无效端口拒绝
     const portInput = document.getElementById('input-port') as HTMLInputElement;
@@ -49,6 +63,16 @@ describe('SettingsView', () => {
     expect(mockInvoke).not.toHaveBeenCalledWith('save_app_settings', expect.anything());
     expect(toast.list.some((t) => t.type === 'warning' || t.type === 'error')).toBe(true);
 
+    // 切换到「安全与鉴权」：仅展示 #settings-security
+    await fireEvent.click(tabSecurity);
+    await tick();
+    expect(tabSecurity).toHaveAttribute('aria-selected', 'true');
+    expect(tabNetwork).toHaveAttribute('aria-selected', 'false');
+    expect(document.getElementById('settings-security')).not.toBeNull();
+    expect(document.getElementById('settings-network')).toBeNull();
+    expect(document.getElementById('settings-models')).toBeNull();
+    expect(document.getElementById('settings-logging')).toBeNull();
+
     // 生成 API Key 为 32 位十六进制，且 settings 模块源码不用 Math.random
     await fireEvent.click(screen.getByRole('button', { name: '生成随机密钥' }));
     await Promise.resolve();
@@ -61,10 +85,12 @@ describe('SettingsView', () => {
     );
     expect(storeSrc).not.toContain('Math.random()');
 
-    // 高级运行时提示包含环境变量与重启
-    const advHint = document.getElementById('runtime-advanced-hint');
-    expect(advHint?.textContent).toContain('环境变量');
-    expect(advHint?.textContent).toContain('重启');
+    // 切换到「模型与窗口」：仅展示 #settings-models
+    await fireEvent.click(tabModels);
+    await tick();
+    expect(tabModels).toHaveAttribute('aria-selected', 'true');
+    expect(document.getElementById('settings-models')).not.toBeNull();
+    expect(document.getElementById('settings-security')).toBeNull();
 
     // 模型清单模式说明不含「需重启」且边界准确
     const modeSelect = document.getElementById('select-model-list-mode') as HTMLSelectElement;
@@ -72,5 +98,17 @@ describe('SettingsView', () => {
     const noteEl = document.getElementById('model-list-mode-note');
     expect(noteEl?.textContent).not.toContain('需重启');
     expect(noteEl?.textContent).toMatch(/Discover models|discover_models/);
+
+    // 切换到「日志与运行时」：仅展示 #settings-logging
+    await fireEvent.click(tabLogging);
+    await tick();
+    expect(tabLogging).toHaveAttribute('aria-selected', 'true');
+    expect(document.getElementById('settings-logging')).not.toBeNull();
+    expect(document.getElementById('settings-models')).toBeNull();
+
+    // 高级运行时提示包含环境变量与重启
+    const advHint = document.getElementById('runtime-advanced-hint');
+    expect(advHint?.textContent).toContain('环境变量');
+    expect(advHint?.textContent).toContain('重启');
   });
 });

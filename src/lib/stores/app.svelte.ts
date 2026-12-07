@@ -8,14 +8,18 @@ import { updateStore } from './update.svelte.ts';
 export type Workspace = 'overview' | 'accounts' | 'models' | 'observability' | 'settings';
 export type ModelsSub = 'matrix' | 'agents';
 export type ObservabilitySub = 'usage' | 'logs' | 'debug';
+export type SettingsSub = 'network' | 'security' | 'models' | 'logging';
 
 const TAB_STORAGE_KEY = 'workbuddy2api.tab';
 const HEALTH_POLL_INTERVAL_MS = 5000;
 const POST_ACTION_HEALTH_DELAY_MS = 600;
+const POST_ACTION_RETRY_DELAY_MS = 500;
+const POST_ACTION_MAX_RETRIES = 6;
 
 let workspace = $state<Workspace>('overview');
 let modelsSub = $state<ModelsSub>('matrix');
 let observabilitySub = $state<ObservabilitySub>('usage');
+let settingsSub = $state<SettingsSub>('network');
 let oauthDrawerOpen = $state(false);
 
 let running = $state(false);
@@ -30,6 +34,7 @@ const statusListeners = new Set<(nextRunning: boolean) => void>();
 
 let healthPollTimer: ReturnType<typeof setInterval> | null = null;
 let postActionHealthTimer: ReturnType<typeof setTimeout> | null = null;
+let postActionGen = 0;
 let bootAutoStartTimer: ReturnType<typeof setTimeout> | null = null;
 let bootUpdateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenProxyStatus: (() => void) | null = null;
@@ -103,6 +108,65 @@ async function refreshActiveAccountName(): Promise<void> {
   }
 }
 
+async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolean> {
+  const seq = healthSeq.next();
+  const port = settings.cfg.port || 8787;
+  try {
+    const res = await invokeTauri<{
+      status?: string;
+      mode?: string;
+      runtime_mode?: string;
+    }>('proxy_health', { port });
+    if (!healthSeq.isCurrent(seq)) return running;
+
+    const isOk = Boolean(res) && (!res.status || res.status === 'ok');
+    if (isOk) {
+      awaitingPostActionHealth = false;
+      setRunningState(true);
+      runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
+      lastHealthTime = formatNowTime();
+      void refreshActiveAccountName();
+      return true;
+    }
+
+    if (!preserveAwaitingOnFailure) {
+      awaitingPostActionHealth = false;
+    }
+    setRunningState(false);
+    runtimeModeLabel = '—';
+    return false;
+  } catch {
+    if (!healthSeq.isCurrent(seq)) return running;
+    if (!preserveAwaitingOnFailure) {
+      awaitingPostActionHealth = false;
+    }
+    setRunningState(false);
+    runtimeModeLabel = '—';
+    return false;
+  }
+}
+
+function schedulePostActionHealth(delayMs: number, retriesLeft: number): void {
+  clearPostActionTimer();
+  const gen = postActionGen;
+  postActionHealthTimer = setTimeout(() => {
+    postActionHealthTimer = null;
+    if (gen !== postActionGen) return;
+    void runHealthCheck(retriesLeft > 0).then((ok) => {
+      if (gen !== postActionGen) return;
+      if (ok) {
+        awaitingPostActionHealth = false;
+        return;
+      }
+      if (retriesLeft > 0) {
+        schedulePostActionHealth(POST_ACTION_RETRY_DELAY_MS, retriesLeft - 1);
+      } else {
+        awaitingPostActionHealth = false;
+      }
+    });
+  }, delayMs);
+}
+
 export const app = {
   get workspace(): Workspace {
     return workspace;
@@ -114,6 +178,10 @@ export const app = {
 
   get observabilitySub(): ObservabilitySub {
     return observabilitySub;
+  },
+
+  get settingsSub(): SettingsSub {
+    return settingsSub;
   },
 
   get oauthDrawerOpen(): boolean {
@@ -171,12 +239,14 @@ export const app = {
     }
   },
 
-  setWorkspace(ws: Workspace, sub?: ModelsSub | ObservabilitySub): void {
+  setWorkspace(ws: Workspace, sub?: ModelsSub | ObservabilitySub | SettingsSub): void {
     workspace = ws;
     if (ws === 'models' && (sub === 'matrix' || sub === 'agents')) {
       modelsSub = sub;
     } else if (ws === 'observability' && (sub === 'usage' || sub === 'logs' || sub === 'debug')) {
       observabilitySub = sub;
+    } else if (ws === 'settings' && (sub === 'network' || sub === 'security' || sub === 'models' || sub === 'logging')) {
+      settingsSub = sub;
     }
     if (ws !== 'accounts') {
       oauthDrawerOpen = false;
@@ -238,40 +308,13 @@ export const app = {
   },
 
   async checkHealth(): Promise<boolean> {
-    const seq = healthSeq.next();
-    try {
-      const res = await invokeTauri<{
-        status?: string;
-        mode?: string;
-        runtime_mode?: string;
-      }>('proxy_health', {});
-      if (!healthSeq.isCurrent(seq)) return running;
-
-      awaitingPostActionHealth = false;
-      const isOk = !res?.status || res.status === 'ok';
-      if (isOk) {
-        setRunningState(true);
-        runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
-        lastHealthTime = formatNowTime();
-        void refreshActiveAccountName();
-        return true;
-      }
-
-      setRunningState(false);
-      runtimeModeLabel = '—';
-      return false;
-    } catch {
-      if (!healthSeq.isCurrent(seq)) return running;
-      awaitingPostActionHealth = false;
-      setRunningState(false);
-      runtimeModeLabel = '—';
-      return false;
-    }
+    return runHealthCheck(false);
   },
 
   async startProxy(): Promise<void> {
     if (lifecyclePending || running) return;
     clearPostActionTimer();
+    postActionGen += 1;
     healthSeq.invalidate();
     lifecyclePending = true;
     awaitingPostActionHealth = true;
@@ -287,12 +330,11 @@ export const app = {
         alreadyRunning ? '反代服务已在运行' : `反代服务已启动 (:${settings.cfg.port})`,
         alreadyRunning ? 'info' : 'success'
       );
-      postActionHealthTimer = setTimeout(() => {
-        void this.checkHealth();
-      }, POST_ACTION_HEALTH_DELAY_MS);
+      schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
     } catch (err) {
       lifecyclePending = false;
       awaitingPostActionHealth = false;
+      postActionGen += 1;
       toast.push(`启动反代服务失败: ${String(err)}`, 'error');
     }
   },
@@ -300,6 +342,7 @@ export const app = {
   async stopProxy(): Promise<void> {
     if (lifecyclePending) return;
     clearPostActionTimer();
+    postActionGen += 1;
     healthSeq.invalidate();
     lifecyclePending = true;
 
@@ -320,6 +363,7 @@ export const app = {
   async restartProxy(): Promise<void> {
     if (lifecyclePending || !running) return;
     clearPostActionTimer();
+    postActionGen += 1;
     healthSeq.invalidate();
     lifecyclePending = true;
     awaitingPostActionHealth = true;
@@ -331,12 +375,11 @@ export const app = {
       });
       lifecyclePending = false;
       toast.push('正在重启反代服务...', 'info');
-      postActionHealthTimer = setTimeout(() => {
-        void this.checkHealth();
-      }, POST_ACTION_HEALTH_DELAY_MS);
+      schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
     } catch (err) {
       lifecyclePending = false;
       awaitingPostActionHealth = false;
+      postActionGen += 1;
       toast.push(`重启反代服务失败: ${String(err)}`, 'error');
     }
   },
@@ -345,7 +388,7 @@ export const app = {
     const startTimer = () => {
       if (healthPollTimer !== null) return;
       healthPollTimer = setInterval(() => {
-        if (pollInFlight) return;
+        if (pollInFlight || lifecyclePending || awaitingPostActionHealth) return;
         pollInFlight = true;
         void this.checkHealth().finally(() => {
           pollInFlight = false;
@@ -361,7 +404,9 @@ export const app = {
             healthPollTimer = null;
           }
         } else {
-          void this.checkHealth();
+          if (!lifecyclePending && !awaitingPostActionHealth) {
+            void this.checkHealth();
+          }
           startTimer();
         }
       };
@@ -376,6 +421,7 @@ export const app = {
   stopPolling(): void {
     clearBootTimers();
     clearPostActionTimer();
+    postActionGen += 1;
     if (healthPollTimer !== null) {
       clearInterval(healthPollTimer);
       healthPollTimer = null;
@@ -401,8 +447,18 @@ export const app = {
           (payload) => {
             if (payload && typeof payload.running === 'boolean') {
               if (payload.running) {
-                void this.checkHealth();
+                if (!lifecyclePending && !awaitingPostActionHealth) {
+                  if (running) {
+                    void this.checkHealth();
+                  } else {
+                    postActionGen += 1;
+                    awaitingPostActionHealth = true;
+                    schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
+                  }
+                }
               } else {
+                postActionGen += 1;
+                clearPostActionTimer();
                 healthSeq.invalidate();
                 awaitingPostActionHealth = false;
                 setRunningState(false);
@@ -450,6 +506,7 @@ export const app = {
     workspace = 'overview';
     modelsSub = 'matrix';
     observabilitySub = 'usage';
+    settingsSub = 'network';
     oauthDrawerOpen = false;
     running = false;
     lifecyclePending = false;
