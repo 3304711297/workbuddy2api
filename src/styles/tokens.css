@@ -1,0 +1,99 @@
+/* ==========================================================================
+   WorkBuddy2API 桌面控制台 — 设计系统 Token（Obsidian Slate / Developer Paper）
+   对比度约束：两主题 --text-muted 在各自最坏背景下达到 WCAG 2.1 AA（≥ 4.5:1），
+   且亮度层级严格弱于 --text-secondary。
+   ========================================================================== */
+
+:root {
+  --bg-app: #090b0f;
+  --bg-sidebar: #0e1117;
+  --bg-card: #131720;
+  --bg-elevated: #191f2c;
+  --bg-input: #0e1117;
+  --bg-hover: rgba(255, 255, 255, 0.04);
+
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+
+  --accent: #5e6ad2;
+  --accent-hover: #7170ff;
+  --accent-subtle: rgba(94, 106, 210, 0.16);
+
+  --success: #10b981;
+  --success-bright: #34d399;
+  --success-subtle: rgba(16, 185, 129, 0.14);
+  --warning: #f59e0b;
+  --warning-subtle: rgba(245, 158, 11, 0.14);
+  --danger: #ef4444;
+  --danger-bright: #f87171;
+  --danger-hover: #dc2626;
+  --danger-subtle: rgba(239, 68, 68, 0.14);
+
+  --text-primary: #f3f4f6;
+  --text-secondary: #9ca3af;
+  /* 在最坏深底 --bg-elevated(#191f2c) 上达 4.98:1，在 --bg-card(#131720) 上达 5.40:1，
+     同时保持明显弱于 --text-secondary(#9ca3af) */
+  --text-muted: #848e9e;
+
+  --link: #818cf8;
+  --bg-header: rgba(14, 17, 23, 0.84);
+  --bg-modal: #141923;
+  --bg-toast: #1b2230;
+  --bg-code: #0b0d11;
+  --text-code: #cbd5e1;
+  --bg-progress-track: #222938;
+  --bg-switch: #2c3445;
+
+  --shadow-toast: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.62);
+
+  --radius-sm: 5px;
+  --radius: 8px;
+  --radius-lg: 12px;
+
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+[data-theme="light"] {
+  --bg-app: #f6f7f5;
+  --bg-sidebar: #eff1ed;
+  --bg-card: #ffffff;
+  --bg-elevated: #f2f4f0;
+  --bg-input: #f8f9f7;
+  --bg-hover: rgba(15, 23, 42, 0.04);
+
+  --border: #e2e5de;
+  --border-strong: #cdd2c8;
+
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-subtle: rgba(79, 70, 229, 0.10);
+
+  --success: #059669;
+  --success-bright: #047857;
+  --success-subtle: rgba(5, 150, 105, 0.10);
+  --warning: #b45309;
+  --warning-subtle: rgba(180, 83, 9, 0.10);
+  --danger: #dc2626;
+  --danger-bright: #b91c1c;
+  --danger-hover: #b91c1c;
+  --danger-subtle: rgba(220, 38, 38, 0.10);
+
+  --text-primary: #1e293b;
+  --text-secondary: #475569;
+  /* 在最坏浅底 --bg-sidebar(#eff1ed) 上达 5.07:1，且明显弱于 --text-secondary(#475569) */
+  --text-muted: #5a6778;
+
+  --link: #4338ca;
+  --bg-header: rgba(246, 247, 245, 0.88);
+  --bg-modal: #ffffff;
+  --bg-toast: #ffffff;
+  --bg-code: #f2f4f0;
+  --text-code: #334155;
+  --bg-progress-track: #e2e5de;
+  --bg-switch: #cdd2c8;
+
+  --shadow-toast: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-modal: 0 20px 56px rgba(15, 23, 42, 0.18);
+}
