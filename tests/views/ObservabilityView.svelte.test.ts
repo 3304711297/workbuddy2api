@@ -200,4 +200,89 @@ describe('ObservabilityView', () => {
     await tick();
     expect(pre.scrollTop).toBe(600);
   });
+
+  test('清空日志与清空快照必须作废在途查询，防止旧响应重新填回已清空数据', async () => {
+    let resolveStaleLogs!: (v: string) => void;
+    let resolveStaleSnaps!: (v: unknown) => void;
+    let logsCalls = 0;
+    let snapsCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'usage_summary') {
+        return {
+          today: { requests: 0, ok: 0, failed: 0, input_tokens: 0, output_tokens: 0 },
+          overall: { requests: 0, ok: 0, failed: 0, input_tokens: 0, output_tokens: 0, avg_latency_ms: 0, tps: 0, tps_samples: 0 },
+          hourly: [],
+        };
+      }
+      if (cmd === 'usage_events') {
+        return { items: [], total: 0, page: 1, page_size: 50, total_pages: 1, analysis: { models: [] } };
+      }
+      if (cmd === 'proxy_get_logs') {
+        logsCalls += 1;
+        if (logsCalls === 1) return 'initial-log\n';
+        return new Promise<string>((r) => {
+          resolveStaleLogs = r;
+        });
+      }
+      if (cmd === 'proxy_clear_logs') return 'ok';
+      if (cmd === 'snapshots_list') {
+        snapsCalls += 1;
+        if (snapsCalls === 1) {
+          return {
+            snapshots: [{ id: 'snap-1', ts: Date.now(), endpoint: '/v1/chat/completions', model: 'glm-5.3', ok: true, latency_ms: 50, req: {}, resp: {} }],
+            total: 1,
+          };
+        }
+        return new Promise((r) => {
+          resolveStaleSnaps = r;
+        });
+      }
+      if (cmd === 'snapshots_clear') return 'ok';
+      return {};
+    });
+
+    app.setWorkspace('observability', 'logs');
+    render(ObservabilityView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 触发在途 fetchLogs，并在返回前确认清空日志
+    await fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    const confirmSpy = vi.spyOn(confirm, 'ask').mockResolvedValue(true);
+    await fireEvent.click(screen.getByRole('button', { name: '清空日志' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    resolveStaleLogs('stale-pre-clear-log\n');
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(document.getElementById('log-output')?.textContent).not.toContain('stale-pre-clear-log');
+
+    // 切到快照调试：触发在途 loadSnapshots 后立即清空快照
+    await fireEvent.click(screen.getByRole('tab', { name: '快照调试' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    await fireEvent.click(document.getElementById('btn-refresh-debug')!);
+    await fireEvent.click(screen.getByRole('button', { name: '清空快照' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    resolveStaleSnaps({
+      snapshots: [{ id: 'snap-stale', ts: Date.now(), endpoint: '/v1/chat/completions', model: 'glm-5.3', ok: true, latency_ms: 50, req: {}, resp: {} }],
+      total: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    confirmSpy.mockRestore();
+    expect(screen.queryByText(/snap-stale/)).not.toBeInTheDocument();
+  });
 });

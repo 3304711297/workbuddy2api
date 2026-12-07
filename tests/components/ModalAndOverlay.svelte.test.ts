@@ -105,4 +105,36 @@ describe('Global Modals & Overlays', () => {
     expect(saveCall?.[1]).not.toHaveProperty('contextWindow');
     expect(onSaved).toHaveBeenCalled();
   });
+
+  test('ConfirmModal 与下层弹窗同时存在时，Escape 只关闭最顶层确认框而不误关底层弹窗', async () => {
+    const onCloseModel = vi.fn();
+    const model: ModelMetaItem = {
+      id: 'glm-5.3',
+      name: 'GLM 5.3',
+      credits: '1x',
+      max_input_tokens: 1_048_576,
+      max_output_tokens: 32768,
+      supports_reasoning: true,
+      can_disable_thinking: true,
+      supported_efforts: ['medium'],
+      default_effort: 'medium',
+      description: 'test',
+      tags: ['双端'],
+      badges: [],
+      efforts_source: 'api',
+      availability: 'available',
+    };
+
+    const confirmPromise = confirm.ask({ title: '删除确认', message: '确认？' });
+    render(ModelEditModal, { props: { model, onClose: onCloseModel, onSaved: vi.fn() } });
+    render(ConfirmModal);
+    await tick();
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await tick();
+
+    expect(await confirmPromise).toBe(false);
+    expect(confirm.state.open).toBe(false);
+    expect(onCloseModel).not.toHaveBeenCalled();
+  });
 });

@@ -145,5 +145,17 @@ describe('ModelsView', () => {
     expect(screen.getByText(/Codex CLI/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /一键配置 Hermes/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /移除 Hermes/ })).not.toBeInTheDocument();
+
+    // 切回模型矩阵：点击标签筛选按钮后焦点仍在按钮上时，按 Escape 应关闭菜单
+    await fireEvent.click(screen.getByRole('tab', { name: '模型矩阵' }));
+    await tick();
+    const trigger = document.getElementById('btn-tag-filter')!;
+    trigger.focus();
+    await fireEvent.click(trigger);
+    await tick();
+    expect(document.querySelector('.tag-menu')).not.toBeNull();
+    await fireEvent.keyDown(trigger, { key: 'Escape' });
+    await tick();
+    expect(document.querySelector('.tag-menu')).toBeNull();
   });
 });

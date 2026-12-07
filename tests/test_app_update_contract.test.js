@@ -290,6 +290,7 @@ test('交接脚本必须支持输入感知跳过前端构建并开启增量编�
   const frontendInputRegex = new RegExp(match[1]);
   for (const sample of [
     'src/App.svelte',
+    'public/theme-preset.js',
     'index.html',
     'vite.config.js',
     'package.json',

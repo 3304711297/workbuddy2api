@@ -219,6 +219,39 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canRestart).toBe(false);
   });
 
+  test('stopProxy 后迟到的 accounts_list 响应不得将 activeAccountName 回写成旧活跃账号', async () => {
+    let resolveAccounts!: (v: Array<{ uid: string; nickname?: string; is_active?: boolean }>) => void;
+    let accountsPromise: Promise<unknown> | null = null;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        accountsPromise = new Promise((r) => {
+          resolveAccounts = r;
+        });
+        return accountsPromise;
+      }
+      if (cmd === 'proxy_stop') return 'stopped';
+      return {};
+    });
+
+    await app.checkHealth();
+    expect(app.running).toBe(true);
+    expect(accountsPromise).not.toBeNull();
+
+    await app.stopProxy();
+    expect(app.running).toBe(false);
+    expect(app.activeAccountName).toBe('');
+
+    resolveAccounts([{ uid: 'u1', nickname: 'Alice', is_active: true }]);
+    await accountsPromise;
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(app.running).toBe(false);
+    expect(app.activeAccountName).toBe('');
+  });
+
   test('工作区切换写入 sessionStorage 并在构造/恢复时映射旧版 tab 名称', () => {
     app.setWorkspace('observability', 'logs');
     expect(sessionStorage.getItem('workbuddy2api.tab')).toBe('logs');

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { openExternal } from '../lib/api/tauri';
   import { UPDATE_PHASES } from '../lib/domain/update';
+  import { confirm } from '../lib/stores/confirm.svelte.ts';
   import { toast } from '../lib/stores/toast.svelte.ts';
   import { updateStore } from '../lib/stores/update.svelte.ts';
 
@@ -16,7 +17,7 @@
   };
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && updateStore.modalOpen && updateStore.canCloseModal) {
+    if (e.key === 'Escape' && updateStore.modalOpen && updateStore.canCloseModal && !confirm.state.open) {
       e.preventDefault();
       updateStore.closeModal();
     }

@@ -1,5 +1,6 @@
 import { invokeTauri, setWindowBackgroundColor } from '../api/tauri';
 import type { AppConfig, ModelListMode } from '../api/types';
+import { createSeq } from '../domain/guards';
 import { toast } from './toast.svelte.ts';
 
 export type ThemeMode = 'dark' | 'light';
@@ -38,6 +39,9 @@ let loaded = $state(false);
 let portTouched = false;
 let desensitizeTouched = false;
 let saveChain: Promise<boolean> = Promise.resolve(true);
+let configGen = 0;
+const loadSeq = createSeq();
+const lanIpSeq = createSeq();
 
 function readStoredTheme(): ThemeMode | null {
   if (typeof localStorage === 'undefined') return null;
@@ -127,18 +131,28 @@ export const settings = {
   },
 
   async refreshLanIp(): Promise<string | null> {
+    const seq = lanIpSeq.next();
     try {
       const ip = await invokeTauri<string | null>('lan_ipv4', {});
-      lanIp = ip && String(ip).trim() ? String(ip).trim() : null;
+      if (lanIpSeq.isCurrent(seq)) {
+        lanIp = ip && String(ip).trim() ? String(ip).trim() : null;
+      }
     } catch {
-      lanIp = null;
+      if (lanIpSeq.isCurrent(seq)) {
+        lanIp = null;
+      }
     }
     return lanIp;
   },
 
   async load(): Promise<AppConfig | null> {
+    const startGen = configGen;
+    const seq = loadSeq.next();
     try {
       const disk = await invokeTauri<Partial<AppConfig>>('get_app_settings', {});
+      if (startGen !== configGen || !loadSeq.isCurrent(seq)) {
+        return cfg;
+      }
       const merged = this.buildSettingsPayload({}, disk ?? {});
       if (portTouched) {
         merged.port = cfg.port;
@@ -152,6 +166,7 @@ export const settings = {
       if (merged.listen_host === '0.0.0.0') {
         await this.refreshLanIp();
       } else {
+        lanIpSeq.invalidate();
         lanIp = null;
       }
       return cfg;
@@ -178,6 +193,8 @@ export const settings = {
         return false;
       }
 
+      configGen += 1;
+      loadSeq.invalidate();
       cfg = payload;
       loaded = true;
       portTouched = false;
@@ -186,6 +203,7 @@ export const settings = {
       if (payload.listen_host === '0.0.0.0') {
         await this.refreshLanIp();
       } else {
+        lanIpSeq.invalidate();
         lanIp = null;
       }
       return true;
@@ -214,6 +232,9 @@ export const settings = {
     loaded = false;
     portTouched = false;
     desensitizeTouched = false;
+    configGen = 0;
+    loadSeq.invalidate();
+    lanIpSeq.invalidate();
     saveChain = Promise.resolve(true);
     applyThemeToDom('dark');
   },

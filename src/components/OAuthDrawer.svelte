@@ -3,6 +3,7 @@
   import { copyToClipboard, invokeTauri, openExternal } from '../lib/api/tauri';
   import type { LoginState, TokenPollResult } from '../lib/api/types';
   import { app } from '../lib/stores/app.svelte.ts';
+  import { confirm } from '../lib/stores/confirm.svelte.ts';
   import { toast } from '../lib/stores/toast.svelte.ts';
 
   interface Props {
@@ -126,7 +127,7 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && app.oauthDrawerOpen) {
+    if (e.key === 'Escape' && app.oauthDrawerOpen && !confirm.state.open) {
       e.preventDefault();
       closeDrawer();
     }

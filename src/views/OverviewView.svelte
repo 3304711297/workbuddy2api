@@ -16,6 +16,7 @@
   let testError = $state<string | null>(null);
 
   const rlSeq = createSeq();
+  const testSeq = createSeq();
   let unsubStatus: (() => void) | null = null;
 
   const port = $derived(settings.cfg.port || 8787);
@@ -62,20 +63,26 @@
 
   async function runConnectivityTest() {
     if (!app.running || testRunning) return;
+    const seq = testSeq.next();
     testRunning = true;
     testError = null;
     try {
-      testResult = await invokeTauri<TestChatResult>('proxy_test_chat', {
+      const res = await invokeTauri<TestChatResult>('proxy_test_chat', {
         port,
         model: testModel.trim() || 'glm-5.3-flash',
         protocol: testProtocol,
       });
+      if (!testSeq.isCurrent(seq) || !app.running) return;
+      testResult = res;
     } catch (err) {
+      if (!testSeq.isCurrent(seq) || !app.running) return;
       testResult = null;
       testError = String(err);
       toast.push(`连通性测试失败: ${testError}`, 'error');
     } finally {
-      testRunning = false;
+      if (testSeq.isCurrent(seq)) {
+        testRunning = false;
+      }
     }
   }
 
@@ -85,6 +92,9 @@
       if (isRunning) {
         void loadRateLimit();
       } else {
+        rlSeq.invalidate();
+        testSeq.invalidate();
+        testRunning = false;
         rateLimit = null;
       }
     });
@@ -92,6 +102,7 @@
 
   onDestroy(() => {
     rlSeq.invalidate();
+    testSeq.invalidate();
     unsubStatus?.();
   });
 </script>

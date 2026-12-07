@@ -49,6 +49,7 @@
   let logsInFlight = false;
   let logPreEl = $state<HTMLPreElement | null>(null);
   let logsPollTimer: ReturnType<typeof setInterval> | null = null;
+  const logsSeq = createSeq();
 
   // Debug snapshots state
   let snapshots = $state<SnapshotItem[]>([]);
@@ -59,6 +60,7 @@
   let replayRunning = $state(false);
   let replayResult = $state<SnapshotReplayResponse | null>(null);
   const snapshotsSeq = createSeq();
+  const replaySeq = createSeq();
 
   const clippedBuckets = $derived<UsageBucket[]>(
     cachedSummary ? clipHourlyByRange(cachedSummary.hourly ?? [], range).slice(-48) : []
@@ -165,6 +167,7 @@
 
   async function fetchLogs() {
     if (logsInFlight) return;
+    const seq = logsSeq.next();
     logsInFlight = true;
     try {
       const shouldFollow =
@@ -173,15 +176,21 @@
           logPreEl.scrollHeight <= logPreEl.clientHeight ||
           logPreEl.scrollHeight - logPreEl.scrollTop - logPreEl.clientHeight < 8);
       const raw = await invokeTauri<string>('proxy_get_logs', {});
+      if (!logsSeq.isCurrent(seq)) return;
       logContent = raw || '(暂无日志)';
       await tick();
+      if (!logsSeq.isCurrent(seq)) return;
       if (shouldFollow && logPreEl) {
         logPreEl.scrollTop = logPreEl.scrollHeight;
       }
     } catch (err) {
-      toast.push(`读取日志失败: ${String(err)}`, 'error');
+      if (logsSeq.isCurrent(seq)) {
+        toast.push(`读取日志失败: ${String(err)}`, 'error');
+      }
     } finally {
-      logsInFlight = false;
+      if (logsSeq.isCurrent(seq)) {
+        logsInFlight = false;
+      }
     }
   }
 
@@ -196,6 +205,8 @@
 
     try {
       await invokeTauri('proxy_clear_logs', {});
+      logsSeq.invalidate();
+      logsInFlight = false;
       logContent = '';
       toast.push('日志已清空', 'info');
     } catch (err) {
@@ -247,6 +258,10 @@
     if (!ok) return;
     try {
       await invokeTauri('snapshots_clear', {});
+      snapshotsSeq.invalidate();
+      replaySeq.invalidate();
+      snapshotsLoading = false;
+      replayRunning = false;
       snapshots = [];
       snapshotsTotal = 0;
       selectedSnapId = null;
@@ -265,20 +280,26 @@
     });
     if (!ok) return;
 
+    const seq = replaySeq.next();
     replayRunning = true;
     replayResult = null;
     try {
       const res = await invokeTauri<SnapshotReplayResponse>('snapshot_replay', {
         id: selectedSnap.id,
         port: settings.cfg.port || 8787,
-        apiKey: settings.cfg.api_key || null,
+        apiKey: settings.cfg.api_key.trim() || null,
       });
+      if (!replaySeq.isCurrent(seq)) return;
       replayResult = res;
       toast.push(`重放完成：HTTP ${res.status} (${res.latency_ms}ms)`, 'success');
     } catch (err) {
-      toast.push(`重放失败: ${String(err)}`, 'error');
+      if (replaySeq.isCurrent(seq)) {
+        toast.push(`重放失败: ${String(err)}`, 'error');
+      }
     } finally {
-      replayRunning = false;
+      if (replaySeq.isCurrent(seq)) {
+        replayRunning = false;
+      }
     }
   }
 
@@ -340,7 +361,9 @@
     if (modelDebounceTimer !== null) clearTimeout(modelDebounceTimer);
     usageSeq.invalidate();
     eventsSeq.invalidate();
+    logsSeq.invalidate();
     snapshotsSeq.invalidate();
+    replaySeq.invalidate();
   });
 </script>
 

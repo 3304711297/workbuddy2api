@@ -30,6 +30,7 @@ let lastHealthTime = $state('');
 let runtimeModeLabel = $state('—');
 
 const healthSeq = createSeq();
+const accountNameSeq = createSeq();
 const statusListeners = new Set<(nextRunning: boolean) => void>();
 
 let healthPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -46,6 +47,7 @@ function setRunningState(next: boolean): void {
   running = next;
   if (!next) {
     activeAccountName = '';
+    accountNameSeq.invalidate();
   }
   for (const listener of [...statusListeners]) {
     try {
@@ -99,8 +101,10 @@ function persistTabToStorage(): void {
 }
 
 async function refreshActiveAccountName(): Promise<void> {
+  const seq = accountNameSeq.next();
   try {
     const accounts = await invokeTauri<AccountItem[]>('accounts_list', {});
+    if (!accountNameSeq.isCurrent(seq) || !running) return;
     const active = Array.isArray(accounts) ? accounts.find((a) => a.is_active) : undefined;
     activeAccountName = active ? active.nickname || active.phone_number || active.uid : '';
   } catch {
@@ -349,6 +353,7 @@ export const app = {
     try {
       await invokeTauri('proxy_stop', {});
       healthSeq.invalidate();
+      accountNameSeq.invalidate();
       awaitingPostActionHealth = false;
       setRunningState(false);
       runtimeModeLabel = '—';
@@ -502,6 +507,7 @@ export const app = {
   resetForTest(): void {
     this.stopPolling();
     healthSeq.invalidate();
+    accountNameSeq.invalidate();
     statusListeners.clear();
     workspace = 'overview';
     modelsSub = 'matrix';

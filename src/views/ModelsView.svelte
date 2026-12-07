@@ -38,6 +38,7 @@
   let tagMenuOpen = $state(false);
   let tagMenuStyle = $state('top: 0px; left: 0px;');
   let tagBtnEl = $state<HTMLButtonElement | null>(null);
+  let tagDropdownEl = $state<HTMLDivElement | null>(null);
 
   let agentStatus = $state<AgentStatus | null>(null);
   let hermesGuide = $state<HermesEndpointGuide | null>(null);
@@ -159,6 +160,24 @@
       selectTag(tag);
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
+      tagMenuOpen = false;
+      tagBtnEl?.focus();
+    }
+  }
+
+  function handleTagDropdownKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && tagMenuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      tagMenuOpen = false;
+      tagBtnEl?.focus();
+    }
+  }
+
+  function handleWindowClick(e: MouseEvent) {
+    if (!tagMenuOpen || !tagDropdownEl) return;
+    if (e.target instanceof Node && !tagDropdownEl.contains(e.target)) {
       tagMenuOpen = false;
     }
   }
@@ -223,7 +242,7 @@
   });
 </script>
 
-<svelte:window onfocus={handleWindowFocusOrVisible} />
+<svelte:window onfocus={handleWindowFocusOrVisible} onclick={handleWindowClick} />
 <svelte:document onvisibilitychange={handleWindowFocusOrVisible} />
 
 <div class="workspace-stack">
@@ -281,7 +300,7 @@
             bind:value={searchQuery}
           />
 
-          <div id="tag-filter-dropdown" class="tag-dropdown">
+          <div id="tag-filter-dropdown" bind:this={tagDropdownEl} class="tag-dropdown">
             <button
               id="btn-tag-filter"
               bind:this={tagBtnEl}
@@ -290,12 +309,20 @@
               aria-expanded={tagMenuOpen}
               aria-haspopup="listbox"
               onclick={toggleTagMenu}
+              onkeydown={handleTagDropdownKeydown}
             >
               标签筛选：{selectedTag === 'ALL' ? '全部' : selectedTag}
             </button>
 
             {#if tagMenuOpen}
-              <div class="tag-menu" role="listbox" style={tagMenuStyle} aria-label="按标签筛选模型">
+              <div
+                class="tag-menu"
+                role="listbox"
+                tabindex="-1"
+                style={tagMenuStyle}
+                aria-label="按标签筛选模型"
+                onkeydown={handleTagDropdownKeydown}
+              >
                 <div
                   class="tag-menu-item"
                   class:active={selectedTag === 'ALL'}

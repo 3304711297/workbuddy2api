@@ -43,6 +43,7 @@
 
   const loadSeq = createSeq();
   const rlSeq = createSeq();
+  const checkinSeq = createSeq();
   let unsubStatus: (() => void) | null = null;
   let initialized = false;
 
@@ -86,10 +87,12 @@
 
   async function refreshCheckinStatus() {
     if (!app.running) return;
+    const seq = checkinSeq.next();
     try {
       const res = await invokeTauri<CheckinStatusResult>('proxy_checkin_status', {
         port: settings.cfg.port || 8787,
       });
+      if (!checkinSeq.isCurrent(seq) || !app.running) return;
       if (res?.ok && res.data) {
         if (res.data.today_checked_in) checkedInToday = true;
         if (res.data.active === false) checkinEventEnded = true;
@@ -101,6 +104,7 @@
 
   async function loadAll() {
     const seq = loadSeq.next();
+    const rlToken = rlSeq.next();
     loading = true;
     const port = settings.cfg.port || 8787;
 
@@ -111,24 +115,24 @@
         invokeTauri<RateLimitPayload | null>('proxy_rate_limit', { port }),
       ]);
 
-      if (!loadSeq.isCurrent(seq)) return;
+      if (loadSeq.isCurrent(seq)) {
+        if (accRes.status === 'fulfilled') {
+          accounts = Array.isArray(accRes.value) ? accRes.value : [];
+          accountsError = null;
+        } else {
+          accountsError = String(accRes.reason);
+        }
 
-      if (accRes.status === 'fulfilled') {
-        accounts = Array.isArray(accRes.value) ? accRes.value : [];
-        accountsError = null;
-      } else {
-        accountsError = String(accRes.reason);
+        if (usageRes.status === 'fulfilled') {
+          usageSummary = usageRes.value ?? null;
+        }
       }
 
-      if (usageRes.status === 'fulfilled') {
-        usageSummary = usageRes.value ?? null;
-      }
-
-      if (rlRes.status === 'fulfilled') {
+      if (rlRes.status === 'fulfilled' && rlSeq.isCurrent(rlToken)) {
         rateLimit = rlRes.value ?? null;
       }
 
-      if (app.running) {
+      if (loadSeq.isCurrent(seq) && app.running) {
         void refreshCheckinStatus();
       }
     } finally {
@@ -284,6 +288,8 @@
         void refreshCheckinStatus();
         void loadAll();
       } else {
+        rlSeq.invalidate();
+        checkinSeq.invalidate();
         checkedInToday = false;
         rateLimit = null;
       }
@@ -293,6 +299,7 @@
   onDestroy(() => {
     loadSeq.invalidate();
     rlSeq.invalidate();
+    checkinSeq.invalidate();
     unsubStatus?.();
   });
 </script>

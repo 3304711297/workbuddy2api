@@ -18,10 +18,36 @@
   let apiKeyDraft = $state(settings.cfg.api_key);
   let snapshotsKeepDraft = $state<string | number>(settings.cfg.snapshots_keep);
 
+  let lastSyncedPort = settings.cfg.port;
+  let lastSyncedApiKey = settings.cfg.api_key;
+  let lastSyncedSnapshotsKeep = settings.cfg.snapshots_keep;
+
+  let portDirty = false;
+  let apiKeyDirty = false;
+  let snapshotsKeepDirty = false;
+
   $effect(() => {
-    portDraft = settings.cfg.port;
-    apiKeyDraft = settings.cfg.api_key;
-    snapshotsKeepDraft = settings.cfg.snapshots_keep;
+    const next = settings.cfg.port;
+    if (next !== lastSyncedPort) {
+      lastSyncedPort = next;
+      if (!portDirty) portDraft = next;
+    }
+  });
+
+  $effect(() => {
+    const next = settings.cfg.api_key;
+    if (next !== lastSyncedApiKey) {
+      lastSyncedApiKey = next;
+      if (!apiKeyDirty) apiKeyDraft = next;
+    }
+  });
+
+  $effect(() => {
+    const next = settings.cfg.snapshots_keep;
+    if (next !== lastSyncedSnapshotsKeep) {
+      lastSyncedSnapshotsKeep = next;
+      if (!snapshotsKeepDirty) snapshotsKeepDraft = next;
+    }
   });
 
   async function commitPort(e?: Event) {
@@ -30,18 +56,28 @@
     if (!Number.isInteger(val) || val < 1024 || val > 65535) {
       toast.push('监听端口必须为 1024–65535 的整数', 'error');
       portDraft = settings.cfg.port;
+      lastSyncedPort = settings.cfg.port;
+      portDirty = false;
       if (e?.currentTarget instanceof HTMLInputElement) {
         e.currentTarget.value = String(settings.cfg.port);
       }
       return;
     }
-    if (val === settings.cfg.port) return;
+    if (val === settings.cfg.port) {
+      portDirty = false;
+      lastSyncedPort = val;
+      return;
+    }
     settings.markPortTouched();
     const ok = await settings.persist({ port: val });
     if (ok) {
+      portDirty = false;
+      lastSyncedPort = val;
       toast.push(`监听端口已保存为 ${val}（重启反代服务后生效）`, 'success');
     } else {
       portDraft = settings.cfg.port;
+      lastSyncedPort = settings.cfg.port;
+      portDirty = false;
       if (e?.currentTarget instanceof HTMLInputElement) {
         e.currentTarget.value = String(settings.cfg.port);
       }
@@ -81,6 +117,9 @@
         : { api_key: trimmed };
     const ok = await settings.persist(patch);
     if (ok) {
+      apiKeyDirty = false;
+      lastSyncedApiKey = trimmed;
+      apiKeyDraft = trimmed;
       toast.push(trimmed ? '客户端 API Key 已保存' : 'API Key 已清空', 'success');
     }
   }
@@ -88,22 +127,38 @@
   async function generateAndSaveApiKey() {
     const key = settings.generateApiKey();
     apiKeyDraft = key;
+    apiKeyDirty = true;
     const ok = await settings.persist({ api_key: key });
-    if (ok) toast.push('已通过加密随机数生成并保存 32 位 API Key', 'success');
+    if (ok) {
+      apiKeyDirty = false;
+      lastSyncedApiKey = key;
+      toast.push('已通过加密随机数生成并保存 32 位 API Key', 'success');
+    } else {
+      apiKeyDirty = false;
+      lastSyncedApiKey = settings.cfg.api_key;
+      apiKeyDraft = settings.cfg.api_key;
+    }
   }
 
   async function clearApiKey() {
     apiKeyDraft = '';
+    apiKeyDirty = true;
     const patch =
       settings.cfg.listen_host === '0.0.0.0'
         ? { api_key: '', listen_host: '127.0.0.1' }
         : { api_key: '' };
     const ok = await settings.persist(patch);
     if (ok) {
+      apiKeyDirty = false;
+      lastSyncedApiKey = '';
       toast.push(
         patch.listen_host ? '已清空 API Key 并自动关闭 0.0.0.0 全网卡监听' : '已清空 API Key',
         'info'
       );
+    } else {
+      apiKeyDirty = false;
+      lastSyncedApiKey = settings.cfg.api_key;
+      apiKeyDraft = settings.cfg.api_key;
     }
   }
 
@@ -159,14 +214,31 @@
     if (!Number.isInteger(val) || val < 10 || val > 2000) {
       toast.push('快照保留条数必须为 10–2000 的整数', 'error');
       snapshotsKeepDraft = settings.cfg.snapshots_keep;
+      lastSyncedSnapshotsKeep = settings.cfg.snapshots_keep;
+      snapshotsKeepDirty = false;
       if (e?.currentTarget instanceof HTMLInputElement) {
         e.currentTarget.value = String(settings.cfg.snapshots_keep);
       }
       return;
     }
-    if (val === settings.cfg.snapshots_keep) return;
+    if (val === settings.cfg.snapshots_keep) {
+      snapshotsKeepDirty = false;
+      lastSyncedSnapshotsKeep = val;
+      return;
+    }
     const ok = await settings.persist({ snapshots_keep: val });
-    if (ok) toast.push(`快照保留上限已保存为 ${val}`, 'success');
+    if (ok) {
+      snapshotsKeepDirty = false;
+      lastSyncedSnapshotsKeep = val;
+      toast.push(`快照保留上限已保存为 ${val}`, 'success');
+    } else {
+      snapshotsKeepDraft = settings.cfg.snapshots_keep;
+      lastSyncedSnapshotsKeep = settings.cfg.snapshots_keep;
+      snapshotsKeepDirty = false;
+      if (e?.currentTarget instanceof HTMLInputElement) {
+        e.currentTarget.value = String(settings.cfg.snapshots_keep);
+      }
+    }
   }
 
   async function copyText(text: string, label: string) {
@@ -228,6 +300,9 @@
           class="input mono"
           style="width: 110px;"
           bind:value={portDraft}
+          oninput={() => {
+            portDirty = true;
+          }}
           onchange={(e) => void commitPort(e)}
         />
       </div>
@@ -291,6 +366,9 @@
             style="flex: 1; min-width: 200px;"
             placeholder="留空不鉴权（推荐局域网暴露前设置随机密钥）"
             bind:value={apiKeyDraft}
+            oninput={() => {
+              apiKeyDirty = true;
+            }}
           />
           <button type="button" class="btn btn-primary btn-sm" onclick={() => void saveApiKey()}>
             保存密钥
@@ -473,6 +551,9 @@
           class="input mono"
           style="width: 110px;"
           bind:value={snapshotsKeepDraft}
+          oninput={() => {
+            snapshotsKeepDirty = true;
+          }}
           onchange={(e) => void commitSnapshotsKeep(e)}
         />
       </div>

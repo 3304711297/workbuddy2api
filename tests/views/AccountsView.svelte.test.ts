@@ -158,4 +158,88 @@ describe('AccountsView', () => {
     expect(btn).toBeDisabled();
     expect(btn.textContent).toContain('今日已签到');
   });
+
+  test('服务停止或保存策略后，在途 proxy_rate_limit / proxy_checkin_status 迟到响应不得回写状态', async () => {
+    let resolveStaleRl!: (v: unknown) => void;
+    let resolveStaleCheckin!: (v: unknown) => void;
+    let rlMode: 'resolve_init' | 'hang' | 'fresh' = 'resolve_init';
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'proxy_stop') return 'stopped';
+      if (cmd === 'accounts_list') {
+        return [{ uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 }];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: 'u1', nickname: 'Alice', total: 100, remain: 80, used: 20, is_paid_user: true, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') {
+        if (rlMode === 'resolve_init') return null;
+        if (rlMode === 'hang') {
+          return new Promise((r) => {
+            resolveStaleRl = r;
+          });
+        }
+        return {
+          rotation: { config_source: 'fresh-saved', mode: 'failover', count: 2 },
+        };
+      }
+      if (cmd === 'proxy_checkin_status') {
+        return new Promise((r) => {
+          resolveStaleCheckin = r;
+        });
+      }
+      if (cmd === 'save_app_settings') return 'ok';
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG, rotate_mode: 'failover', rotate_count: 2 };
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    rlMode = 'hang';
+    await app.checkHealth();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 此时 onServiceStatusChange(true) 触发的 loadAll 与 refreshCheckinStatus 均在途
+    await app.stopProxy();
+    await tick();
+
+    resolveStaleCheckin({ ok: true, data: { today_checked_in: true, active: true } });
+    resolveStaleRl({ rotation: { config_source: 'stale-before-stop' }, server: { protocols: ['StaleProto'] } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(document.getElementById('btn-daily-checkin')?.textContent).not.toContain('今日已签到');
+    expect(screen.queryByText(/StaleProto/)).not.toBeInTheDocument();
+
+    // 新一轮运行中：挂起 loadAll 的 proxy_rate_limit，同时执行 saveRotationPolicy
+    rlMode = 'hang';
+    await app.checkHealth();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    rlMode = 'fresh';
+    await fireEvent.change(document.getElementById('select-rotate-mode')!, { target: { value: 'failover' } });
+    await fireEvent.click(screen.getByRole('button', { name: '保存调度策略' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(screen.getByText(/fresh-saved/)).toBeInTheDocument();
+
+    resolveStaleRl({ rotation: { config_source: 'stale-overwrite' }, server: { protocols: ['StaleOverwriteProto'] } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(screen.queryByText(/StaleOverwriteProto/)).not.toBeInTheDocument();
+  });
 });

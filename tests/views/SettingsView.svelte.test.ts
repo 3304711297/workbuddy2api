@@ -111,4 +111,43 @@ describe('SettingsView', () => {
     expect(advHint?.textContent).toContain('环境变量');
     expect(advHint?.textContent).toContain('重启');
   });
+
+  test('在设置页编辑 API Key / 端口草稿未保存时切换其他开关，不应被 $effect 覆盖丢失', async () => {
+    let disk = { ...settings.DEFAULT_CONFIG };
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: typeof disk }) => {
+      if (cmd === 'get_app_settings') return { ...disk };
+      if (cmd === 'save_app_settings') {
+        disk = { ...(args?.settings ?? disk) };
+        return 'ok';
+      }
+      return null;
+    });
+
+    render(SettingsView);
+    await tick();
+
+    // 在网络页修改端口草稿（尚未失焦触发 onchange）
+    const portInput = document.getElementById('input-port') as HTMLInputElement;
+    await fireEvent.input(portInput, { target: { value: '9333' } });
+
+    // 切到安全页并键入新 API Key 草稿（尚未点击保存密钥）
+    await fireEvent.click(screen.getByRole('tab', { name: '安全与鉴权' }));
+    await tick();
+    const apiKeyInput = document.getElementById('input-api-key') as HTMLInputElement;
+    await fireEvent.input(apiKeyInput, { target: { value: 'draft-secret-123' } });
+
+    // 同页顺手切换下方脱敏开关，触发 settings.persist({ desensitize: false })
+    const desensitizeChk = document.getElementById('chk-desensitize') as HTMLInputElement;
+    await fireEvent.click(desensitizeChk);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(apiKeyInput.value).toBe('draft-secret-123');
+
+    // 切回网络页确认未提交的端口草稿也未丢失
+    await fireEvent.click(screen.getByRole('tab', { name: '网络与端点' }));
+    await tick();
+    expect((document.getElementById('input-port') as HTMLInputElement).value).toBe('9333');
+  });
 });

@@ -80,4 +80,50 @@ describe('OverviewView', () => {
     });
     expect(screen.getByText(/135/)).toBeInTheDocument();
   });
+
+  test('服务停止后，在途 proxy_rate_limit 与 proxy_test_chat 迟到响应不得回写界面', async () => {
+    let resolveRl!: (v: unknown) => void;
+    let resolveTest!: (v: unknown) => void;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_stop') return 'stopped';
+      if (cmd === 'proxy_rate_limit') {
+        return new Promise((r) => {
+          resolveRl = r;
+        });
+      }
+      if (cmd === 'proxy_test_chat') {
+        return new Promise((r) => {
+          resolveTest = r;
+        });
+      }
+      return null;
+    });
+
+    await app.checkHealth();
+    render(OverviewView);
+    await tick();
+
+    await fireEvent.click(screen.getByRole('button', { name: /测试连通性/ }));
+    await app.stopProxy();
+    await tick();
+
+    resolveRl({ server: { protocols: ['StaleProtocol'] } });
+    resolveTest({
+      success: true,
+      model: 'glm-5.3-flash',
+      response: 'stale-pong',
+      latency_ms: 99,
+      ttft_ms: 12,
+      protocol: 'chat',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.queryByText('StaleProtocol')).not.toBeInTheDocument();
+    expect(screen.queryByText('stale-pong')).not.toBeInTheDocument();
+  });
 });

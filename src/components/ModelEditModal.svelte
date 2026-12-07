@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invokeTauri } from '../lib/api/tauri';
   import type { ModelMetaItem } from '../lib/api/types';
+  import { confirm } from '../lib/stores/confirm.svelte.ts';
   import { toast } from '../lib/stores/toast.svelte.ts';
 
   interface Props {
@@ -53,7 +54,7 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && model && !saving) {
+    if (e.key === 'Escape' && model && !saving && !confirm.state.open) {
       e.preventDefault();
       onClose();
     }

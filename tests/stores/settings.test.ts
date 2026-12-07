@@ -106,6 +106,39 @@ describe('settings store 串行保存链与 dirty-merge', () => {
     expect(diskState.listen_host).toBe('0.0.0.0');
   });
 
+  test('load() 与 persist() 并发重叠时，早发后到的旧 load() 不得覆盖新保存的内存配置', async () => {
+    let resolveSlowLoad!: (v: Partial<typeof settings.DEFAULT_CONFIG>) => void;
+    let getCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_app_settings') {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise((r) => {
+            resolveSlowLoad = r;
+          });
+        }
+        return { ...settings.DEFAULT_CONFIG };
+      }
+      if (cmd === 'save_app_settings') return '设置已成功保存';
+      return null;
+    });
+
+    const slowLoad = settings.load();
+    await Promise.resolve();
+
+    const saved = await settings.persist({ port: 9123, api_key: 'sk-fresh' });
+    expect(saved).toBe(true);
+    expect(settings.cfg.port).toBe(9123);
+    expect(settings.cfg.api_key).toBe('sk-fresh');
+
+    resolveSlowLoad({ ...settings.DEFAULT_CONFIG, port: 8787, api_key: 'sk-stale' });
+    await slowLoad;
+
+    expect(settings.cfg.port).toBe(9123);
+    expect(settings.cfg.api_key).toBe('sk-fresh');
+  });
+
   test('generateApiKey 生成 32 位十六进制随机串', () => {
     const key = settings.generateApiKey();
     expect(key).toMatch(/^[0-9a-f]{32}$/);

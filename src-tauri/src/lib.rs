@@ -174,6 +174,7 @@ pub struct AppConfigState(pub Mutex<AppConfig>);
 pub struct WindowSizeState {
     tx: SyncSender<()>,
     latest: std::sync::Arc<Mutex<(f64, f64)>>,
+    save_lock: std::sync::Arc<Mutex<()>>,
 }
 
 impl Default for WindowSizeState {
@@ -187,21 +188,28 @@ impl WindowSizeState {
         // 容量为 64 的同步信道仅传递信号 ()，配合 try_send 确保极高频事件不会阻塞 UI
         let (tx, rx) = sync_channel::<()>(64);
         let latest = std::sync::Arc::new(Mutex::new((0.0, 0.0)));
+        let save_lock = std::sync::Arc::new(Mutex::new(()));
         let latest_worker = latest.clone();
+        let save_lock_worker = save_lock.clone();
 
         std::thread::Builder::new()
             .name("window-resize-debouncer".into())
             .spawn(move || {
-                run_resize_worker_with_sink(
+                run_resize_worker_serialized_with_sink(
                     rx,
                     latest_worker,
+                    save_lock_worker,
                     std::time::Duration::from_millis(debounce_ms),
                     save_window_size,
                 );
             })
             .expect("failed to spawn window-resize-debouncer");
 
-        Self { tx, latest }
+        Self {
+            tx,
+            latest,
+            save_lock,
+        }
     }
 
     pub fn update(&self, width: f64, height: f64) {
@@ -218,6 +226,42 @@ impl WindowSizeState {
     }
 }
 
+pub(crate) fn run_resize_worker_serialized_with_sink<F>(
+    rx: Receiver<()>,
+    latest: std::sync::Arc<Mutex<(f64, f64)>>,
+    save_lock: std::sync::Arc<Mutex<()>>,
+    debounce_duration: std::time::Duration,
+    sink: F,
+) where
+    F: Fn(f64, f64),
+{
+    let flush_latest = || {
+        let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = latest.lock().map(|v| *v).unwrap_or((0.0, 0.0));
+        sink(w, h);
+    };
+    while let Ok(()) = rx.recv() {
+        loop {
+            match rx.recv_timeout(debounce_duration) {
+                Ok(()) => {
+                    // 防抖窗口内收到新事件通知，重置倒计时继续等待静默
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // 静默期满，先获取写入串行锁再读 latest 落盘，防止与同期同步 flush 乱序覆盖
+                    flush_latest();
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Sender 释放（程序退出），串行读取最新真实尺寸落盘并安全退出 worker
+                    flush_latest();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn run_resize_worker_with_sink<F>(
     rx: Receiver<()>,
     latest: std::sync::Arc<Mutex<(f64, f64)>>,
@@ -226,46 +270,36 @@ pub(crate) fn run_resize_worker_with_sink<F>(
 ) where
     F: Fn(f64, f64),
 {
-    while let Ok(()) = rx.recv() {
-        loop {
-            match rx.recv_timeout(debounce_duration) {
-                Ok(()) => {
-                    // 防抖窗口内收到新事件通知，重置倒计时继续等待静默
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    // 静默期满，严格从唯一真源 latest 中读取最新真实尺寸落盘
-                    let (w, h) = latest.lock().map(|v| *v).unwrap_or((0.0, 0.0));
-                    sink(w, h);
-                    break;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    // Sender 释放（程序退出），落盘最新真实尺寸并安全退出 worker
-                    let (w, h) = latest.lock().map(|v| *v).unwrap_or((0.0, 0.0));
-                    sink(w, h);
-                    return;
-                }
-            }
-        }
-    }
+    let local_lock = std::sync::Arc::new(Mutex::new(()));
+    run_resize_worker_serialized_with_sink(rx, latest, local_lock, debounce_duration, sink);
 }
+
+static WINDOW_SIZE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn window_state_path() -> PathBuf {
     // 复用 commands 的路径工具：%LOCALAPPDATA%\workbuddy2api
     commands::local_app_dir().join("window.json")
 }
 
-fn save_window_size(width: f64, height: f64) {
+pub(crate) fn write_window_size_to_path_serialized(path: &PathBuf, width: f64, height: f64) {
     if width < 200.0 || height < 200.0 {
         return;
     }
-    let path = window_state_path();
+    let _guard = WINDOW_SIZE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = path.with_extension("json.tmp");
     let payload = serde_json::json!({ "width": width, "height": height });
     if let Ok(raw) = serde_json::to_string_pretty(&payload) {
         if std::fs::write(&tmp, raw).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+fn save_window_size(width: f64, height: f64) {
+    let path = window_state_path();
+    write_window_size_to_path_serialized(&path, width, height);
 }
 
 /// 读取记忆的窗口逻辑尺寸；值 ≥ 400×300 才返回，读取失败静默跳过
@@ -288,6 +322,19 @@ fn track_window_resize(app: &tauri::AppHandle, logical_w: f64, logical_h: f64) {
     }
 }
 
+pub(crate) fn flush_latest_locked_with_sink<F: FnOnce(f64, f64)>(
+    latest: &Mutex<(f64, f64)>,
+    save_lock: &Mutex<()>,
+    sink: F,
+) {
+    let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (w, h) = latest.lock().map(|v| *v).unwrap_or((0.0, 0.0));
+    // 从未记录过尺寸（latest 仍是初值 0×0）时不得写盘，否则会用 0×0 覆盖既有记忆
+    if w > 0.0 && h > 0.0 {
+        sink(w, h);
+    }
+}
+
 /// 立即把 latest 中的最新逻辑尺寸落盘（跳过 500ms 去抖）。
 ///
 /// 存在意义：窗口关闭/销毁时距离最后一次 resize 往往不足 500ms，去抖 worker
@@ -296,11 +343,7 @@ pub(crate) fn flush_window_size_with_sink<F: FnOnce(f64, f64)>(
     state: &WindowSizeState,
     sink: F,
 ) {
-    let (w, h) = state.get_latest();
-    // 从未记录过尺寸（latest 仍是初值 0×0）时不得写盘，否则会用 0×0 覆盖既有记忆
-    if w > 0.0 && h > 0.0 {
-        sink(w, h);
-    }
+    flush_latest_locked_with_sink(&state.latest, &state.save_lock, sink);
 }
 
 fn flush_window_size_now(app: &tauri::AppHandle) {
@@ -444,6 +487,21 @@ fn save_app_settings(
     save_app_settings_with_writer(settings, &state.0, save_app_config)
 }
 
+pub(crate) fn spawn_tray_proxy_action<F>(
+    thread_name: &str,
+    action_lock: std::sync::Arc<Mutex<()>>,
+    action: F,
+) where
+    F: FnOnce() + Send + 'static,
+{
+    let _ = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _guard = action_lock.lock().unwrap_or_else(|e| e.into_inner());
+            action();
+        });
+}
+
 pub fn update_tray_status<R: tauri::Runtime>(
     proxy_handle: &ProxyHandle,
     status_item: &MenuItem<R>,
@@ -512,6 +570,8 @@ pub fn run_app() {
             let status_item_click = status_item.clone();
             let toggle_item_click = toggle_item.clone();
 
+            let tray_action_lock = std::sync::Arc::new(Mutex::new(()));
+
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().expect("应用图标缺失"))
                 .tooltip("WorkBuddy2API 桌面控制台")
@@ -525,44 +585,72 @@ pub fn run_app() {
                             show_or_recreate_main_window(app_handle);
                         }
                         "toggle_core" => {
-                            if let Some(handle) = proxy_opt {
-                                let mut is_running = false;
-                                if let Ok(mut guard) = handle.0.lock() {
-                                    if let Some(child) = guard.as_mut() {
-                                        if child.try_wait().map(|s| s.is_none()).unwrap_or(false) {
-                                            is_running = true;
+                            let app_handle = app_handle.clone();
+                            let status_item = status_item_menu.clone();
+                            let toggle_item = toggle_item_menu.clone();
+                            spawn_tray_proxy_action(
+                                "tray-toggle-core",
+                                tray_action_lock.clone(),
+                                move || {
+                                    if let Some(handle) = app_handle.try_state::<ProxyHandle>() {
+                                        let mut is_running = false;
+                                        if let Ok(mut guard) = handle.0.lock() {
+                                            if let Some(child) = guard.as_mut() {
+                                                if child
+                                                    .try_wait()
+                                                    .map(|s| s.is_none())
+                                                    .unwrap_or(false)
+                                                {
+                                                    is_running = true;
+                                                }
+                                            }
                                         }
+                                        if is_running {
+                                            let _ = commands::proxy_stop(
+                                                handle.clone(),
+                                                app_handle.clone(),
+                                            );
+                                        } else {
+                                            // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
+                                            let cfg = load_app_config();
+                                            let _ = commands::proxy_start(
+                                                handle.clone(),
+                                                app_handle.clone(),
+                                                Some(cfg.port),
+                                                Some(cfg.desensitize),
+                                            );
+                                        }
+                                        update_tray_status(&handle, &status_item, &toggle_item);
                                     }
-                                }
-                                if is_running {
-                                    let _ = commands::proxy_stop(handle.clone(), app_handle.clone());
-                                } else {
-                                    // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
-                                    let cfg = load_app_config();
-                                    let _ = commands::proxy_start(
-                                        handle.clone(),
-                                        app_handle.clone(),
-                                        Some(cfg.port),
-                                        Some(cfg.desensitize),
-                                    );
-                                }
-                                update_tray_status(&handle, &status_item_menu, &toggle_item_menu);
-                            }
+                                },
+                            );
                         }
                         "restart_core" => {
-                            if let Some(handle) = proxy_opt {
-                                // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
-                                let cfg = load_app_config();
-                                let _ = commands::proxy_stop(handle.clone(), app_handle.clone());
-                                std::thread::sleep(std::time::Duration::from_millis(350));
-                                let _ = commands::proxy_start(
-                                    handle.clone(),
-                                    app_handle.clone(),
-                                    Some(cfg.port),
-                                    Some(cfg.desensitize),
-                                );
-                                update_tray_status(&handle, &status_item_menu, &toggle_item_menu);
-                            }
+                            let app_handle = app_handle.clone();
+                            let status_item = status_item_menu.clone();
+                            let toggle_item = toggle_item_menu.clone();
+                            spawn_tray_proxy_action(
+                                "tray-restart-core",
+                                tray_action_lock.clone(),
+                                move || {
+                                    if let Some(handle) = app_handle.try_state::<ProxyHandle>() {
+                                        // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
+                                        let cfg = load_app_config();
+                                        let _ = commands::proxy_stop(
+                                            handle.clone(),
+                                            app_handle.clone(),
+                                        );
+                                        std::thread::sleep(std::time::Duration::from_millis(350));
+                                        let _ = commands::proxy_start(
+                                            handle.clone(),
+                                            app_handle.clone(),
+                                            Some(cfg.port),
+                                            Some(cfg.desensitize),
+                                        );
+                                        update_tray_status(&handle, &status_item, &toggle_item);
+                                    }
+                                },
+                            );
                         }
                         "quit" => {
                             // ⚠️ 退出路径全程非阻塞（on_menu_event 在主线程执行，
@@ -962,6 +1050,111 @@ mod window_resize_tests {
         let state = WindowSizeState::new(30);
         state.update(1024.0, 768.0);
         assert_eq!(state.get_latest(), (1024.0, 768.0));
+    }
+
+    #[test]
+    fn test_window_size_serialized_worker_and_concurrent_file_writes() {
+        // 1. 验证 Worker 持有 save_lock 时读取 latest 严格串行化，不发生乱序回写
+        let (tx, rx) = sync_channel::<()>(16);
+        let latest = Arc::new(Mutex::new((800.0, 600.0)));
+        let save_lock = Arc::new(Mutex::new(()));
+        let writes = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+
+        let l_worker = latest.clone();
+        let lock_worker = save_lock.clone();
+        let w_worker = writes.clone();
+        let worker = std::thread::spawn(move || {
+            run_resize_worker_serialized_with_sink(
+                rx,
+                l_worker,
+                lock_worker,
+                std::time::Duration::from_millis(30),
+                move |w, h| {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    w_worker.lock().unwrap().push((w, h));
+                },
+            );
+        });
+
+        tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // 模拟关窗路径在 worker 写盘窗口期内更新为新尺寸并用同一把 save_lock flush
+        *latest.lock().unwrap() = (1280.0, 820.0);
+        let w_flush = writes.clone();
+        flush_latest_locked_with_sink(&latest, &save_lock, move |w, h| {
+            w_flush.lock().unwrap().push((w, h));
+        });
+
+        drop(tx);
+        worker.join().unwrap();
+        let recorded = writes.lock().unwrap();
+        assert_eq!(
+            *recorded.last().unwrap(),
+            (1280.0, 820.0),
+            "最终落盘必须稳定收敛为最新尺寸，绝不被旧快照覆盖"
+        );
+
+        // 2. 验证 write_window_size_to_path_serialized 多线程写同一路径不丢盘、不损坏 JSON
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb2a_winsize_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let target = tmp_dir.join("window.json");
+
+        let mut threads = Vec::new();
+        for i in 0..8 {
+            let p = target.clone();
+            threads.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    write_window_size_to_path_serialized(
+                        &p,
+                        800.0 + (i * 10 + j) as f64,
+                        600.0 + j as f64,
+                    );
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let raw = std::fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.get("width").and_then(|v| v.as_f64()).unwrap() >= 800.0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_spawn_tray_proxy_action_is_nonblocking_and_serialized() {
+        let lock = Arc::new(Mutex::new(()));
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let t0 = std::time::Instant::now();
+        let o1 = order.clone();
+        spawn_tray_proxy_action("test-tray-1", lock.clone(), move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            o1.lock().unwrap().push(1);
+        });
+        let elapsed_dispatch = t0.elapsed();
+        assert!(
+            elapsed_dispatch < std::time::Duration::from_millis(40),
+            "托盘事件派发必须立即返回，不得阻塞主线程（实际耗时 {:?}）",
+            elapsed_dispatch
+        );
+
+        let o2 = order.clone();
+        spawn_tray_proxy_action("test-tray-2", lock, move || {
+            o2.lock().unwrap().push(2);
+            let _ = done_tx.send(());
+        });
+
+        done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
     }
 
     #[test]
