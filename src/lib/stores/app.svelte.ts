@@ -1,0 +1,422 @@
+import { invokeTauri, isTauriEnv, listenTauriEvent } from '../api/tauri';
+import type { AccountItem } from '../api/types';
+import { createSeq } from '../domain/guards';
+import { settings } from './settings.svelte.ts';
+import { toast } from './toast.svelte.ts';
+import { updateStore } from './update.svelte.ts';
+
+export type Workspace = 'overview' | 'accounts' | 'models' | 'observability' | 'settings';
+export type ModelsSub = 'matrix' | 'agents';
+export type ObservabilitySub = 'usage' | 'logs' | 'debug';
+
+const TAB_STORAGE_KEY = 'workbuddy2api.tab';
+const HEALTH_POLL_INTERVAL_MS = 5000;
+const POST_ACTION_HEALTH_DELAY_MS = 600;
+
+let workspace = $state<Workspace>('overview');
+let modelsSub = $state<ModelsSub>('matrix');
+let observabilitySub = $state<ObservabilitySub>('usage');
+let oauthDrawerOpen = $state(false);
+
+let running = $state(false);
+let lifecyclePending = $state(false);
+let awaitingPostActionHealth = $state(false);
+let activeAccountName = $state('');
+let lastHealthTime = $state('');
+let runtimeModeLabel = $state('—');
+
+const healthSeq = createSeq();
+const statusListeners = new Set<(nextRunning: boolean) => void>();
+
+let healthPollTimer: ReturnType<typeof setInterval> | null = null;
+let postActionHealthTimer: ReturnType<typeof setTimeout> | null = null;
+let bootAutoStartTimer: ReturnType<typeof setTimeout> | null = null;
+let bootUpdateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+let unlistenProxyStatus: (() => void) | null = null;
+
+function setRunningState(next: boolean): void {
+  if (running === next) return;
+  running = next;
+  for (const listener of [...statusListeners]) {
+    try {
+      listener(next);
+    } catch {
+      // 忽略订阅者内部异常，防止影响其它状态更新
+    }
+  }
+}
+
+function formatNowTime(): string {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function clearPostActionTimer(): void {
+  if (postActionHealthTimer !== null) {
+    clearTimeout(postActionHealthTimer);
+    postActionHealthTimer = null;
+  }
+}
+
+function clearBootTimers(): void {
+  if (bootAutoStartTimer !== null) {
+    clearTimeout(bootAutoStartTimer);
+    bootAutoStartTimer = null;
+  }
+  if (bootUpdateCheckTimer !== null) {
+    clearTimeout(bootUpdateCheckTimer);
+    bootUpdateCheckTimer = null;
+  }
+}
+
+function serializeCurrentTab(): string {
+  if (workspace === 'overview') return 'overview';
+  if (workspace === 'models') return modelsSub === 'agents' ? 'agents' : 'models';
+  if (workspace === 'observability') return observabilitySub;
+  return workspace;
+}
+
+function persistTabToStorage(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(TAB_STORAGE_KEY, serializeCurrentTab());
+  } catch {
+    // ignore sessionStorage failures
+  }
+}
+
+async function refreshActiveAccountName(): Promise<void> {
+  try {
+    const accounts = await invokeTauri<AccountItem[]>('accounts_list', {});
+    const active = Array.isArray(accounts) ? accounts.find((a) => a.is_active) : undefined;
+    activeAccountName = active ? active.nickname || active.phone_number || active.uid : '';
+  } catch {
+    // 账号刷新失败不破坏健康状态
+  }
+}
+
+export const app = {
+  get workspace(): Workspace {
+    return workspace;
+  },
+
+  get modelsSub(): ModelsSub {
+    return modelsSub;
+  },
+
+  get observabilitySub(): ObservabilitySub {
+    return observabilitySub;
+  },
+
+  get oauthDrawerOpen(): boolean {
+    return oauthDrawerOpen;
+  },
+
+  get running(): boolean {
+    return running;
+  },
+
+  get lifecyclePending(): boolean {
+    return lifecyclePending;
+  },
+
+  get awaitingPostActionHealth(): boolean {
+    return awaitingPostActionHealth;
+  },
+
+  get activeAccountName(): string {
+    return activeAccountName;
+  },
+
+  get lastHealthTime(): string {
+    return lastHealthTime;
+  },
+
+  get runtimeModeLabel(): string {
+    return runtimeModeLabel;
+  },
+
+  get canStart(): boolean {
+    return !running && !lifecyclePending && !awaitingPostActionHealth;
+  },
+
+  get canStop(): boolean {
+    return running && !lifecyclePending;
+  },
+
+  get canRestart(): boolean {
+    return running && !lifecyclePending;
+  },
+
+  onServiceStatusChange(fn: (nextRunning: boolean) => void): () => void {
+    statusListeners.add(fn);
+    return () => {
+      statusListeners.delete(fn);
+    };
+  },
+
+  setOAuthDrawerOpen(open: boolean): void {
+    oauthDrawerOpen = open;
+    if (open && workspace !== 'accounts') {
+      workspace = 'accounts';
+      persistTabToStorage();
+    }
+  },
+
+  setWorkspace(ws: Workspace, sub?: ModelsSub | ObservabilitySub): void {
+    workspace = ws;
+    if (ws === 'models' && (sub === 'matrix' || sub === 'agents')) {
+      modelsSub = sub;
+    } else if (ws === 'observability' && (sub === 'usage' || sub === 'logs' || sub === 'debug')) {
+      observabilitySub = sub;
+    }
+    if (ws !== 'accounts') {
+      oauthDrawerOpen = false;
+    }
+    persistTabToStorage();
+  },
+
+  restoreWorkspaceFromStorage(): void {
+    if (typeof sessionStorage === 'undefined') return;
+    let raw: string | null = null;
+    try {
+      raw = sessionStorage.getItem(TAB_STORAGE_KEY);
+    } catch {
+      raw = null;
+    }
+    if (!raw) return;
+
+    oauthDrawerOpen = false;
+    switch (raw) {
+      case 'overview':
+      case 'dashboard':
+        workspace = 'overview';
+        break;
+      case 'accounts':
+        workspace = 'accounts';
+        break;
+      case 'oauth':
+        workspace = 'accounts';
+        oauthDrawerOpen = true;
+        break;
+      case 'models':
+      case 'matrix':
+        workspace = 'models';
+        modelsSub = 'matrix';
+        break;
+      case 'agents':
+        workspace = 'models';
+        modelsSub = 'agents';
+        break;
+      case 'observability':
+      case 'usage':
+        workspace = 'observability';
+        observabilitySub = 'usage';
+        break;
+      case 'logs':
+        workspace = 'observability';
+        observabilitySub = 'logs';
+        break;
+      case 'debug':
+        workspace = 'observability';
+        observabilitySub = 'debug';
+        break;
+      case 'settings':
+        workspace = 'settings';
+        break;
+      default:
+        workspace = 'overview';
+    }
+  },
+
+  async checkHealth(): Promise<boolean> {
+    const seq = healthSeq.next();
+    try {
+      const res = await invokeTauri<{
+        status?: string;
+        mode?: string;
+        runtime_mode?: string;
+      }>('proxy_health', {});
+      if (!healthSeq.isCurrent(seq)) return running;
+
+      awaitingPostActionHealth = false;
+      const isOk = !res?.status || res.status === 'ok';
+      if (isOk) {
+        setRunningState(true);
+        runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
+        lastHealthTime = formatNowTime();
+        void refreshActiveAccountName();
+        return true;
+      }
+
+      setRunningState(false);
+      runtimeModeLabel = '—';
+      return false;
+    } catch {
+      if (!healthSeq.isCurrent(seq)) return running;
+      awaitingPostActionHealth = false;
+      setRunningState(false);
+      runtimeModeLabel = '—';
+      return false;
+    }
+  },
+
+  async startProxy(): Promise<void> {
+    if (lifecyclePending || running) return;
+    clearPostActionTimer();
+    healthSeq.invalidate();
+    lifecyclePending = true;
+    awaitingPostActionHealth = true;
+
+    try {
+      await invokeTauri('proxy_start', {
+        port: settings.cfg.port,
+        desensitize: settings.cfg.desensitize,
+      });
+      lifecyclePending = false;
+      toast.push(`反代服务已启动 (:${settings.cfg.port})`, 'success');
+      postActionHealthTimer = setTimeout(() => {
+        void this.checkHealth();
+      }, POST_ACTION_HEALTH_DELAY_MS);
+    } catch (err) {
+      lifecyclePending = false;
+      awaitingPostActionHealth = false;
+      toast.push(`启动反代服务失败: ${String(err)}`, 'error');
+    }
+  },
+
+  async stopProxy(): Promise<void> {
+    if (lifecyclePending) return;
+    clearPostActionTimer();
+    healthSeq.invalidate();
+    lifecyclePending = true;
+
+    try {
+      await invokeTauri('proxy_stop', {});
+      healthSeq.invalidate();
+      awaitingPostActionHealth = false;
+      setRunningState(false);
+      runtimeModeLabel = '—';
+      toast.push('反代服务已停止', 'info');
+    } catch (err) {
+      toast.push(`停止反代服务失败: ${String(err)}`, 'error');
+    } finally {
+      lifecyclePending = false;
+    }
+  },
+
+  async restartProxy(): Promise<void> {
+    if (lifecyclePending || !running) return;
+    clearPostActionTimer();
+    healthSeq.invalidate();
+    lifecyclePending = true;
+    awaitingPostActionHealth = true;
+
+    try {
+      await invokeTauri('proxy_restart', {
+        port: settings.cfg.port,
+        desensitize: settings.cfg.desensitize,
+      });
+      lifecyclePending = false;
+      toast.push('正在重启反代服务...', 'info');
+      postActionHealthTimer = setTimeout(() => {
+        void this.checkHealth();
+      }, POST_ACTION_HEALTH_DELAY_MS);
+    } catch (err) {
+      lifecyclePending = false;
+      awaitingPostActionHealth = false;
+      toast.push(`重启反代服务失败: ${String(err)}`, 'error');
+    }
+  },
+
+  startPolling(): void {
+    if (healthPollTimer !== null) return;
+    healthPollTimer = setInterval(() => {
+      void this.checkHealth();
+    }, HEALTH_POLL_INTERVAL_MS);
+  },
+
+  stopPolling(): void {
+    clearBootTimers();
+    clearPostActionTimer();
+    if (healthPollTimer !== null) {
+      clearInterval(healthPollTimer);
+      healthPollTimer = null;
+    }
+    if (unlistenProxyStatus) {
+      unlistenProxyStatus();
+      unlistenProxyStatus = null;
+    }
+  },
+
+  async boot(): Promise<void> {
+    this.restoreWorkspaceFromStorage();
+
+    if (isTauriEnv() && !unlistenProxyStatus) {
+      try {
+        unlistenProxyStatus = await listenTauriEvent<{ running?: boolean }>(
+          'proxy-status-changed',
+          (payload) => {
+            if (payload && typeof payload.running === 'boolean') {
+              if (payload.running) {
+                void this.checkHealth();
+              } else {
+                healthSeq.invalidate();
+                awaitingPostActionHealth = false;
+                setRunningState(false);
+                runtimeModeLabel = '—';
+              }
+            }
+          }
+        );
+      } catch {
+        unlistenProxyStatus = null;
+      }
+    }
+
+    const [isInitialStartup] = await Promise.all([
+      invokeTauri<boolean>('claim_initial_startup', {}).catch(() => false),
+      settings.load(),
+    ]);
+
+    await this.checkHealth();
+    await updateStore.resumeInFlight();
+
+    if (isInitialStartup) {
+      if (settings.cfg.auto_start_proxy && !running && !lifecyclePending) {
+        bootAutoStartTimer = setTimeout(() => {
+          bootAutoStartTimer = null;
+          if (!running && !lifecyclePending) {
+            void this.startProxy();
+          }
+        }, 800);
+      }
+
+      bootUpdateCheckTimer = setTimeout(() => {
+        bootUpdateCheckTimer = null;
+        void updateStore.check({ silent: true });
+      }, 1500);
+    }
+
+    this.startPolling();
+  },
+
+  resetForTest(): void {
+    this.stopPolling();
+    healthSeq.invalidate();
+    statusListeners.clear();
+    workspace = 'overview';
+    modelsSub = 'matrix';
+    observabilitySub = 'usage';
+    oauthDrawerOpen = false;
+    running = false;
+    lifecyclePending = false;
+    awaitingPostActionHealth = false;
+    activeAccountName = '';
+    lastHealthTime = '';
+    runtimeModeLabel = '—';
+  },
+};
