@@ -21,8 +21,8 @@ Tauri v2 桌面应用 + Python 反代内核。
 ./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：930 passed 为当前基线 (含长思考超时、防惊群、BOM 配置读取、全池冷却 429、tool_calls 缺 usage 观测、Schema 关键字类型纠偏与「安装包内置运行时」契约)
 ./.venv/Scripts/python.exe tests/run_isolated_tests.py   # 同上，但在「禁真实 DNS/socket + 用户目录指向临时目录 + 清空 WORKBUDDY* 环境变量」下再跑一遍
 npm run check                                     # 前端类型与 Svelte 模板检查：svelte-check 0 errors
-npm test                                          # 前端：node --test 273 passed + vitest 23 files (63 tests) passed
-cd src-tauri && cargo test --locked --quiet       # Rust：140 passed
+npm test                                          # 前端：node --test 274 passed + vitest 23 files (63 tests) passed
+cd src-tauri && cargo test --locked --quiet       # Rust：143 passed
 ```
 
 ⚠️ **裸 `python -m pytest` 会失败**（`No module named pytest`）——`python` 命中的是
@@ -295,16 +295,26 @@ workbuddy2api.exe (GUI)
   `AppUpdateInfo.current_sha` = 烘焙 sha；**不得**再引入任何「读工作树 HEAD 做版本判定」
   的入口（`read_git_head` 及其单测已随此修复一并删除，留着只会被误用）。
 
+  ⚠️ **本地未推送领先提交必须先判本地祖先，绝不能因 compare 404 误报更新（2026-12-07 修复）**：
+  当运行产物构建于尚未推送到 GitHub 的本地领先提交（如 `acce115` → 远端 `7b08a3f`）时，
+  GitHub `/compare/{current}...{target}` 会因远端不存在 `current_sha` 返回 404；若直接走
+  `decide(..., None)` 会把本地领先误报成「发现新版本 · 本次更新包含若干改进与修复」。
+  `evaluate_source_update` 必须在调用 `fetch_compare` 前先通过本地 `.git`
+  `is_commit_ancestor(root, target_sha, current_sha)`（`git merge-base --is-ancestor`，纯本地查询、零网络、
+  不做 `git fetch`）确认 `target_sha` 是否已包含在 `current_sha` 历史中：命中即直接判为
+  「当前构建本地领先远端，无需更新」（`update_available = false`），且 `cache_entry_still_valid`
+  同步拦截 `target_sha` 已是当前祖先的陈旧缓存。
   ⚠️ **`ahead_by == 0` 但 tip 不同 ⇒ 本地领先，必须判「无更新」**——报成「有更新」会诱导
-  用户用远端覆盖掉自己的提交，这是本模块最危险的误报。`compare` 失败（限流/本地独有提交 404）
-  时 `behind = None`，UI 显示「有更新、数量未知」，**绝不编造数字**。
+  用户用远端覆盖掉自己的提交，这是本模块最危险的误报。仅当 `target_sha` 确实不在本地历史中
+  且 `compare` 失败（限流/分叉本地提交 404）时，才保持 `behind = None` + `update_available = true`
+  （「有更新、数量未知」），**绝不编造数字**。
   结果缓存 TTL：**有更新 24h / 无更新 10min / 失败 1h**，以「本地 HEAD + 分支」为键——
   更新或切分支后立即失效。⚠️ **键里没有远端 tip，「无更新」必须短缓存**：远端推了新提交
   而本机 exe 未变时键照旧命中，长缓存会把远端新提交挡在门外，弹窗复读启动时的
   「已是最新」且不发请求（真实踩到：exe=3d094fc、远端已到 514fad9，点「检查更新」
-  毫无反应）。双保险：前端入口点击必须传 `force: true` 实时实查（`update-check.js`
-  的入口 onClick；启动静默检查保持走缓存以省 API）。契约锁定：
-  `tests/test_app_update_contract.test.js` 的缓存 TTL 与 force 断言。
+  毫无反应）。双保险：前端入口点击必须传 `force: true` 实时实查（`update.svelte.ts`
+  的 `openModal()`；启动静默检查保持走缓存以省 API）。契约锁定：
+  `tests/test_app_update_contract.test.js` 的祖先判定、缓存 TTL 与 force 断言。
 
   ⚠️ **健康检查端口不得写死 8787**（与 Hermes 检测同一条铁律）：端口可配置，用户配成 9000 时
   新版会正常监听 9000，而写死 8787 的探活必然失败 → 90s 后误判 `startup-unhealthy`

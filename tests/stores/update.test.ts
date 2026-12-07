@@ -38,7 +38,7 @@ describe('updateStore', () => {
     expect(FAILURE_HINTS['updater-gone']).toBeTruthy();
   });
 
-  test('check 默认 force=false；手动检查传入 force=true', async () => {
+  test('check 默认 force=false；手动检查传入 force=true；本地领先时展示 backend message', async () => {
     mockInvoke.mockResolvedValue({
       supported: true,
       branch: 'main',
@@ -48,6 +48,7 @@ describe('updateStore', () => {
       commits: [],
       update_root: 'D:/repo',
       fetched_at: 0,
+      message: '分支 main · 1234567（本地领先远端 7b08a3f，无需更新）',
     });
 
     await updateStore.check({ silent: true });
@@ -56,6 +57,8 @@ describe('updateStore', () => {
     await updateStore.check({ silent: false, force: true });
     expect(mockInvoke).toHaveBeenLastCalledWith('check_app_update', { force: true });
     expect(updateStore.modalOpen).toBe(true);
+    expect(updateStore.statusState.title).toBe('当前已是最新版本');
+    expect(updateStore.statusState.detail).toContain('本地领先远端');
   });
 
   test('resumeInFlight 先询问 app_update_resume，存活时才打开弹窗并在 done/failed 时恢复关闭能力', async () => {

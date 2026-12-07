@@ -82,6 +82,19 @@ test('检测走 GitHub API：tip SHA + compare，且不做 git fetch 轮询', ()
   );
 });
 
+test('本地未推送领先提交必须通过本地祖先判定拦截（防止 compare 404 误报有更新）', () => {
+  assert.ok(
+    /fn is_commit_ancestor\s*\(/.test(updateRsProduction) &&
+      updateRsProduction.includes('merge-base') &&
+      updateRsProduction.includes('--is-ancestor'),
+    'update.rs 缺少本地 git merge-base --is-ancestor 祖先判定：本地未推送构建会被 compare 404 误报发现新版本'
+  );
+  assert.ok(
+    /is_commit_ancestor\s*\(\s*root\s*,\s*target_sha\s*,\s*current_sha\s*\)|is_commit_ancestor\s*\(\s*&root\s*,\s*&target_sha\s*,\s*&current_sha\s*\)/.test(updateRsProduction),
+    'evaluate_source_update / check_app_update 未在走 compare 前用 is_commit_ancestor 排除本地领先提交'
+  );
+});
+
 test('ahead_by==0 但 tip 不同必须判为「无更新」（本地领先防误报）', () => {
   // 这是最危险的误报：把「本地领先」说成「有更新」会诱导用户用远端覆盖自己的提交。
   const decideIdx = updateRsCode.indexOf('fn decide(');

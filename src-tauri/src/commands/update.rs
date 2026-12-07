@@ -290,6 +290,91 @@ fn decide(
     }
 }
 
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// 检查 `ancestor` 是否已是 `descendant` 的祖先（纯本地 `.git` 查询，零网络、不做 `git fetch`）。
+///
+/// 当本地构建自未推送的领先提交时，GitHub `/compare/{current}...{target}` 会返回 404；
+/// 只要远端 `target_sha` 已经在本地 `current_sha` 的提交历史中，即可确认当前构建已包含全部远端提交。
+fn is_commit_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+    if !is_sha(ancestor) || !is_sha(descendant) {
+        return false;
+    }
+    if ancestor.eq_ignore_ascii_case(descendant) {
+        return true;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    matches!(cmd.output(), Ok(out) if out.status.success())
+}
+
+fn cache_entry_still_valid(
+    root: &Path,
+    cached: &AppUpdateInfo,
+    current_sha: &str,
+    branch: &str,
+    now: i64,
+) -> bool {
+    if !cache_is_fresh(cached, current_sha, branch, now) {
+        return false;
+    }
+    if cached.update_available {
+        if let Some(target) = cached.target_sha.as_deref() {
+            if target == current_sha || is_commit_ancestor(root, target, current_sha) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn evaluate_source_update<F, Fut>(
+    root: &Path,
+    current_sha: &str,
+    target_sha: &str,
+    fetch_compare_fn: F,
+) -> (Option<u32>, bool, Vec<UpdateCommit>, Option<String>)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<(u32, Vec<UpdateCommit>)>>,
+{
+    if target_sha == current_sha {
+        return (Some(0), false, Vec::new(), None);
+    }
+    if is_commit_ancestor(root, target_sha, current_sha) {
+        let msg = format!(
+            "当前构建 ({}) 本地领先远端 ({})，无需更新",
+            short_sha(current_sha),
+            short_sha(target_sha)
+        );
+        return (Some(0), false, Vec::new(), Some(msg));
+    }
+    let compared = fetch_compare_fn().await;
+    let (behind, available, commits) = decide(current_sha, target_sha, compared);
+    let message = if !available {
+        Some(format!(
+            "当前构建 ({}) 本地领先远端 ({})，无需更新",
+            short_sha(current_sha),
+            short_sha(target_sha)
+        ))
+    } else {
+        None
+    };
+    (behind, available, commits, message)
+}
+
 // ---------------------------------------------------------------------------
 // 网络：GitHub API
 // ---------------------------------------------------------------------------
@@ -604,7 +689,9 @@ pub async fn check_app_update(force: Option<bool>) -> Result<AppUpdateInfo, Stri
     // 缓存命中直接返回（force=true 绕过）
     if !force.unwrap_or(false) {
         if let Some(cached) = read_cache() {
-            if cached.supported && cache_is_fresh(&cached, &current_sha, &branch, now) {
+            if cached.supported
+                && cache_entry_still_valid(&root, &cached, &current_sha, &branch, now)
+            {
                 // dirty 随时可变，始终以本次实读为准
                 return Ok(AppUpdateInfo {
                     dirty,
@@ -617,12 +704,13 @@ pub async fn check_app_update(force: Option<bool>) -> Result<AppUpdateInfo, Stri
 
     let result = match fetch_target_sha(SLUG, &branch).await {
         Ok(target_sha) => {
-            let compared = if target_sha == current_sha {
-                None
-            } else {
-                fetch_compare(SLUG, &current_sha, &target_sha).await
-            };
-            let (behind, update_available, commits) = decide(&current_sha, &target_sha, compared);
+            let (behind, update_available, commits, message) = evaluate_source_update(
+                &root,
+                &current_sha,
+                &target_sha,
+                || fetch_compare(SLUG, &current_sha, &target_sha),
+            )
+            .await;
             AppUpdateInfo {
                 supported: true,
                 reason: None,
@@ -636,7 +724,7 @@ pub async fn check_app_update(force: Option<bool>) -> Result<AppUpdateInfo, Stri
                 update_root: root_str.clone(),
                 fetched_at: now,
                 error: None,
-                message: None,
+                message,
                 ..Default::default()
             }
         }
@@ -1897,6 +1985,123 @@ mod tests {
             req_without.headers().get("accept").and_then(|v| v.to_str().ok()),
             Some("application/vnd.github.sha")
         );
+    }
+
+    fn git_rev_parse_head(root: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn is_commit_ancestor_detects_local_ahead_and_rejects_behind_or_unknown() {
+        let root = tmp_dir("ancestor_check");
+        git_init_commit(&root);
+        let c0 = git_rev_parse_head(&root);
+
+        std::fs::write(root.join("file.txt"), "local-ahead-1").unwrap();
+        git_run(&root, &["add", "-A"]);
+        git_run(&root, &["commit", "-q", "-m", "local ahead"]);
+        let c1 = git_rev_parse_head(&root);
+
+        assert!(
+            is_commit_ancestor(&root, &c0, &c1),
+            "远端提交 {c0} 是本地提交 {c1} 的祖先，应识别为本地领先"
+        );
+        assert!(
+            !is_commit_ancestor(&root, &c1, &c0),
+            "本地落后场景不得误判为祖先"
+        );
+        assert!(
+            !is_commit_ancestor(&root, SHA_B, &c1),
+            "本地不存在的远端提交不得判为祖先"
+        );
+        assert!(
+            !is_commit_ancestor(&root, "unknown", &c1),
+            "unknown 构建 SHA 应安全降级为 false"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evaluate_source_update_reports_no_update_when_local_is_ahead_even_if_compare_would_404() {
+        let root = tmp_dir("local_ahead_no_404_false_positive");
+        git_init_commit(&root);
+        let remote_tip = git_rev_parse_head(&root);
+
+        // 本地继续提交（未推送到 GitHub，远端 compare 会返回 404 -> None）
+        std::fs::write(root.join("file.txt"), "local-build").unwrap();
+        git_run(&root, &["add", "-A"]);
+        git_run(&root, &["commit", "-q", "-m", "unpushed local build"]);
+        let local_build = git_rev_parse_head(&root);
+
+        let (behind, available, commits, message) =
+            tauri::async_runtime::block_on(evaluate_source_update(
+                &root,
+                &local_build,
+                &remote_tip,
+                || async { None },
+            ));
+        assert_eq!(behind, Some(0));
+        assert!(
+            !available,
+            "本地提交领先未推送时不得因远端 compare 404 误报发现新版本"
+        );
+        assert!(commits.is_empty());
+        assert!(
+            message.as_deref().unwrap_or("").contains("本地领先"),
+            "本地领先时应给出明确说明，实际 message={message:?}"
+        );
+
+        // 反向验证：远端出现本地不存在的新提交且 compare 失败时，仍诚实报未知更新
+        let (behind2, available2, _, _) =
+            tauri::async_runtime::block_on(evaluate_source_update(
+                &root,
+                &local_build,
+                SHA_B,
+                || async { None },
+            ));
+        assert_eq!(behind2, None);
+        assert!(available2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_bypass_cached_update_when_target_is_now_local_ancestor() {
+        let root = tmp_dir("cache_stale_ahead");
+        git_init_commit(&root);
+        let remote_tip = git_rev_parse_head(&root);
+
+        std::fs::write(root.join("file.txt"), "local-build").unwrap();
+        git_run(&root, &["add", "-A"]);
+        git_run(&root, &["commit", "-q", "-m", "local build"]);
+        let local_build = git_rev_parse_head(&root);
+
+        let stale_cached = AppUpdateInfo {
+            supported: true,
+            branch: "main".into(),
+            current_sha: local_build.clone(),
+            target_sha: Some(remote_tip),
+            update_available: true,
+            fetched_at: 1_000_000,
+            ..Default::default()
+        };
+
+        assert!(
+            !cache_entry_still_valid(&root, &stale_cached, &local_build, "main", 1_000_500),
+            "若缓存宣称有更新但 target_sha 已是当前构建的祖先，不得继续复用陈旧误报缓存"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

@@ -281,7 +281,7 @@ export const updateStore = {
         statusState = {
           tone: 'ok',
           title: '当前已是最新版本',
-          detail: `分支 ${res.branch || 'main'}${shortSha ? ` · ${shortSha}` : ''}`,
+          detail: res.message || `分支 ${res.branch || 'main'}${shortSha ? ` · ${shortSha}` : ''}`,
           releaseUrl: null,
         };
       }
