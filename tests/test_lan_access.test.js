@@ -22,8 +22,11 @@ const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 const CONVERTER = JS('converter.py');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
-const SETTINGS_JS = JS('src/settings.js');
-const INDEX_HTML = JS('index.html');
+const SETTINGS_JS = [
+  JS('src/lib/stores/settings.svelte.ts'),
+  JS('src/views/SettingsView.svelte'),
+].join('\n');
+const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('前置事实：内核支持 --host 且非回环无密钥时拒绝启动', () => {
   assert.ok(CONVERTER.includes('"--host"'), 'converter.py 缺少 --host 参数');
@@ -116,10 +119,10 @@ test('前端逻辑：无密钥时不允许开启局域网访问', () => {
     /api_key|apiKeyCache/.test(seg),
     '开启局域网访问前必须校验已设置密钥（无密钥时内核会拒绝启动）'
   );
-  // buildSettingsPayload 必须带上（整对象覆盖写盘）
-  const fn = SETTINGS_JS.match(/const buildSettingsPayload[\s\S]{0,1200}/)?.[0] || '';
+  // DEFAULT_CONFIG/buildSettingsPayload 必须带上 listen_host（整对象覆盖写盘）
+  const fn = SETTINGS_JS.match(/DEFAULT_CONFIG[\s\S]{0,1200}/)?.[0] || '';
   assert.ok(
     fn.includes('listen_host'),
-    'buildSettingsPayload 必须显式带上 listen_host，否则被 serde default 抹回 127.0.0.1'
+    'DEFAULT_CONFIG 必须显式带上 listen_host，否则被 serde default 抹回 127.0.0.1'
   );
 });

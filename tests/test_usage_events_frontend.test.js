@@ -16,8 +16,8 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const USAGE_JS = JS('src/usage.js');
-const INDEX_HTML = JS('index.html');
+const OBS_SVELTE = JS('src/views/ObservabilityView.svelte');
+const USAGE_DOMAIN = JS('src/lib/domain/usage.ts');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
 
@@ -80,62 +80,63 @@ test('Rust 侧提供按模型分组分析且在过滤后全集上计算', () => 
 
 test('前端用量页提供明细筛选控件（模型/状态）', () => {
   assert.ok(
-    INDEX_HTML.includes('usage-events-model') || INDEX_HTML.includes('input-usage-model'),
-    'index.html 缺少模型筛选输入框'
+    OBS_SVELTE.includes('id="input-usage-model"'),
+    'ObservabilityView.svelte 缺少模型筛选输入框'
   );
   assert.ok(
-    INDEX_HTML.includes('select-usage-status'),
-    'index.html 缺少状态筛选下拉框'
+    OBS_SVELTE.includes('id="select-usage-status"'),
+    'ObservabilityView.svelte 缺少状态筛选下拉框'
   );
 });
 
 test('前端用量页提供明细分页与明细表容器', () => {
   assert.ok(
-    INDEX_HTML.includes('usage-events-body') || INDEX_HTML.includes('usage-events-table'),
-    'index.html 缺少明细表容器'
+    OBS_SVELTE.includes('id="usage-events-table"'),
+    'ObservabilityView.svelte 缺少明细表容器'
   );
   assert.ok(
-    INDEX_HTML.includes('usage-page-prev') && INDEX_HTML.includes('usage-page-next'),
-    'index.html 缺少分页按钮'
+    OBS_SVELTE.includes('id="usage-page-prev"') && OBS_SVELTE.includes('id="usage-page-next"'),
+    'ObservabilityView.svelte 缺少分页按钮'
   );
   assert.ok(
-    INDEX_HTML.includes('usage-page-info'),
-    'index.html 缺少页码信息展示位'
+    OBS_SVELTE.includes('id="usage-page-info"'),
+    'ObservabilityView.svelte 缺少页码信息展示位'
   );
 });
 
-test('usage.js 调用 usage_events 并渲染明细（失败原因/降级链路）', () => {
+test('ObservabilityView 调用 usage_events 并渲染明细（失败原因/降级链路）', () => {
   assert.ok(
-    USAGE_JS.includes("invokeTauri('usage_events'"),
-    "usage.js 未调用 usage_events 命令"
+    OBS_SVELTE.includes("invokeTauri<UsageEventsResponse>('usage_events'"),
+    'ObservabilityView.svelte 未调用 usage_events 命令'
   );
   assert.ok(
-    USAGE_JS.includes('renderUsageEvents') || USAGE_JS.includes('loadUsageEvents'),
-    'usage.js 缺少明细渲染/加载函数'
+    OBS_SVELTE.includes('fetchUsageEvents'),
+    'ObservabilityView.svelte 缺少明细加载函数'
   );
   // 失败原因与降级链路要有展示
   assert.ok(
-    USAGE_JS.includes('fallback_reason') || USAGE_JS.includes('requested_model'),
-    'usage.js 未展示降级链路（requested → actual）'
+    OBS_SVELTE.includes('ev.fallback_reason') && OBS_SVELTE.includes('ev.requested_model'),
+    'ObservabilityView.svelte 未展示降级链路（requested_model / actual_model / fallback_reason）'
   );
-  // XSS 防护：动态插值必须走 esc()
+  // XSS 防护：采用 Svelte 原生文本插值，禁止 {@html / innerHTML
   assert.ok(
-    /esc\(/.test(USAGE_JS),
-    'usage.js 明细渲染必须使用 esc() 转义'
+    !/{@html|innerHTML/.test(OBS_SVELTE),
+    'ObservabilityView.svelte 明细渲染不得使用 {@html 或 innerHTML'
   );
 });
 
-test('usage.js 明细分页防竞态并复用范围选择器', () => {
+test('ObservabilityView 明细分页防竞态并复用范围选择器', () => {
   assert.ok(
-    /_usageEventsSeq|_eventsSeq/.test(USAGE_JS),
-    'usage.js 明细分页缺少请求序号防竞态'
+    /const\s+eventsSeq\s*=\s*createSeq\(\)/.test(OBS_SVELTE) &&
+      OBS_SVELTE.includes('if (!eventsSeq.isCurrent(seq)) return;'),
+    'ObservabilityView.svelte 明细分页缺少请求序号防竞态'
   );
   assert.ok(
-    USAGE_JS.includes('readUsageRange') && /rangeToSinceMs|sinceMs/.test(USAGE_JS),
-    'usage.js 明细查询应复用时间范围选择器换算 sinceMs（camelCase，Tauri IPC 键名）'
+    USAGE_DOMAIN.includes('rangeToSinceMs') && OBS_SVELTE.includes('sinceMs: rangeToSinceMs(range)'),
+    'ObservabilityView.svelte 明细查询应复用时间范围选择器换算 sinceMs（camelCase，Tauri IPC 键名）'
   );
   assert.ok(
-    !/since_ms|page_size/.test(USAGE_JS),
-    'usage.js 的 invoke 载荷不得用 snake_case 键名（Tauri 默认 camelCase，写成 snake_case 会被静默丢弃）'
+    !/since_ms|page_size/.test(OBS_SVELTE),
+    'ObservabilityView.svelte 的 invoke 载荷不得用 snake_case 键名（Tauri 默认 camelCase，写成 snake_case 会被静默丢弃）'
   );
 });

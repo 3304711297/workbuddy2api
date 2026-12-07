@@ -8,16 +8,17 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const read = (relative) => fs.readFileSync(path.join(rootDir, relative), 'utf8');
 
 test('Hermes Agent 页面只保留只读手动接入引导', () => {
-  const html = read('index.html');
-  const js = read('src/agents.js');
+  const modelsView = read('src/views/ModelsView.svelte');
+  const snippetsTs = read('src/lib/domain/agents-snippets.ts');
+  const allSrc = `${modelsView}\n${snippetsTs}`;
 
-  assert.equal(html.includes('id="btn-config-hermes"'), false);
-  assert.equal(html.includes('id="btn-remove-hermes"'), false);
-  assert.equal(html.includes('id="btn-guide-hermes"'), true);
-  assert.equal(html.includes('id="hermes-guide"'), true);
-  assert.equal(js.includes("agent_configure', { agent_type: 'hermes'"), false);
-  assert.equal(js.includes("agent_remove', { agent_type: 'hermes'"), false);
-  assert.equal(js.includes("hermes_endpoint_guide"), true);
+  assert.equal(modelsView.includes('id="btn-config-hermes"'), false);
+  assert.equal(modelsView.includes('id="btn-remove-hermes"'), false);
+  assert.equal(modelsView.includes('Hermes Agent（只读手动引导）'), true);
+  assert.equal(modelsView.includes('id="hermes-guide"'), true);
+  assert.equal(allSrc.includes("agent_configure', { agent_type: 'hermes'"), false);
+  assert.equal(allSrc.includes("agent_remove', { agent_type: 'hermes'"), false);
+  assert.equal(modelsView.includes('hermes_endpoint_guide'), true);
 });
 
 test('Hermes 一键写入命令已从 Tauri 注册表移除', () => {

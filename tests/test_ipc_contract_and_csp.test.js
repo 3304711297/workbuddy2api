@@ -18,17 +18,30 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf-8');
 
-const ACCOUNTS_JS = read('src/accounts.js');
-const USAGE_JS = read('src/usage.js');
-const DEBUG_JS = read('src/debug.js');
+const ACCOUNTS_VIEW = read('src/views/AccountsView.svelte');
+const USAGE_JS = read('src/lib/domain/usage.ts');
+const OBSERVABILITY_VIEW = read('src/views/ObservabilityView.svelte');
 const INDEX_HTML = read('index.html');
 const TAURI_CONF = read('src-tauri/tauri.conf.json');
 
+function collectSrcFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectSrcFiles(full));
+    } else if (entry.name.endsWith('.svelte') || entry.name.endsWith('.ts')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
-// ① CSP：内联事件处理器在打包应用里不可用
+// ① CSP：内联事件处理器与 raw HTML 注入在打包应用里不可用
 // ---------------------------------------------------------------------------
 
-test('CSP: 全前端不得出现内联事件属性（script-src 不含 unsafe-inline/nonce）', () => {
+test('CSP: 全前端不得出现内联字符串事件属性或 {@html（script-src 不含 unsafe-inline/nonce）', () => {
   // 约束源：打包 CSP 为 script-src 'self'；index.html 无 __TAURI_SCRIPT_NONCE__ token，
   // 故 Tauri 不会注入 nonce —— 内联 handler 无任何豁免来源。
   const csp = JSON.parse(TAURI_CONF).app.security.csp;
@@ -37,30 +50,31 @@ test('CSP: 全前端不得出现内联事件属性（script-src 不含 unsafe-in
     'CSP 的 script-src 不得含 unsafe-inline（否则本测试前提失效，需重新评估）'
   );
 
-  const INLINE_EVENT_ATTR = /\son(?:click|change|input|submit|load|error)\s*=/;
-  for (const [name, src] of [
-    ['src/accounts.js', ACCOUNTS_JS],
-    ['src/models.js', read('src/models.js')],
-    ['src/settings.js', read('src/settings.js')],
-    ['src/debug.js', DEBUG_JS],
-    ['src/agents.js', read('src/agents.js')],
-    ['index.html', INDEX_HTML],
-  ]) {
+  // 注意区分 HTML 属性字符串写法 `onclick="..."` 与 Svelte 5 指令 `onclick={...}`
+  const INLINE_HTML_ATTR = /\son(?:click|change|input|submit|load|error)\s*=\s*["']/;
+  assert.ok(!INLINE_HTML_ATTR.test(INDEX_HTML), 'index.html 含内联事件属性');
+
+  for (const fullPath of collectSrcFiles(path.join(ROOT, 'src'))) {
+    const src = fs.readFileSync(fullPath, 'utf-8');
+    const rel = path.relative(ROOT, fullPath);
     assert.ok(
-      !INLINE_EVENT_ATTR.test(src),
-      `${name} 含内联事件属性；CSP script-src 'self' 下会被阻断，须改 addEventListener/事件委托`
+      !INLINE_HTML_ATTR.test(src),
+      `${rel} 含内联 HTML 字符串事件属性；CSP script-src 'self' 下会被阻断`
     );
+    if (rel.endsWith('.svelte')) {
+      assert.ok(!src.includes('{@html'), `${rel} 禁止使用 {@html`);
+    }
   }
 });
 
-test('空账号态 CTA 必须用容器级查询 + 监听绑定（不得依赖内联 onclick）', () => {
+test('空账号态 CTA 通过 Svelte 声明式绑定触发 OAuth 抽屉（无内联字符串 onclick）', () => {
   assert.ok(
-    ACCOUNTS_JS.includes('btn-empty-goto-oauth'),
-    'accounts.js 空账号态 CTA 缺少稳定 id（btn-empty-goto-oauth），无法以 addEventListener 绑定'
+    ACCOUNTS_VIEW.includes('尚未登录任何账号') && ACCOUNTS_VIEW.includes('立即网页授权登录'),
+    'AccountsView.svelte 缺少空账号态 CTA 文案'
   );
   assert.ok(
-    /container\.querySelector\('#btn-empty-goto-oauth'\)/.test(ACCOUNTS_JS),
-    '空账号态 CTA 必须在 container 作用域内查询绑定（与 btn-refresh-account-quota 同一约定）'
+    /app\.setOAuthDrawerOpen\(true\)/.test(ACCOUNTS_VIEW),
+    '空账号态 CTA 未绑定 app.setOAuthDrawerOpen(true)'
   );
 });
 
@@ -70,19 +84,21 @@ test('空账号态 CTA 必须用容器级查询 + 监听绑定（不得依赖内
 
 test('usage_events 必须以 camelCase 传 pageSize/sinceMs（Rust 形参 page_size/since_ms）', () => {
   assert.ok(
-    !/since_ms|page_size/.test(USAGE_JS),
-    'usage.js 不得出现 since_ms/page_size：Tauri 宏未声明 rename_all 时按 camelCase 取键，'
-      + '写成 snake_case 会被 Option 静默填 None（时间范围筛选完全失效）'
+    !/since_ms|page_size/.test(OBSERVABILITY_VIEW.slice(
+      OBSERVABILITY_VIEW.indexOf("'usage_events'"),
+      OBSERVABILITY_VIEW.indexOf("'usage_events'") + 250
+    )),
+    'ObservabilityView 调用 usage_events 不得使用 snake_case since_ms/page_size'
   );
-  assert.ok(USAGE_JS.includes('pageSize'), 'usage.js 明细分页应传 pageSize');
-  assert.ok(USAGE_JS.includes('sinceMs'), 'usage.js 时间筛选应传 sinceMs');
+  assert.ok(OBSERVABILITY_VIEW.includes('pageSize'), 'ObservabilityView 明细分页应传 pageSize');
+  assert.ok(OBSERVABILITY_VIEW.includes('sinceMs'), 'ObservabilityView 时间筛选应传 sinceMs');
 });
 
 test('snapshot_replay 必须以 camelCase 传 apiKey（Rust 形参 api_key）', () => {
-  // 注意：读取配置对象时的 cfg.api_key 是 AppConfig 字段（snake_case 正确），
+  // 注意：读取配置对象时的 settings.cfg.api_key 是 AppConfig 字段（snake_case 正确），
   // 只约束 invoke 的载荷键名。
-  const invokeCall = /invokeTauri\(\s*'snapshot_replay'\s*,\s*\{([^}]*)\}/.exec(DEBUG_JS);
-  assert.ok(invokeCall, 'debug.js 未找到 snapshot_replay 调用');
+  const invokeCall = /invokeTauri(?:<[^>]+>)?\(\s*'snapshot_replay'\s*,\s*\{([^}]*)\}/.exec(OBSERVABILITY_VIEW);
+  assert.ok(invokeCall, 'ObservabilityView 未找到 snapshot_replay 调用');
   const payload = invokeCall[1];
 
   assert.ok(

@@ -20,8 +20,8 @@ import { dirname, join } from 'node:path';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const agentsRs = readFileSync(join(root, 'src-tauri', 'src', 'commands', 'agents.rs'), 'utf8');
-const agentsJs = readFileSync(join(root, 'src', 'agents.js'), 'utf8');
-const html = readFileSync(join(root, 'index.html'), 'utf8');
+const modelsView = readFileSync(join(root, 'src', 'views', 'ModelsView.svelte'), 'utf8');
+const typesTs = readFileSync(join(root, 'src', 'lib', 'api', 'types.ts'), 'utf8');
 
 test('Hermes 检测覆盖 providers / model_aliases / custom_providers 三个落点', () => {
   // 三个落点必须都被扫描：真实配置用的是 providers.<name>，而 model_aliases 是
@@ -82,25 +82,26 @@ test('返回字段是 snake_case，与前端读取的键名一致', () => {
     'Rust 侧应有 hermes_proxy_base_url 字段'
   );
   assert.ok(
-    agentsJs.includes('res.hermes_proxy_base_url'),
+    modelsView.includes('agentStatus.hermes_proxy_base_url') &&
+      typesTs.includes('hermes_proxy_base_url: string'),
     '前端必须读 snake_case 的 hermes_proxy_base_url'
   );
   assert.ok(
-    !agentsJs.includes('res.hermesProxyBaseUrl'),
+    !modelsView.includes('hermesProxyBaseUrl') && !typesTs.includes('hermesProxyBaseUrl'),
     '前端不得读 camelCase —— 返回值不经 tauri-macros 驼峰化，写成驼峰会静默取到 undefined'
   );
   // 既有的两个字段同样锁死，防止有人「顺手统一成驼峰」
-  assert.ok(agentsJs.includes('res.hermes_configured'));
-  assert.ok(agentsJs.includes('res.hermes_config_path'));
+  assert.ok(modelsView.includes('agentStatus.hermes_configured') && typesTs.includes('hermes_configured: boolean'));
+  assert.ok(modelsView.includes('agentStatus.hermes_config_path') && typesTs.includes('hermes_config_path: string'));
 });
 
 test('UI 展示接入点，便于用户核对命中的地址', () => {
   assert.ok(
-    html.includes('id="hermes-proxy-url"'),
-    'index.html 应有接入点展示元素'
+    modelsView.includes('id="hermes-proxy-url"'),
+    'ModelsView.svelte 应有接入点展示元素'
   );
   assert.ok(
-    agentsJs.includes("getElementById('hermes-proxy-url')"),
-    'agents.js 应写入该元素'
+    /id="hermes-proxy-url"[^>]*>\{agentStatus\.hermes_proxy_base_url/.test(modelsView),
+    'ModelsView.svelte 应将 agentStatus.hermes_proxy_base_url 绑定到 #hermes-proxy-url'
   );
 });

@@ -21,8 +21,8 @@ const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 const CONVERTER = JS('converter.py');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
-const SETTINGS_JS = JS('src/settings.js');
-const INDEX_HTML = JS('index.html');
+const SETTINGS_JS = JS('src/lib/stores/settings.svelte.ts');
+const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('A 前置事实：内核支持 --api-key 与 --unsafe-expose（非回环强制鉴权）', () => {
   assert.ok(

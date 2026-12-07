@@ -20,7 +20,10 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CSS = readFileSync(join(__dirname, '..', 'src', 'style.css'), 'utf8');
+const CSS = [
+  readFileSync(join(__dirname, '..', 'src', 'styles', 'tokens.css'), 'utf8'),
+  readFileSync(join(__dirname, '..', 'src', 'styles', 'components.css'), 'utf8'),
+].join('\n');
 
 const AA_SMALL_TEXT = 4.5;
 
@@ -56,16 +59,18 @@ function themeVar(theme, name) {
 
 // ---------- 前提断言：背景真值没变（否则本测试的前提失效，必须一起来改） ----------
 test('前提：两个主题的背景色真值与本测试假设一致', () => {
-  assert.strictEqual(themeVar('dark', '--bg-card'), '#181c24', '深色卡片底变了，最坏背景需重算');
+  assert.strictEqual(themeVar('dark', '--bg-card'), '#131720', '深色卡片底变了，最坏背景需重算');
+  assert.strictEqual(themeVar('dark', '--bg-elevated'), '#191f2c', '深色抬升底变了，最坏背景需重算');
   assert.strictEqual(themeVar('light', '--bg-sidebar'), '#eff1ed', '浅色侧栏底变了，最坏背景需重算');
 });
 
-test('深色主题 --text-muted 在最坏背景（卡片 #181c24）上达到 AA', () => {
+test('深色主题 --text-muted 在最坏背景（--bg-elevated #191f2c / --bg-card #131720）上达到 AA', () => {
   const muted = themeVar('dark', '--text-muted');
-  const r = contrast(muted, '#181c24');
+  const rCard = contrast(muted, '#131720');
+  const rElev = contrast(muted, '#191f2c');
   assert.ok(
-    r >= AA_SMALL_TEXT,
-    `深色 --text-muted ${muted} 对比度仅 ${r.toFixed(2)}:1，小字需 ≥${AA_SMALL_TEXT}:1`
+    rCard >= AA_SMALL_TEXT && rElev >= AA_SMALL_TEXT,
+    `深色 --text-muted ${muted} 对比度 card=${rCard.toFixed(2)}:1 / elevated=${rElev.toFixed(2)}:1，小字需 ≥${AA_SMALL_TEXT}:1`
   );
 });
 

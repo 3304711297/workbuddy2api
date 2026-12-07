@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const INDEX_HTML = JS('index.html');
+const INDEX_HTML = JS('src/views/SettingsView.svelte');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 
 // 局域网开关所在区块（用于后续断言的局部窗口）
@@ -55,10 +55,10 @@ test('风险说明须点出 VPN 与虚拟网卡（用户最容易低估的暴露
 
 test('实现侧确认：开关确实下发 0.0.0.0（文案与实现保持一致）', () => {
   // 前端开关 → listen_host = 0.0.0.0
-  const SETTINGS_JS = JS('src/settings.js');
+  const SETTINGS_VIEW = JS('src/views/SettingsView.svelte');
   assert.ok(
-    SETTINGS_JS.includes("'0.0.0.0'"),
-    'settings.js 的 LAN 开关应下发 0.0.0.0'
+    SETTINGS_VIEW.includes("'0.0.0.0'"),
+    'SettingsView.svelte 的 LAN 开关应下发 0.0.0.0'
   );
   // Rust 侧透传 --host
   assert.ok(PROXY_RS.includes('"--host"'), 'proxy.rs 必须透传 --host');

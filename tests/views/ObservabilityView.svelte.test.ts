@@ -115,6 +115,11 @@ describe('ObservabilityView', () => {
     await fireEvent.scroll(pre);
     const autoBtn = document.getElementById('btn-toggle-autoscroll') as HTMLButtonElement;
     expect(autoBtn.getAttribute('aria-pressed')).toBe('false');
+    await fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(pre.scrollTop).toBe(100);
 
     const askSpy = vi.spyOn(confirm, 'ask').mockResolvedValueOnce(false);
     await fireEvent.click(screen.getByRole('button', { name: '清空日志' }));
@@ -147,5 +152,52 @@ describe('ObservabilityView', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(toast.list.some((t) => t.message.includes('快照已刷新'))).toBe(false);
+  });
+
+  test('日志贴底保持自动跟随且用量图空数据分支不渲染残留时间条', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'usage_summary') {
+        return {
+          today: { requests: 0, ok: 0, failed: 0, input_tokens: 0, output_tokens: 0 },
+          overall: { requests: 0, ok: 0, failed: 0, input_tokens: 0, output_tokens: 0, avg_latency_ms: 0, tps: 0, tps_samples: 0 },
+          hourly: [],
+        };
+      }
+      if (cmd === 'usage_events') {
+        return { items: [], total: 0, page: 1, page_size: 50, total_pages: 1, analysis: { models: [] } };
+      }
+      if (cmd === 'proxy_get_logs') {
+        return 'tail-line-1\ntail-line-2\n';
+      }
+      return {};
+    });
+
+    app.setWorkspace('observability', 'usage');
+    render(ObservabilityView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const svg = document.querySelector('svg.usage-svg');
+    expect(svg?.textContent).toContain('暂无数据');
+    expect(svg?.querySelectorAll('rect').length).toBe(0);
+
+    await fireEvent.click(screen.getByRole('tab', { name: '实时日志' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const pre = document.getElementById('log-output') as HTMLElement;
+    Object.defineProperty(pre, 'scrollHeight', { value: 600, configurable: true });
+    Object.defineProperty(pre, 'clientHeight', { value: 200, configurable: true });
+    pre.scrollTop = 400; // 贴底（600 - 400 - 200 = 0 < 8）
+    await fireEvent.scroll(pre);
+    expect(document.getElementById('btn-toggle-autoscroll')?.getAttribute('aria-pressed')).toBe('true');
+
+    await fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(pre.scrollTop).toBe(600);
   });
 });

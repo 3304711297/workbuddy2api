@@ -12,16 +12,17 @@ Tauri v2 桌面应用 + Python 反代内核。
 | 段 | 位置 | 规模 | 语言 |
 |---|---|---|---|
 | 反代内核 | `converter.py`, `anthropic_compat.py`, `anthropic_stream.py`, `token_refresher.py`, `request_pacer.py`, `desensitize.py`, `turing_helper.cjs` | ~3.5k 行 | Python / Node |
-| 桌面前端 | `index.html`, `src/*.js`（14 个 ES module） | ~1.8k 行 | 原生 JS + Vite |
+| 桌面前端 | `index.html`, `src/{App.svelte,main.ts}`, `src/{styles,lib,components,views}/` | 5 工作区架构 | Svelte 5 + TypeScript + Vite 8 |
 | Rust 后端 | `src-tauri/src/`（`commands/` 7 文件） | ~2.7k 行 | Rust |
 
 ## 2. 改完怎么验证（缺一不可）
 
 ```bash
-./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：922 passed 为当前基线 (含长思考超时、防惊群、BOM 配置读取、全池冷却 429、tool_calls 缺 usage 观测、Schema 关键字类型纠偏与「安装包内置运行时」契约)
+./.venv/Scripts/python.exe -m pytest tests/ -q   # Python：930 passed 为当前基线 (含长思考超时、防惊群、BOM 配置读取、全池冷却 429、tool_calls 缺 usage 观测、Schema 关键字类型纠偏与「安装包内置运行时」契约)
 ./.venv/Scripts/python.exe tests/run_isolated_tests.py   # 同上，但在「禁真实 DNS/socket + 用户目录指向临时目录 + 清空 WORKBUDDY* 环境变量」下再跑一遍
-npm test                                          # 前端：272 passed（node --test）
-cd src-tauri && cargo test --quiet                # Rust：131 passed
+npm run check                                     # 前端类型与 Svelte 模板检查：svelte-check 0 errors
+npm test                                          # 前端：node --test 272 passed + vitest 23 files (60 tests) passed
+cd src-tauri && cargo test --locked --quiet       # Rust：140 passed
 ```
 
 ⚠️ **裸 `python -m pytest` 会失败**（`No module named pytest`）——`python` 命中的是
@@ -153,7 +154,7 @@ plain cargo 会**静默产出无前端的空壳 exe**（且照常打印 "Built a
 
 **构建加速与增量优化（借鉴 Hermes 输入感知机制）**：
 Release 配置采用 `lto = "thin"` + `codegen-units = 16` + `incremental = true`，摆脱单核 Fat LTO 链接数分钟的泥潭，实现多核并行代码生成与增量对象缓存；
-更新脚本 `windows.ps1` 采用输入感知判断：若本次提交未改动前端源码（`src/`、`index.html`、`vite.config.js` 等），自动复用既有 `dist/` 产物跳过 `npm run build`，使只改动反代内核/文档时的更新重编耗时大幅下降。
+更新脚本 `windows.ps1` 采用输入感知判断：若本次提交未改动前端源码（`src/`、`index.html`、`vite.config.ts`、`tsconfig.json`、`svelte.config.js` 等），自动复用既有 `dist/` 产物跳过 `npm run build`，使只改动反代内核/文档时的更新重编耗时大幅下降。
 
 **验证产物真伪的方法**（构建日志说成功不算数）：
 
@@ -216,7 +217,7 @@ workbuddy2api.exe (GUI)
   插件（`plugin_api.py` + `desktop-plugins/token-stats/plugin.js`）直接读它，漏改会显示
   「未知」。这是 a404e80 踩过的坑。
 - **`_RATE_LIMIT_STATE` 条目只增不减**（上限约 28 条），`resetAt`/`message` 字段必须保留，
-  前端 `src/accounts.js` 靠它渲染「冷却已于 X 结束」，删了会残缺成「冷却已于 结束」。
+  前端 `src/views/AccountsView.svelte` 靠它渲染「冷却已于 X 结束」，删了会残缺成「冷却已于 结束」。
 - **`desensitize.py`**：改脱敏词表会直接影响风控命中率。已知触发点包括
   `x-anthropic-billing-header:`、`"You are Claude Code, Anthropic's official CLI"`、
   `"Main branch (you will usually use this for PRs):"`。改动后需实测模型可调用性，
@@ -262,7 +263,7 @@ workbuddy2api.exe (GUI)
   宽泛的「回环 + /v1 即算」弱化 fallback。`agent_detect` 必须确保以
   `load_app_config().port` 为兜底解析出端口后以 `Some(port)` 传入。
   返回给前端的字段是 **`hermes_proxy_base_url`**（serde snake_case）——
-  前端 `src/agents.js` 读它时**不能**写成 camelCase，否则静默 `undefined`（本轮踩过）。
+  前端 `src/views/ModelsView.svelte` 读它时**不能**写成 camelCase，否则静默 `undefined`（本轮踩过）。
   契约锁定：`tests/test_hermes_detection_contract.test.js` + `agents.rs` 内 10 条 Rust 单测。
 
 - **应用更新（`commands/update.rs` + `scripts/app-update/windows.ps1`，2026-09-16 重写，改动必读）**：
@@ -486,26 +487,21 @@ workbuddy2api.exe (GUI)
   Rust 的 `save_app_settings` 收到的是**完整 AppConfig 对象**，缺失字段被
   `#[serde(default)]` 填默认值后**整体覆盖写盘**。由此产生两个已踩过的坑：
 
-  1. **前端 payload 必须带全字段**：`src/settings.js` 的 `buildSettingsPayload()`
-     若漏掉某个字段，用户在设置页的任何操作都会把那个字段抹回默认值
+  1. **前端 payload 必须带全字段**：`src/lib/stores/settings.svelte.ts` 的 `persist()`
+     若漏掉某个字段，用户在任何页面操作保存都会把那个字段抹回默认值
      （实际发生过：`rotate_mode/rotate_count` 被静默抹回 `off`）。
-     新增 AppConfig 字段时，**必须同步三处**：`lib.rs` 结构体、`settings.js` 的
-     payload、`accounts.js` 里各自负责写该字段的保存函数。
+     新增 AppConfig 字段时，**必须同步三处**：`lib.rs` 结构体、`settings.svelte.ts` 的
+     payload / `DEFAULT_CONFIG`，以及 `AccountsView.svelte` / `SettingsView.svelte` 的触发保存入口。
      `tests/test_settings_payload_contract.test.js` 会从 Rust 结构体反射提取字段全集
      做断言，漏了会红。
-  2. **禁止在 `change` 事件里调用「读盘 + 回写控件」的函数**：`accounts.js` 的
-     `syncRotationPolicyCard()` 会读磁盘并强制回写 `select.value`；若挂在 change 上，
-     用户刚选中的值会被立刻改回旧值（表现为「闪一下就跳回原样」，且保存按钮根本
-     没机会点）。已拆分为纯渲染的 `renderRotationPolicyUI()`（change 专用）与
-     读盘的 `syncRotationPolicyCard()`（仅初始化/保存后回读用）。
+  2. **禁止在 `change` 事件里调用「读盘 + 回写控件」的函数**：`AccountsView.svelte`
+     使用 `draftRotateMode` / `draftRotateCount` 本地草稿状态，只由点击保存驱动 `settings.persist(patch)`，
+     避免在未提交前因外部刷新覆盖用户选择。
      **改动交互控件时，先确认回调是纯渲染还是带副作用。**
-  3. **persistSettings 采用 dirty merge，磁盘回灌必须带 dirty 守卫**（2026-09-12 评审修复）：
-     `persistSettings(patch)` 的 patch 显式声明「本次修改的字段」，在 payload 末尾
-     `...patch` 展开（优先级最高）；`get_app_settings` 回读只用于回填**本次未修改**的
-     字段，且每条回灌必须带 `('<字段>' in patch)` 守卫。禁止任何形式的
-     「读盘 → 无条件回灌 cache → 写盘」——它会让 LAN 开关 / log_level / log_payloads /
-     model_list_mode 首次修改保存不生效、「清空密钥」永远清不掉（空输入恰好满足
-     回灌条件把旧 key 读回来）。锁定契约：`tests/test_settings_dirty_merge.test.js`。
+  3. **persist 采用 dirty merge + 单写串行队列 (`saveChain`)**：`settings.svelte.ts`
+     中 `persist(patch)` 显式声明本次修改字段，在读盘 (`get_app_settings`) 成功后再在末尾
+     `...patch` 合并覆盖（读盘失败立即中止并返回 `false`，绝不把陈旧内存 `cache` 写回磁盘）。
+     锁定契约：`tests/test_settings_dirty_merge.test.js` + `tests/test_settings_save_chain.test.js`。
 - **模型可用性感知（`model_availability.json` 三真源，改一处漏两处会静默不一致）**：
   「需授权」预标记有**三个同步维护的真源**：① `converter.py` 的 `GPT_FALLBACK_MAP`
   键（运行时降级判定 + 预标记）、② `billing.rs` 的 `GPT_PREMARKED`（控制台模型表）、
@@ -692,7 +688,7 @@ workbuddy2api.exe (GUI)
   GUI 策略卡在「账号与资产」页，配置存 `settings.json`，`proxy_start` 始终透传参数（兜底用途）。
   ⚠️ 改这块先读第 4 节「AppConfig 整对象覆盖写盘」两条铁律。
 - **今日用量与夜间限免窗口（A2/A3/B1/C1/C2 已完成，2026-09-11 交付）**：
-  已在 `converter.py`、`src/accounts.js`、`token-stats` 插件落地：自然日（UTC+8）今日用量（`reqsToday`/`tokensToday`/`err429_today`）优先展示，兼容 5h/24h；动态感知 `23:00–08:00` 免费时段并打上「🌙 夜间限免中」徽章。提交 `83ef9e2`（c2o 仓） / `894f500`（hermes 仓 hermes 分支）。
+  已在 `converter.py`、`src/views/AccountsView.svelte`、`token-stats` 插件落地：自然日（UTC+8）今日用量（`reqsToday`/`tokensToday`/`err429_today`）优先展示，兼容 5h/24h；动态感知 `23:00–08:00` 免费时段并打上「🌙 夜间限免中」徽章。提交 `83ef9e2`（c2o 仓） / `894f500`（hermes 仓 hermes 分支）。
 - **用量明细契约（usage_events，对标 EasyCLIProxyAPI v0.2.90）**：
   `UsageRecord` 必须完整解析 `converter.py` 写入的 JSONL 字段（`model`/`error`/`retry_count`/`retry_reason`/`requested_model`/`actual_model`/`fallback_reason`）——少解析字段会让前端明细缺列而不报错。
   ⚠️ **IPC 键名必须是 camelCase**（下同）：`#[tauri::command]` 未声明 `rename_all` 时，
@@ -702,12 +698,12 @@ workbuddy2api.exe (GUI)
   形参名当成 IPC 键名写进文档，是这两处缺陷的引入源，勿再照抄形参名。
   `usage_events(model, status, sinceMs, page, pageSize)` 契约：筛选在 Rust 侧完成（`filter_usage_records`），**最新在前**排序后再分页；`analysis.models` 基于**过滤后全集**计算（不受分页影响），否则分组统计与筛选口径会自相矛盾。
   分页默认 50/页；`page`/`page_size` 为 0 时按 1 处理，越界页返回空列表但 `total`/`total_pages` 如实上报（前端据此禁用按钮）；空输入时 `total_pages` 仍为 1，避免前端除零。
-  前端 `usage.js` 明细与汇总各自持有独立请求序号（`_usageRequestSeq` / `_usageEventsSeq`）——共用一个会让两个并行请求互相丢弃。
+  前端 `ObservabilityView.svelte` 明细与汇总各自持有独立 `createSeq()` 守卫（`usageSeq` / `eventsSeq`）——共用一个会让两个并行请求互相丢弃。
 - **客户端鉴权密钥（AppConfig.api_key，对标 EasyCLIProxyAPI ApiAccessPage）**：
   `AppConfig.api_key` 带 `#[serde(default)]`（旧 settings.json 缺字段必须仍能反序列化，否则启动即崩）。
   `proxy_start` 仅在**密钥非空**时追加 `--api-key`：内核 `_check_auth` 对空 key 直接放行，但传空串会开启校验却无有效密钥，导致全部客户端 401。
   密钥生成必须用 CSPRNG（`crypto.getRandomValues`），禁止 `Math.random()`（可预测，等于没鉴权）。
-  前端两处 `save_app_settings` 写入点都是**整对象覆盖写盘**：`settings.js` 的 `buildSettingsPayload` 必须显式带上 `api_key`，否则会被 serde default 抹成空串（`accounts.js` 用展开式浅合并，天然安全）。
+  前端通过 `settings.persist(patch)` 统一直连 `save_app_settings`：读盘回填加 `patch` 字段覆盖保证不会把 `api_key` 等无关字段抹回默认。
   该字段不受热读机制覆盖——密钥在启动时以 CLI 参数注入，改后必须重启内核。
   **密钥注入方式（2026-09-12 P2，改动必读）**：禁止用
   `cmd.arg("--api-key").arg(&api_key)` 传参——密钥进入子进程 argv 后，本机任意
@@ -883,4 +879,7 @@ workbuddy2api.exe (GUI)
     - **全池冷却的后来者回 429 + Retry-After(5s)，不是 503**（2026-12-04 吸收 misakano7545 `b5f33e82`/`4f4cd0bf`）：账号没有故障，只是在等单飞探针那一次上游往返；503 会让标准客户端按「服务端故障」重试，重试又把探针窗口压满（上游实测 3 小时 660 次重试 vs 38 次拒绝）。统一走 `_all_cooldown_response(protocol, model)`：OpenAI 形状 `{"error":{"type":"rate_limit_error","code":"all_accounts_cooldown"}}`（必须 JSONResponse——`HTTPException(detail=...)` 会被 FastAPI 包成 `{"detail": ...}`，SDK 读不到 error），Anthropic 形状 `rate_limit_error`；该响应**不写 usage**（否则 `err429_today` 会把本地冷却算成上游 6004）。`_ALL_COOLDOWN_RETRY_AFTER_SEC` 取固定短值，不得改成冷却剩余时间；11140 连坐暂停的 503（`RestrictionHoldMiddleware`，「停手、别重试」）语义不同，不得合并。契约锁定：`tests/test_all_cooldown_429_retry_after.py`。
 
 - **配置读取边界剥 BOM（2026-12-04 吸收 misakano7545 `ede60451`，改动必读）**：Windows 记事本「UTF-8 带 BOM」另存、PowerShell 5.1 `Set-Content -Encoding UTF8` / `Out-File` 手改过的 settings.json / accounts.json / model_settings.json / model_availability.json / legacy .info 以 `\ufeff` 开头，`json.loads` 与 `serde_json::from_str` 都直接失败——而本仓所有读取点失败后都是**静默回退默认值**（比上游的 Fatalf 更隐蔽）：settings.json 回退默认后用户随手一保存即整对象抹掉 port / api_key / 调度策略，accounts.json 回退空表 = 「没有账号」。规则：**Python 侧读用户可手改的 JSON 一律 `encoding="utf-8-sig"`**（无 BOM 文件行为不变；写回仍是 `utf-8` 无 BOM，等于顺手剥净），**Rust 侧一律经 `shared::read_text_strip_bom()`**（`load_app_config` / `load_accounts_state` / `load_model_settings` / `load_unavailable_models`；`update.rs` 状态文件的同款兜底属历史遗留，不合并）。新增读取点必须照此办理；JSONL 日志（usage / snapshots）由本程序自己写，不需要。契约锁定：`tests/test_bom_tolerant_config_reads.py` + `shared.rs::strips_leading_bom_and_leaves_bomless_text_untouched`。
+
+- **托盘最小化销毁重建 WebView 与首次启动一次性门控（`src-tauri/src/lib.rs` + `src/lib/stores/app.svelte.ts`）**：
+  桌面前端已重构为 **Svelte 5 (Runes) + TypeScript + Vite 8**（5 工作区：`overview` / `accounts` / `models` / `observability` / `settings`），单页仅挂载当前工作区视图。点击关闭按钮处于 `HideToTray` 语义时，Rust 后端**直接关闭并销毁 `"main"` `WebviewWindow`**（彻底释放 WebView2 内存），从托盘菜单「显示主窗口」或双击托盘图标时由 `show_or_recreate_main_window()` 按 `tauri.conf.json` 的主窗口配置重建并按当前 `settings.json.theme` 同步底色。为防止托盘重建窗口时重新触发开机自动拉起反代或重复静默检查更新，Rust 侧维护原子一次性门控 `InitialStartupGate`（`claim_initial_startup` 命令：仅首轮调用返回 `true`，之后恒返回 `false`），前端 `app.boot()` 严格依据该返回值决定是否执行 `auto_start_proxy` 与启动后 1500ms 静默检查更新；真正退出路径在 `RunEvent::ExitRequested` 中通过 `ExitIntent` 放行并调用 `stop_proxy_on_exit`。契约与单测：`src-tauri/src/lib.rs` 单元测试 + `tests/stores/app.test.ts`。
 

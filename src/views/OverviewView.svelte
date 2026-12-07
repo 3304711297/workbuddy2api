@@ -84,6 +84,8 @@
     unsubStatus = app.onServiceStatusChange((isRunning) => {
       if (isRunning) {
         void loadRateLimit();
+      } else {
+        rateLimit = null;
       }
     });
   });
@@ -122,7 +124,7 @@
       </div>
       <div class="metric-row">
         <span class="muted">支持协议</span>
-        <div class="toolbar-group" style="justify-content: flex-end;">
+        <div id="dash-protocol-badge" class="toolbar-group" style="justify-content: flex-end;">
           {#if serverProtocols.length > 0}
             {#each serverProtocols as proto}
               <span class="badge badge-accent">{proto}</span>

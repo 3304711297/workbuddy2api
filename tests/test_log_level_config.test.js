@@ -21,8 +21,11 @@ const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 const CONVERTER = JS('converter.py');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
-const SETTINGS_JS = JS('src/settings.js');
-const INDEX_HTML = JS('index.html');
+const SETTINGS_JS = [
+  JS('src/lib/stores/settings.svelte.ts'),
+  JS('src/views/SettingsView.svelte'),
+].join('\n');
+const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('前置事实：内核支持 --log / --log-level / --log-payloads 且 payload 需 trace 级', () => {
   for (const flag of ['"--log"', '"--log-level"', '"--log-payloads"']) {
@@ -99,11 +102,11 @@ test('前端逻辑：日志设置接入 AppConfig 且不在整对象覆盖中被
     SETTINGS_JS.includes('log_payloads'),
     'settings.js 未读写 log_payloads'
   );
-  // buildSettingsPayload 必须显式带上（整对象覆盖写盘会抹掉缺省字段）
-  const fn = SETTINGS_JS.match(/const buildSettingsPayload[\s\S]{0,900}/)?.[0] || '';
+  // DEFAULT_CONFIG/buildSettingsPayload 必须显式带上（整对象覆盖写盘会抹掉缺省字段）
+  const fn = SETTINGS_JS.match(/DEFAULT_CONFIG[\s\S]{0,900}/)?.[0] || '';
   assert.ok(
     fn.includes('log_level') && fn.includes('log_payloads'),
-    'buildSettingsPayload 必须显式带上 log_level/log_payloads，否则被 serde default 抹回默认值'
+    'DEFAULT_CONFIG 必须显式带上 log_level/log_payloads，否则被 serde default 抹回默认值'
   );
 });
 

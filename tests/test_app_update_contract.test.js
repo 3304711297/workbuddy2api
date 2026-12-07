@@ -23,8 +23,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const updateRs = readFileSync(join(root, 'src-tauri', 'src', 'commands', 'update.rs'), 'utf8');
 const libRs = readFileSync(join(root, 'src-tauri', 'src', 'lib.rs'), 'utf8');
-const updateJs = readFileSync(join(root, 'src', 'update-check.js'), 'utf8');
-const changelogJs = readFileSync(join(root, 'src', 'commit-changelog.js'), 'utf8');
+const updateJs = [
+  readFileSync(join(root, 'src', 'lib', 'domain', 'update.ts'), 'utf8'),
+  readFileSync(join(root, 'src', 'lib', 'stores', 'update.svelte.ts'), 'utf8'),
+  readFileSync(join(root, 'src', 'components', 'LeftRail.svelte'), 'utf8'),
+].join('\n');
+const changelogJs = readFileSync(join(root, 'src', 'lib', 'domain', 'commit-changelog.ts'), 'utf8');
+const updateModalSvelte = readFileSync(join(root, 'src', 'components', 'UpdateModal.svelte'), 'utf8');
 const html = readFileSync(join(root, 'index.html'), 'utf8');
 const handoff = readFileSync(join(root, 'scripts', 'app-update', 'windows.ps1'), 'utf8');
 
@@ -138,25 +143,20 @@ test('「无更新」缓存必须短于「有更新」（键里没有远端 tip�
 });
 
 test('「检查更新」入口点击必须绕过缓存实时实查（force: true）', () => {
-  // 入口点击的用户语义是「现在去 GitHub 问一次」。若传 force: false，
-  // 会命中 Rust 侧磁盘缓存，远端推新后仍显示「已是最新」且毫无反应（真实踩到）。
-  // 锚点用绑定处的独特注释（runCheck 函数体内也出现 el('update-entry')，
-  // 不能作锚点）；锁定的是 init 里入口的 onClick。
-  const anchor = updateJs.indexOf('入口点击：一律打开弹窗并**强制实时**检查');
-  assert.ok(anchor > -1, '未找到入口点击绑定处的注释锚点（init 的 onClick 可能被改动）');
-  const section = updateJs.slice(anchor, anchor + 400);
+  const openModalIdx = updateJs.indexOf('async openModal()');
+  assert.ok(openModalIdx > -1, '未找到 updateStore.openModal()');
+  const openSection = updateJs.slice(openModalIdx, openModalIdx + 350);
   assert.ok(
-    /runCheck\(\{\s*silent:\s*false,\s*force:\s*true\s*\}\)/.test(section),
-    '入口点击未传 force: true：会吃到磁盘缓存，远端推新后显示「已是最新」'
+    /this\.check\(\{\s*silent:\s*false,\s*force:\s*true\s*\}\)/.test(openSection),
+    '入口点击 openModal 未传 force: true：会吃到磁盘缓存，远端推新后显示「已是最新」'
   );
-  // 兜底：runCheck 定义处默认值必须是 force: false（静默检查不吃 API 额度）
-  const defIdx = updateJs.indexOf('async function runCheck(');
-  const defSection = updateJs.slice(defIdx, defIdx + 120);
+  const defIdx = updateJs.indexOf('async check(');
+  assert.ok(defIdx > -1, '未找到 updateStore.check()');
+  const defSection = updateJs.slice(defIdx, defIdx + 220);
   assert.ok(
-    /force\s*=\s*false/.test(defSection),
-    'runCheck 默认值不是 force: false：启动静默检查会绕过缓存打 API'
+    /force\s*=\s*options\.force\s*\?\?\s*false/.test(defSection),
+    'check 默认值不是 false：启动静默检查会绕过缓存打 API'
   );
-  // 启动静默检查保持走缓存（避免每次启动都打 GitHub API），不在此断言范围内。
 });
 
 test('apply_app_update 已注册到 Tauri 命令表', () => {
@@ -272,6 +272,24 @@ test('交接脚本必须支持输入感知跳过前端构建并开启增量编�
     /\$frontendInputsChanged/.test(code) && /hasExistingDist/.test(code),
     '脚本缺少输入感知的前端构建跳过判定（非前端改动无需重复 npm run build）'
   );
+  const match = code.match(/\$frontendInputsChanged[\s\S]*?-match\s+'([^']+)'/);
+  assert.ok(match, '未找到 $frontendInputsChanged 匹配正则');
+  const frontendInputRegex = new RegExp(match[1]);
+  for (const sample of [
+    'src/App.svelte',
+    'index.html',
+    'vite.config.js',
+    'package.json',
+    'package-lock.json',
+    'tsconfig.json',
+    'svelte.config.js',
+    'vitest.config.ts',
+  ]) {
+    assert.ok(
+      frontendInputRegex.test(sample),
+      `windows.ps1 $frontendInputsChanged 正则未涵盖新版前端文件：${sample}`
+    );
+  }
   assert.ok(
     /CARGO_INCREMENTAL\s*=\s*['"]1['"]/.test(code),
     '脚本未设置 CARGO_INCREMENTAL = 1 以加速 Rust 增量重编'
@@ -335,10 +353,10 @@ test('脚本必须写阶段状态文件供 GUI 轮询（不留黑屏）', () => 
     );
   }
 
-  // 前端弹窗必须包含 Hermes 原生 4-view 结构（检测状态、可用更新、交接中视图）
-  assert.ok(html.includes('id="update-status-view"'), 'index.html 缺少 #update-status-view');
-  assert.ok(html.includes('id="update-available-view"'), 'index.html 缺少 #update-available-view');
-  assert.ok(html.includes('id="update-applying-view"'), 'index.html 缺少 #update-applying-view');
+  // 前端弹窗必须包含 3 视图状态分支（检测状态、可用更新、交接中视图）
+  assert.ok(updateModalSvelte.includes("updateStore.view === 'status'"), 'UpdateModal 缺少 status 视图');
+  assert.ok(updateModalSvelte.includes("updateStore.view === 'available'"), 'UpdateModal 缺少 available 视图');
+  assert.ok(updateModalSvelte.includes("updateStore.view === 'applying'"), 'UpdateModal 缺少 applying 视图');
 });
 
 test('失败分类必须在脚本、Rust 契约与前端提示三处对齐', () => {
@@ -402,11 +420,11 @@ test('apply_app_update 发起前必须清理上一次的状态残留', () => {
 });
 
 test('前端必须支持接续进行中的更新（重开应用后继续显示进度）', () => {
-  assert.ok(/resumeInFlightUpdate/.test(updateJs), '缺少接续逻辑：重开应用后进度丢失，用户会重复点击');
+  assert.ok(/resumeInFlight/.test(updateJs), '缺少接续逻辑：重开应用后进度丢失，用户会重复点击');
   assert.ok(/rolling-back/.test(updateJs), '进行中阶段白名单缺少 rolling-back');
   // 轮询必须能停止，否则离开视图后仍在后台打 IPC
-  assert.ok(/function stopUpdatePolling/.test(updateJs), '缺少停止轮询的函数');
-  assert.ok(/clearInterval/.test(updateJs), '未真正清除定时器');
+  assert.ok(/function stopPolling/.test(updateJs), '缺少停止轮询的函数');
+  assert.ok(/clearTimeout/.test(updateJs), '未真正清除轮询定时器');
 });
 
 
@@ -477,7 +495,7 @@ test('版本指纹只含版本与提交（与 Hermes 形态一致，不含日期
   );
   // 界面必须直接显示「版本 + 提交」，而不是只显示版本号
   assert.ok(
-    /verEl\.textContent = hash \? `v\$\{ver\} \$\{hash\}`/.test(updateJs),
+    /v\$\{appVersion\}\s*·\s*\$\{gitHash\.slice\(0,\s*7\)\}/.test(updateJs),
     '版本标识未显示构建提交：无法一眼判断界面对应的产物是哪个提交'
   );
   assert.ok(
@@ -659,20 +677,20 @@ test('探活端点必须免鉴权（/health 而非 /v1/models）', () => {
 });
 
 test('弹窗包含 Hermes 同款结构：变更列表 + 立即更新 + 稍后再说', () => {
-  for (const id of [
-    'update-overlay',
-    'update-status-view',
-    'update-available-view',
-    'update-applying-view',
-    'update-changelog',
-    'update-now',
-    'update-later',
+  for (const snippet of [
+    'updateStore.modalOpen',
+    "updateStore.view === 'status'",
+    "updateStore.view === 'available'",
+    "updateStore.view === 'applying'",
+    'updateStore.changelogGroups',
+    'updateStore.startApply()',
+    'updateStore.closeModal()',
   ]) {
-    assert.ok(html.includes(`id="${id}"`), `index.html 缺少 #${id}（弹窗结构不完整）`);
+    assert.ok(updateModalSvelte.includes(snippet), `UpdateModal.svelte 缺少 ${snippet}`);
   }
-  assert.ok(html.includes('立即更新'), 'index.html 缺少「立即更新」按钮文案');
-  assert.ok(html.includes('稍后再说'), 'index.html 缺少「稍后再说」按钮文案');
-  assert.ok(html.includes('有可用更新'), 'index.html 缺少「有可用更新」标题');
+  assert.ok(updateModalSvelte.includes('立即更新'), 'UpdateModal.svelte 缺少「立即更新」按钮文案');
+  assert.ok(updateModalSvelte.includes('稍后再说'), 'UpdateModal.svelte 缺少「稍后再说」按钮文案');
+  assert.ok(updateModalSvelte.includes('发现新版本'), 'UpdateModal.svelte 缺少可用更新标题');
 });
 
 test('更新字段走 snake_case，与 Rust 序列化结果一致', () => {
@@ -681,21 +699,15 @@ test('更新字段走 snake_case，与 Rust 序列化结果一致', () => {
   assert.ok(/pub update_available: bool/.test(updateRs), 'Rust 侧应有 update_available 字段');
   assert.ok(/pub current_sha: String/.test(updateRs), 'Rust 侧应有 current_sha 字段');
   assert.ok(/pub target_sha: Option<String>/.test(updateRs), 'Rust 侧应有 target_sha 字段');
-  assert.ok(/info\.update_available/.test(updateJs), '前端必须读 snake_case 的 update_available');
-  assert.ok(!/info\.updateAvailable/.test(updateJs), '前端不得读 camelCase（会静默 undefined）');
-  assert.ok(/info\.current_sha/.test(updateJs), '前端必须读 snake_case 的 current_sha');
+  assert.ok(/res\.update_available/.test(updateJs), '前端必须读 snake_case 的 update_available');
+  assert.ok(!/updateAvailable/.test(updateJs), '前端不得读 camelCase（会静默 undefined）');
+  assert.ok(/res\.current_sha/.test(updateJs), '前端必须读 snake_case 的 current_sha');
 });
 
-test('远端 commit 标题必须以 textContent 渲染（不得当 HTML 注入）', () => {
-  // commit summary 来自远端仓库，对本应用是不可信输入
-  const idx = updateJs.indexOf('update-group-list');
-  assert.ok(idx > -1, 'update-check.js 未渲染变更列表');
-  const body = updateJs.slice(idx, idx + 500);
-  assert.ok(
-    /\.textContent\s*=\s*item/.test(body),
-    '变更条目未用 textContent 填充：远端 commit 标题可注入 HTML'
-  );
-  assert.ok(!/innerHTML/.test(updateJs), 'update-check.js 使用了 innerHTML');
+test('远端 commit 标题必须走文本插值渲染（不得当 HTML 注入）', () => {
+  assert.ok(updateModalSvelte.includes('{item}'), 'UpdateModal 未用 Svelte 文本插值 {item} 渲染 commit 列表');
+  assert.ok(!/innerHTML|\{@html/.test(updateModalSvelte), 'UpdateModal 使用了 innerHTML 或 {@html');
+  assert.ok(!/innerHTML/.test(updateJs), 'update store 使用了 innerHTML');
 });
 
 test('changelog 分组过滤内部噪音类型且永不返回空列表', () => {
@@ -1180,24 +1192,24 @@ test('resume 进行中的更新前必须核实更新进程仍存活（防卡在�
   // 正解：让 Rust 侧核实 state.updater_pid 指向的进程是否还活着，前端只认它的结论。
   // 进程已死 ⇒ 更新不可能再推进 ⇒ 不接续进度视图。
 
-  // ① 前端必须改走 app_update_resume（而不是自己只看 phase 就 openOverlay）
-  const resumeStart = updateJs.indexOf('async function resumeInFlightUpdate');
-  assert.ok(resumeStart > 0, '未找到 resumeInFlightUpdate 定义');
-  const resumeBody = updateJs.slice(resumeStart, resumeStart + 2200)
+  // ① 前端必须改走 app_update_resume（而不是自己只看 phase 就 modalOpen = true）
+  const resumeStart = updateJs.indexOf('async resumeInFlight(');
+  assert.ok(resumeStart > 0, '未找到 resumeInFlight 定义');
+  const resumeBody = updateJs.slice(resumeStart, resumeStart + 800)
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('//'))
     .join('\n');
   assert.ok(
     /app_update_resume/.test(resumeBody),
-    'resumeInFlightUpdate 未调用 app_update_resume：脚本已死时会弹「正在更新」且用户关不掉'
+    'resumeInFlight 未调用 app_update_resume：脚本已死时会弹「正在更新」且用户关不掉'
   );
-  // 必须「先问再开窗」——先 openOverlay 再问等于没问
+  // 必须「先问再开窗」——先 modalOpen = true 再问等于没问
   const callIdx = resumeBody.indexOf('app_update_resume');
-  const openIdx = resumeBody.indexOf('openOverlay()');
-  assert.ok(openIdx > 0, 'resumeInFlightUpdate 未调用 openOverlay（提取逻辑或结构已变）');
+  const openIdx = resumeBody.indexOf('modalOpen = true');
+  assert.ok(openIdx > 0, 'resumeInFlight 未设置 modalOpen = true（提取逻辑或结构已变）');
   assert.ok(
     callIdx < openIdx,
-    'resumeInFlightUpdate 先 openOverlay 再问存活：顺序反了，弹窗已经开了'
+    'resumeInFlight 先开窗再问存活：顺序反了，弹窗已经开了'
   );
 
   // ② Rust 侧必须真的实现这两个函数
@@ -1266,15 +1278,8 @@ test('Rust 侧写入的每个 failureKind 都必须在前端 FAILURE_HINTS 里�
 });
 
 test('「更新完成」状态必须恢复关闭按钮（否则弹窗关不掉）', () => {
-  // 2026-09-20 用户实测：更新完成后自动拉起的应用弹出「更新完成」弹窗，无法关闭。
-  // 根因：showView('applying') 会隐藏关闭按钮（「正在更新」视图不允许关闭，设计如此），
-  // 但 done 分支只改标题、去掉转圈动画，**没有把关闭按钮恢复** —— 于是弹窗永久卡住。
-  // 这条对所有终态都适用：done 要能关，failed/rolled-back 由既有代码处理（也要能关）。
   const doneIdx = updateJs.indexOf("phase === 'done'");
   assert.ok(doneIdx > 0, "未找到 phase === 'done' 分支");
-  // ⚠️ 必须精确定位分支体（到该分支的 return 或收尾 `}` 为止）。
-  // 曾经用「固定 900 字符窗口」导致假阴性：删掉分支里的恢复代码后，窗口仍覆盖到
-  // 函数外的其它 update-close 代码，断言照样通过（变异验证当场抓到）。
   const tail = updateJs.slice(doneIdx);
   const tailLines = tail.split(/\r?\n/);
   const endIdx = tailLines.findIndex((line, i) => i > 0 && /^\s*\}\s*$/.test(line));
@@ -1282,23 +1287,22 @@ test('「更新完成」状态必须恢复关闭按钮（否则弹窗关不掉�
   const doneBody = tailLines.slice(1, endIdx)
     .filter((line) => !line.trimStart().startsWith('//'))
     .join('\n');
-  // 反向自检：分支体必须短且确实只含 done 逻辑（防止边界失控使断言失效）
   assert.ok(
     doneBody.includes('更新完成') && doneBody.length < 700,
     `done 分支体切片异常（长度 ${doneBody.length}）：边界定位不可信，后续断言等于没验证`
   );
 
   assert.ok(
-    /update-close/.test(doneBody),
-    'done 分支未恢复关闭按钮（#update-close 的 hidden 仍为 true）—— 用户无法关闭「更新完成」弹窗'
+    /applyingState\.finished\s*=\s*true/.test(doneBody),
+    'done 分支未将 applyingState.finished 置为 true —— canCloseModal 保持 false 导致无法关闭弹窗'
   );
   assert.ok(
-    /hidden\s*=\s*false/.test(doneBody),
-    'done 分支未把关闭按钮的 hidden 置为 false'
+    /stopPolling\(\)/.test(doneBody),
+    'done 分支未停止轮询'
   );
   assert.ok(
-    /可关闭/.test(doneBody),
-    'done 分支未提示可关闭，用户不知道该点哪里'
+    updateModalSvelte.includes('{#if updateStore.canCloseModal}'),
+    'UpdateModal 未绑定 canCloseModal 控制关闭按钮显示'
   );
 });
 

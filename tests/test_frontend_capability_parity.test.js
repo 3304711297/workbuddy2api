@@ -17,10 +17,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const HTML = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf-8');
-const ACCOUNTS_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'accounts.js'), 'utf-8');
-const SERVICE_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'service.js'), 'utf-8');
-const AGENTS_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'agents.js'), 'utf-8');
+const OVERVIEW_SVELTE = fs.readFileSync(
+  path.join(REPO_ROOT, 'src', 'views', 'OverviewView.svelte'),
+  'utf-8'
+);
+const ACCOUNTS_SVELTE = fs.readFileSync(
+  path.join(REPO_ROOT, 'src', 'views', 'AccountsView.svelte'),
+  'utf-8'
+);
+const MODELS_SVELTE = fs.readFileSync(
+  path.join(REPO_ROOT, 'src', 'views', 'ModelsView.svelte'),
+  'utf-8'
+);
+const SETTINGS_SVELTE = fs.readFileSync(
+  path.join(REPO_ROOT, 'src', 'views', 'SettingsView.svelte'),
+  'utf-8'
+);
+const SNIPPETS_TS = fs.readFileSync(
+  path.join(REPO_ROOT, 'src', 'lib', 'domain', 'agents-snippets.ts'),
+  'utf-8'
+);
 const PROXY_RS = fs.readFileSync(
   path.join(REPO_ROOT, 'src-tauri', 'src', 'commands', 'proxy.rs'),
   'utf-8'
@@ -30,48 +46,48 @@ const PROXY_RS = fs.readFileSync(
 
 test('P1 看板端点卡标注三协议，而非仅 OpenAI 兼容', () => {
   assert.ok(
-    HTML.includes('id="dash-protocol-badge"'),
-    'index.html 缺少 dash-protocol-badge：端点卡徽章需可按内核上报协议数动态渲染'
+    OVERVIEW_SVELTE.includes('id="dash-protocol-badge"'),
+    'OverviewView.svelte 缺少 dash-protocol-badge：端点卡徽章需可按内核上报协议数动态渲染'
   );
   assert.ok(
-    !HTML.includes('>OpenAI 兼容<'),
+    !OVERVIEW_SVELTE.includes('>OpenAI 兼容<'),
     '端点卡不应再硬编码「OpenAI 兼容」——内核已支持三协议（chat/messages/responses）'
   );
 });
 
 test('P1 Agent 接入页提供 Codex CLI 卡片（Responses 协议引导）', () => {
-  assert.ok(HTML.includes('id="btn-guide-codex"'), 'index.html 缺少 Codex CLI 引导按钮');
-  assert.ok(HTML.includes('Codex CLI'), 'index.html 缺少 Codex CLI 卡片标题');
+  assert.ok(MODELS_SVELTE.includes('Codex CLI'), 'ModelsView.svelte 缺少 Codex CLI 卡片标题');
   assert.ok(
-    HTML.includes('id="codex-guide"'),
-    'index.html 缺少 codex-guide 引导容器'
+    MODELS_SVELTE.includes('id="codex-guide"'),
+    'ModelsView.svelte 缺少 codex-guide 引导容器'
   );
   assert.ok(
-    AGENTS_JS.includes('renderCodexGuide'),
-    'agents.js 缺少 renderCodexGuide 渲染函数'
+    SNIPPETS_TS.includes('export function buildCodexSnippet(') &&
+      MODELS_SVELTE.includes('buildCodexSnippet('),
+    'ModelsView.svelte / agents-snippets.ts 缺少 buildCodexSnippet 引导生成函数'
   );
   assert.ok(
-    AGENTS_JS.includes('wire_api'),
+    SNIPPETS_TS.includes('wire_api'),
     'Codex 引导必须体现 wire_api="responses"（Codex CLI 的 Responses 协议开关）'
   );
   assert.ok(
-    AGENTS_JS.includes('config.toml'),
+    SNIPPETS_TS.includes('config.toml'),
     'Codex 引导必须指向 ~/.codex/config.toml'
   );
   assert.ok(
-    AGENTS_JS.includes("/v1/responses"),
-    'Codex 引导必须给出 Responses 端点路径'
+    SNIPPETS_TS.includes('/responses') && SNIPPETS_TS.includes('/v1'),
+    'Codex 引导必须给出 /v1/responses 端点路径'
   );
 });
 
 test('P1 多账号策略卡展示「临期优先」到期日（消费 rotation.soonest_expire_day）', () => {
   assert.ok(
-    ACCOUNTS_JS.includes('soonest_expire_day'),
-    'accounts.js 未消费 rotation.soonest_expire_day —— 内核已按到期日分层调度，GUI 应可见'
+    ACCOUNTS_SVELTE.includes('rateLimit.rotation.soonest_expire_day'),
+    'AccountsView.svelte 未消费 rotation.soonest_expire_day —— 内核已按到期日分层调度，GUI 应可见'
   );
   assert.ok(
-    ACCOUNTS_JS.includes('临期'),
-    'accounts.js 缺少「临期」相关展示文案'
+    ACCOUNTS_SVELTE.includes('临期'),
+    'AccountsView.svelte 缺少「临期」相关展示文案'
   );
 });
 
@@ -79,27 +95,28 @@ test('P1 多账号策略卡展示「临期优先」到期日（消费 rotation.s
 
 test('P2 GUI 展示静默降级感知（消费 fallbacks 字段）', () => {
   assert.ok(
-    ACCOUNTS_JS.includes('fallbacks'),
-    'accounts.js 未消费 fallbacks —— 模型被静默降级时用户应在 GUI 看到'
+    ACCOUNTS_SVELTE.includes('rateLimit?.fallbacks'),
+    'AccountsView.svelte 未消费 fallbacks —— 模型被静默降级时用户应在 GUI 看到'
   );
   assert.ok(
-    ACCOUNTS_JS.includes('降级'),
-    'accounts.js 缺少「降级」展示文案'
+    ACCOUNTS_SVELTE.includes('降级'),
+    'AccountsView.svelte 缺少「降级」展示文案'
   );
 });
 
 test('P2 GUI 展示网关能力元数据（消费 server.protocols / maxBodyMb）', () => {
   assert.ok(
-    ACCOUNTS_JS.includes('server'),
-    'accounts.js 未读取 server 元数据'
+    ACCOUNTS_SVELTE.includes('rateLimit?.server') && OVERVIEW_SVELTE.includes('rateLimit?.server'),
+    'AccountsView / OverviewView 未读取 server 元数据'
   );
   assert.ok(
-    ACCOUNTS_JS.includes('protocols'),
-    'accounts.js 未消费 server.protocols'
+    ACCOUNTS_SVELTE.includes('rateLimit.server.protocols') &&
+      OVERVIEW_SVELTE.includes('rateLimit?.server?.protocols'),
+    'AccountsView / OverviewView 未消费 server.protocols'
   );
   assert.ok(
-    ACCOUNTS_JS.includes('maxBodyMb'),
-    'accounts.js 未消费 server.maxBodyMb（413 防护上限应对用户可见）'
+    ACCOUNTS_SVELTE.includes('rateLimit.server.maxBodyMb'),
+    'AccountsView.svelte 未消费 server.maxBodyMb（413 防护上限应对用户可见）'
   );
 });
 
@@ -107,12 +124,13 @@ test('P2 GUI 展示网关能力元数据（消费 server.protocols / maxBodyMb�
 
 test('P3 连通性测试支持三种协议（前端入口 + 内核分发）', () => {
   assert.ok(
-    HTML.includes('id="select-test-protocol"'),
-    'index.html 缺少测试协议选择器 select-test-protocol'
+    OVERVIEW_SVELTE.includes('id="select-test-protocol"'),
+    'OverviewView.svelte 缺少测试协议选择器 select-test-protocol'
   );
   assert.ok(
-    SERVICE_JS.includes('protocol'),
-    'service.js 未向 proxy_test_chat 传递 protocol 参数'
+    OVERVIEW_SVELTE.includes("invokeTauri<TestChatResult>('proxy_test_chat'") &&
+      /protocol:\s*testProtocol/.test(OVERVIEW_SVELTE),
+    'OverviewView.svelte 未向 proxy_test_chat 传递 protocol 参数'
   );
   assert.ok(
     PROXY_RS.includes('protocol'),
@@ -142,12 +160,11 @@ test('P3 连通性测试支持三种协议（前端入口 + 内核分发）', ()
 
 test('设置页标注高级运行时开关需环境变量且重启内核才生效', () => {
   assert.ok(
-    HTML.includes('id="runtime-advanced-hint"'),
-    'index.html 缺少 runtime-advanced-hint：高级运行时开关（投影压缩/图片上限/413 上限）'
-      + '不在 AppConfig 中，必须在界面标注配置方式与生效条件'
+    SETTINGS_SVELTE.includes('id="runtime-advanced-hint"'),
+    'SettingsView.svelte 缺少 runtime-advanced-hint：高级运行时开关不在 AppConfig 中，必须在界面标注配置方式与生效条件'
   );
   assert.ok(
-    HTML.includes('重启') && HTML.includes('环境变量'),
+    SETTINGS_SVELTE.includes('重启') && SETTINGS_SVELTE.includes('环境变量'),
     '运行时开关提示必须写明「环境变量」与「重启内核」两个要件'
   );
 });

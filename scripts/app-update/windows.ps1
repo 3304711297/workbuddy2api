@@ -839,7 +839,7 @@ try {
 
     $frontendInputsChanged = $false
     foreach ($file in $changedFiles) {
-        if ($file -match '^(src/|index\.html$|vite\.config\.js$|package\.json$|package-lock\.json$)') {
+        if ($file -match '^(src/|index\.html$|vite\.config\.js$|package\.json$|package-lock\.json$|tsconfig\.json$|svelte\.config\.js$|vitest\.config\.ts$)') {
             $frontendInputsChanged = $true
             break
         }

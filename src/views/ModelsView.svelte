@@ -97,7 +97,7 @@
       if (!modelsSeq.isCurrent(seq)) return;
       modelsError = String(err);
       if (manual) {
-        toast.push(`同步模型列表失败: ${modelsError}`, 'error');
+        toast.push(`同步失败: ${modelsError}`, 'error');
       }
     } finally {
       if (modelsSeq.isCurrent(seq)) {
@@ -165,7 +165,11 @@
 
   async function copyText(text: string, label: string) {
     const ok = await copyToClipboard(text);
-    if (ok) toast.push(`已复制 ${label}`, 'info');
+    if (ok) {
+      toast.push(`已复制 ${label}`, 'info');
+    } else {
+      toast.push('复制失败，请手动选择文本复制', 'error');
+    }
   }
 
   async function configureZCode() {
@@ -277,7 +281,7 @@
             bind:value={searchQuery}
           />
 
-          <div class="tag-dropdown">
+          <div id="tag-filter-dropdown" class="tag-dropdown">
             <button
               id="btn-tag-filter"
               bind:this={tagBtnEl}
@@ -334,7 +338,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th>
+              <th id="th-sort-model">
                 <button type="button" class="sort-btn" onclick={() => toggleSort('id')}>
                   <span>模型 ID</span>
                   <span>{sortField === 'id' ? (sortOrder === 'asc' ? '▲' : '▼') : '↕'}</span>
@@ -348,7 +352,7 @@
               </th>
               <th>上下文窗口</th>
               <th>思考强度</th>
-              <th>来源与标签</th>
+              <th id="th-filter-tags">来源与标签</th>
             </tr>
           </thead>
           <tbody>
@@ -377,13 +381,21 @@
                   {m.max_input_tokens ? m.max_input_tokens.toLocaleString('en-US') : '—'}
                 </td>
                 <td>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm mono"
-                    onclick={() => (editingModel = m)}
-                  >
-                    {m.custom_reasoning_effort || m.default_effort || '—'} · 调整
-                  </button>
+                  {#if m.supports_reasoning}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm mono"
+                      onclick={() => (editingModel = m)}
+                    >
+                      {m.custom_reasoning_effort === 'disable'
+                        ? '已关闭思考'
+                        : m.custom_reasoning_effort && m.custom_reasoning_effort !== 'default'
+                          ? `强度: ${m.custom_reasoning_effort}`
+                          : '默认 (跟随客户端)'}
+                    </button>
+                  {:else}
+                    <span class="muted" style="font-size: 11px;">不支持思考</span>
+                  {/if}
                 </td>
                 <td>
                   <div class="toolbar-group">
@@ -396,6 +408,9 @@
                         class="badge"
                         class:badge-ok={appBadge.variant === 'night_free' && appBadge.active}
                         class:badge-accent={appBadge.variant === 'exclusive'}
+                        style={appBadge.customHexColor
+                          ? `color: ${appBadge.customHexColor}; border-color: ${appBadge.customHexColor}44;`
+                          : undefined}
                         title={appBadge.title}
                       >
                         {appBadge.text}
@@ -468,27 +483,29 @@
           </div>
           <div class="metric-row">
             <span class="muted">检测到的当前底座 URL</span>
-            <span class="mono truncate">{agentStatus.hermes_proxy_base_url || '—'}</span>
+            <span id="hermes-proxy-url" class="mono truncate">{agentStatus.hermes_proxy_base_url || '—'}</span>
           </div>
         {/if}
 
         {#if hermesGuide}
-          <pre class="code-block">{patchedHermesYaml}</pre>
-          <div class="toolbar-group">
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              onclick={() => void copyText(patchedHermesYaml, 'Hermes YAML 配置')}
-            >
-              复制 YAML 片段
-            </button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              onclick={() => void copyText(hermesGuide?.config_path || '', 'Hermes 配置路径')}
-            >
-              复制路径
-            </button>
+          <div id="hermes-guide" class="stack-sm">
+            <pre class="code-block">{patchedHermesYaml}</pre>
+            <div class="toolbar-group">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => void copyText(patchedHermesYaml, 'Hermes YAML 配置')}
+              >
+                复制 YAML 片段
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onclick={() => void copyText(hermesGuide?.config_path || '', 'Hermes 配置路径')}
+              >
+                复制路径
+              </button>
+            </div>
           </div>
         {:else if agentsLoading}
           <span class="card-desc">正在探测 Hermes Agent 状态...</span>
@@ -555,7 +572,7 @@
           <h2 id="agent-codex-title" class="card-title">Codex CLI</h2>
           <span class="badge badge-accent">{codexSnippet.endpoint}</span>
         </div>
-        <pre class="code-block">{codexSnippet.tomlSnippet}</pre>
+        <pre id="codex-guide" class="code-block">{codexSnippet.tomlSnippet}</pre>
         <div class="toolbar-group">
           <button
             type="button"

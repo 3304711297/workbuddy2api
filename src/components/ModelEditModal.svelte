@@ -11,21 +11,26 @@
 
   let { model, onClose, onSaved }: Props = $props();
 
-  let selectedEffort = $state('medium');
+  let selectedEffort = $state('default');
   let saving = $state(false);
 
   const effortOptions = $derived.by(() => {
-    const raw = model?.supported_efforts ?? [];
-    return raw.length > 0 ? raw : ['none', 'low', 'medium', 'high'];
+    return model?.supported_efforts ?? [];
+  });
+
+  const sourceHint = $derived.by(() => {
+    if (model?.efforts_source === 'catalog') {
+      return '（档位矩阵来自内置覆盖表，上游此接口未下发完整档位）';
+    }
+    if (model?.efforts_source === 'merged') {
+      return '（上游只下发部分档位，已按内置覆盖表补全）';
+    }
+    return '';
   });
 
   $effect(() => {
     if (model) {
-      selectedEffort =
-        model.custom_reasoning_effort ||
-        model.default_effort ||
-        model.supported_efforts?.[0] ||
-        'medium';
+      selectedEffort = model.custom_reasoning_effort || 'default';
     }
   });
 
@@ -35,7 +40,7 @@
     try {
       await invokeTauri('model_save_config', {
         modelId: model.id,
-        reasoningEffort: selectedEffort || null,
+        reasoningEffort: selectedEffort && selectedEffort !== 'default' ? selectedEffort : null,
       });
       toast.push(`已保存 ${model.id} 思考强度配置`, 'success');
       onSaved();
@@ -88,8 +93,10 @@
 
       <div class="form-row" style="border-bottom: none;">
         <label for="model-effort-select" class="form-info">
-          <div class="form-label">思考强度（reasoningEffort）</div>
-          <div class="form-hint">默认强度：{model.default_effort || '—'} · 来源：{model.efforts_source || '默认'}</div>
+          <div class="form-label">思考强度（reasoningEffort）{sourceHint}</div>
+          <div class="form-hint">
+            默认档位 = 不覆盖，原样透传客户端（如 Hermes 的 reasoning_effort）下发的值；模型上游默认档为 {model.default_effort || '—'}。
+          </div>
         </label>
         <select
           id="model-effort-select"
@@ -97,9 +104,13 @@
           bind:value={selectedEffort}
           disabled={!model.supports_reasoning}
         >
-          {#each effortOptions as eff}
-            <option value={eff}>{eff}</option>
+          <option value="default">默认（跟随客户端下发值）</option>
+          {#each effortOptions as ef}
+            <option value={ef}>强度: {ef}</option>
           {/each}
+          {#if model.can_disable_thinking}
+            <option value="disable">🚫 关闭思考</option>
+          {/if}
         </select>
       </div>
 

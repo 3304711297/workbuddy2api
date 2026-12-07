@@ -17,7 +17,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf-8');
 
-const MODELS_JS = read('src/models.js');
+const MODELS_JS = [
+  read('src/views/ModelsView.svelte'),
+  read('src/components/ModelEditModal.svelte'),
+].join('\n');
 const BILLING_RS = read('src-tauri/src/commands/billing.rs');
 
 test('Rust 侧默认窗口取最高可用（supportedLengths / maxLength / maxInputTokens / maxAllowedSize 最大值）', () => {
@@ -71,33 +74,31 @@ test('Rust 侧描述截断到 512 字符且按字符边界切', () => {
 });
 
 test('前端模型表格仅只读展示最高可用上下文，编辑弹窗移除上下文修改输入框', () => {
-  const start = MODELS_JS.indexOf('window.openModelEdit = (modelId) => {');
-  assert.ok(start > -1, '未找到 openModelEdit');
-  const block = MODELS_JS.slice(start, MODELS_JS.indexOf('\n};', start));
-  assert.ok(block, '未找到 openModelEdit 实现');
-
+  const modalSrc = read('src/components/ModelEditModal.svelte');
   assert.ok(
-    !block.includes('id="ctx-'),
-    '编辑弹窗已移除上下文窗口修改输入框，不得再包含 ctx- 输入框'
+    !modalSrc.includes('id="ctx-'),
+    'ModelEditModal 已移除上下文窗口修改输入框，不得再包含 ctx- 输入框'
   );
   assert.ok(
-    !block.includes('上下文窗口上限'),
-    '编辑弹窗已移除上下文窗口修改标签与说明'
+    !modalSrc.includes('上下文窗口上限'),
+    'ModelEditModal 已移除上下文窗口修改标签与说明'
+  );
+  assert.ok(
+    modalSrc.includes('上下文窗口（上游只读）'),
+    'ModelEditModal 必须明确标识上下文窗口只读'
   );
 
-  const saveStart = MODELS_JS.indexOf('window.saveModelConfig = async (modelId) => {');
-  assert.ok(saveStart > -1, '未找到 saveModelConfig');
-  const saveBlock = MODELS_JS.slice(saveStart, MODELS_JS.indexOf('\n  };', saveStart));
+  const saveIdx = modalSrc.indexOf("invokeTauri('model_save_config'");
+  assert.ok(saveIdx > -1, 'ModelEditModal 未找到 model_save_config 调用');
+  const saveBlock = modalSrc.slice(saveIdx, saveIdx + 200);
   assert.ok(
     !saveBlock.includes('contextWindow:'),
-    'saveModelConfig 不再传递 contextWindow 参数'
+    'model_save_config 不再传递 contextWindow 参数'
   );
 
-  const renderStart = MODELS_JS.indexOf('function renderModelsTable(');
-  assert.ok(renderStart > -1, '未找到 renderModelsTable');
-  const renderBlock = MODELS_JS.slice(renderStart, MODELS_JS.indexOf('\nfunction renderFallbackModels', renderStart));
+  const viewSrc = read('src/views/ModelsView.svelte');
   assert.ok(
-    !renderBlock.includes('title="点击修改上下文窗口"'),
+    !viewSrc.includes('点击修改上下文窗口'),
     '表格中上下文窗口应为只读展示，不得再提供点击修改入口'
   );
 });

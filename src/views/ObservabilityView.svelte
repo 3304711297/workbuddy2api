@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { copyToClipboard, invokeTauri } from '../lib/api/tauri';
   import type {
     SnapshotItem,
@@ -379,7 +379,7 @@
 
   {#if app.observabilitySub === 'usage'}
     <div class="toolbar">
-      <div class="range-pills" role="group" aria-label="统计时间范围">
+      <div id="select-usage-range" class="range-pills" role="group" aria-label="统计时间范围">
         {#each RANGES as r}
           <button
             type="button"
@@ -392,6 +392,7 @@
         {/each}
       </div>
       <button
+        id="btn-refresh-usage"
         type="button"
         class="btn btn-secondary btn-sm"
         disabled={usageLoading}
@@ -469,6 +470,7 @@
         <h2 id="usage-events-title" class="card-title">请求明细流水</h2>
         <div class="toolbar-group">
           <input
+            id="input-usage-model"
             type="search"
             class="input"
             placeholder="按模型过滤..."
@@ -477,6 +479,7 @@
             oninput={handleModelFilterInput}
           />
           <select
+            id="select-usage-status"
             class="select"
             aria-label="筛选请求状态"
             bind:value={filterStatus}
@@ -493,7 +496,7 @@
       </div>
 
       <div class="table-wrap">
-        <table class="data-table">
+        <table id="usage-events-table" class="data-table">
           <thead>
             <tr>
               <th>时间</th>
@@ -514,6 +517,9 @@
                   {/if}
                   {#if ev.retry_count && ev.retry_count > 0}
                     <span class="badge">重试 {ev.retry_count}</span>
+                  {/if}
+                  {#if ev.fallback_reason}
+                    <span class="muted"> · {ev.fallback_reason}</span>
                   {/if}
                 </td>
                 <td>
@@ -545,9 +551,10 @@
 
       {#if eventsRes && eventsRes.total_pages > 1}
         <div class="toolbar">
-          <span class="card-desc">第 {eventsRes.page} / {eventsRes.total_pages} 页（共 {eventsRes.total} 条）</span>
+          <span id="usage-page-info" class="card-desc">第 {eventsRes.page} / {eventsRes.total_pages} 页（共 {eventsRes.total} 条）</span>
           <div class="toolbar-group">
             <button
+              id="usage-page-prev"
               type="button"
               class="btn btn-secondary btn-sm"
               disabled={page <= 1}
@@ -556,6 +563,7 @@
               上一页
             </button>
             <button
+              id="usage-page-next"
               type="button"
               class="btn btn-secondary btn-sm"
               disabled={page >= eventsRes.total_pages}

@@ -236,13 +236,13 @@
         </label>
       </div>
 
-      <div class="form-row">
+      <div id="lan-access-field" class="form-row">
         <label for="chk-lan-access" class="form-info">
           <div class="form-label">允许其它设备接入（绑定 0.0.0.0）</div>
           <div class="form-hint">
-            绑定所有网卡（包括局域网、VPN 与虚拟网卡）；必须先设置 API Key 后方可开启。
+            监听所有网卡（包括局域网、VPN 与虚拟网卡，存在暴露风险，请务必妥善保管密钥）；必须先设置 API Key 后方可开启。
             {#if settings.cfg.listen_host === '0.0.0.0' && settings.lanIp}
-              当前局域网地址：<span class="mono">http://{settings.lanIp}:{settings.cfg.port}/v1</span>
+              当前局域网地址：<span id="lan-address" class="mono">http://{settings.lanIp}:{settings.cfg.port}/v1</span>
             {/if}
           </div>
         </label>
@@ -261,14 +261,14 @@
     <section id="settings-security" class="card">
       <div class="card-header">
         <h2 class="card-title">安全与鉴权</h2>
-        <span class="badge badge-ok">立即生效 / 脱敏随服务</span>
+        <span class="badge badge-warn">修改后需重启反代服务生效</span>
       </div>
 
-      <div class="form-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+      <div id="api-key-field" class="form-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
         <div class="form-info">
           <div class="form-label">客户端访问 API Key（Bearer / x-api-key）</div>
           <div class="form-hint">
-            留空时仅本机回环可免密调用；设置后需在客户端通过 Authorization: Bearer 或 x-api-key 传入。
+            留空时仅本机回环可免密调用；设置或变更后需重启反代服务生效，客户端需通过 Authorization: Bearer 或 x-api-key 传入。
           </div>
         </div>
         <div class="toolbar-group">
@@ -283,7 +283,7 @@
           <button type="button" class="btn btn-primary btn-sm" onclick={() => void saveApiKey()}>
             保存密钥
           </button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick={() => void generateAndSaveApiKey()}>
+          <button id="btn-gen-api-key" type="button" class="btn btn-secondary btn-sm" onclick={() => void generateAndSaveApiKey()}>
             生成随机密钥
           </button>
           <button
@@ -293,7 +293,7 @@
           >
             复制
           </button>
-          <button type="button" class="btn btn-ghost btn-sm text-danger" onclick={() => void clearApiKey()}>
+          <button id="btn-clear-api-key" type="button" class="btn btn-ghost btn-sm text-danger" onclick={() => void clearApiKey()}>
             清空
           </button>
         </div>

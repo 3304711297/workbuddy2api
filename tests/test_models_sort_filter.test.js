@@ -8,27 +8,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-test('models.js and billing.rs filter out useless craft tag', () => {
-  const modelsJs = fs.readFileSync(path.join(REPO_ROOT, 'src', 'models.js'), 'utf-8');
-  assert.equal(modelsJs.includes("t.toLowerCase() !== 'craft'"), true, 'models.js 必须过滤 craft 标签');
+test('models domain and billing.rs filter out useless craft tag', () => {
+  const modelsDomain = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'domain', 'models.ts'), 'utf-8');
+  assert.equal(modelsDomain.includes("t.trim().toLowerCase() !== 'craft'"), true, 'models.ts 必须过滤 craft 标签');
 
   const billingRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'commands', 'billing.rs'), 'utf-8');
   assert.equal(billingRs.includes('ts.to_lowercase() != "craft"'), true, 'billing.rs 必须过滤 craft 标签');
 });
 
-test('index.html contains sortable headers and tag filter dropdown container', () => {
-  const html = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf-8');
-  assert.equal(html.includes('id="th-sort-model"'), true, '缺少模型排序表头');
-  assert.equal(html.includes('id="th-sort-credits"'), true, '缺少倍率排序表头');
-  assert.equal(html.includes('id="th-filter-tags"'), true, '缺少标签筛选表头');
-  assert.equal(html.includes('id="tag-filter-dropdown"'), true, '缺少标签筛选下拉容器');
+test('ModelsView contains sortable headers and tag filter dropdown container', () => {
+  const view = fs.readFileSync(path.join(REPO_ROOT, 'src', 'views', 'ModelsView.svelte'), 'utf-8');
+  assert.equal(view.includes('id="th-sort-model"'), true, '缺少模型排序表头');
+  assert.equal(view.includes('id="th-sort-credits"'), true, '缺少倍率排序表头');
+  assert.equal(view.includes('id="th-filter-tags"'), true, '缺少标签筛选表头');
+  assert.equal(view.includes('id="tag-filter-dropdown"'), true, '缺少标签筛选下拉容器');
 });
 
-test('models.js contains toggleModelSort, toggleCreditsSort, and setTagFilter functions', () => {
-  const modelsJs = fs.readFileSync(path.join(REPO_ROOT, 'src', 'models.js'), 'utf-8');
-  assert.equal(modelsJs.includes('toggleModelSort'), true, '缺少 toggleModelSort');
-  assert.equal(modelsJs.includes('toggleCreditsSort'), true, '缺少 toggleCreditsSort');
-  assert.equal(modelsJs.includes('setTagFilter'), true, '缺少 setTagFilter');
+test('ModelsView contains toggleSort and selectTag functions', () => {
+  const view = fs.readFileSync(path.join(REPO_ROOT, 'src', 'views', 'ModelsView.svelte'), 'utf-8');
+  assert.equal(view.includes('toggleSort('), true, '缺少 toggleSort');
+  assert.equal(view.includes('selectTag('), true, '缺少 selectTag');
 });
 
 test('Sorting and filtering pure logic simulation', () => {

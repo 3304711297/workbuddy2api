@@ -1,17 +1,9 @@
 /**
- * 前端防御机制契约测试（2026-09-16 全量修复批次）
+ * 前端防御机制契约测试
  *
- * 本批修复的共同特征：都是「静态读码看不出来、只在特定时序/环境下失效」的缺陷。
- * 子代理修复时已在仓库外用 DOM 垫片验证过行为（含变异测试），但脚手架未入库，
- * 故此处把「机制必须存在且不被静默移除」的部分固化进来。
- *
- * ⚠️ 断言写法要求（本文件迭代中踩过的坑，务必遵守）：
- * 不要断言标识符「存在」——包含式断言对重命名/替换无效（把 `pollInFlight` 改成
- * `pollInFlightXX` 仍能通过），只对整段删除有效。这正是本仓库既有测试的通病
- * （104 个断言放过了 P0 死按钮）。必须断言**结构性关系**：赋值/比较配对、提前
- * return、复位、反例不存在（「不得再出现 X」）。
- *
- * 每个断言都做过变异验证：把源码还原成缺陷形态，测试必须变红。
+ * 锁定跨组件/跨 Store 的结构性防御关系（请求序号赋值与比较配对、在途守卫置位/复位、
+ * 外链白名单、剪贴板失败检测、A11y 视觉隐藏与焦点样式、错误态隔离等）。
+ * 注意：剥除注释后校验结构关系，防止说明性注释污染断言。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,66 +18,83 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf-8');
 
 /** 剥注释：说明性注释会引用被否决的写法，污染结构性断言 */
 const stripComments = (src) =>
-  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/[^\n]*$/gm, '').replace(/([^:])\/\/[^\n]*/g, '$1');
+  src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/^[ \t]*\/\/[^\n]*$/gm, '')
+    .replace(/([^:])\/\/[^\n]*/g, '$1');
 
-const SERVICE = stripComments(read('src/service.js'));
-const MAIN = stripComments(read('src/main.js'));
-const TABS = stripComments(read('src/tabs.js'));
-const ACCOUNTS = stripComments(read('src/accounts.js'));
-const DEBUG = stripComments(read('src/debug.js'));
-const OAUTH = stripComments(read('src/oauth.js'));
-const LOGS = stripComments(read('src/logs.js'));
-const UTILS = stripComments(read('src/utils.js'));
-const SETTINGS = stripComments(read('src/settings.js'));
-const MODELS = stripComments(read('src/models.js'));
-const UPDATE = stripComments(read('src/update-check.js'));
-const USAGE = stripComments(read('src/usage.js'));
-const CSS = stripComments(read('src/style.css'));
+const TAURI_TS = stripComments(read('src/lib/api/tauri.ts'));
+const GUARDS_TS = stripComments(read('src/lib/domain/guards.ts'));
+const OPEN_EXT_TS = stripComments(read('src/lib/domain/open-external.ts'));
+const APP_STORE = stripComments(read('src/lib/stores/app.svelte.ts'));
+const SETTINGS_STORE = stripComments(read('src/lib/stores/settings.svelte.ts'));
+const UPDATE_STORE = stripComments(read('src/lib/stores/update.svelte.ts'));
+const ACCOUNTS = stripComments(read('src/views/AccountsView.svelte'));
+const OVERVIEW = stripComments(read('src/views/OverviewView.svelte'));
+const MODELS = stripComments(read('src/views/ModelsView.svelte'));
+const OBS = stripComments(read('src/views/ObservabilityView.svelte'));
+const OAUTH = stripComments(read('src/components/OAuthDrawer.svelte'));
+const TOP_BAR = stripComments(read('src/components/TopCommandBar.svelte'));
+const LEFT_RAIL = stripComments(read('src/components/LeftRail.svelte'));
+const UPDATE_MODAL = stripComments(read('src/components/UpdateModal.svelte'));
+const CSS = stripComments(read('src/styles/components.css'));
 
 /**
- * 断言「自增/赋值 + 比较」配对存在。
- * 只声明不自增、或自增后从不比较，防竞态都是假的 —— 故两者都要验。
+ * 断言 createSeq 配对（next() 取值 + isCurrent() 校验）。
  */
-function assertSeqPattern(src, reBump, reCompare, what) {
-  assert.ok(reBump.test(src), `${what}：缺少序号的赋值/自增（陈旧响应无法被识别）`);
-  assert.ok(reCompare.test(src), `${what}：序号从未参与比较 —— 只声明不校验等于没做防竞态`);
+function assertCreateSeqPair(src, seqVar, what) {
+  assert.ok(
+    new RegExp(`const\\s+${seqVar}\\s*=\\s*createSeq\\(\\)`).test(src) &&
+      new RegExp(`${seqVar}\\.next\\(\\)`).test(src),
+    `${what}：缺少 ${seqVar} = createSeq() 或 ${seqVar}.next()`
+  );
+  assert.ok(
+    new RegExp(`${seqVar}\\.isCurrent\\(`).test(src),
+    `${what}：${seqVar} 从未参与 isCurrent 校验 —— 只声明不校验等于没做防竞态`
+  );
 }
 
 /** 断言存在「先置位 true、后置回 false」的在途守卫（只置位不复位会永久停摆） */
 function assertInFlightGuard(src, what) {
-  assert.ok(/[A-Za-z_]*[Pp]ending\s*=\s*true|[A-Za-z_]*[Ii]n[Ff]light\s*=\s*true/.test(src),
-    `${what}：缺少在途置位（并发请求会叠加）`);
-  assert.ok(/[A-Za-z_]*[Pp]ending\s*=\s*false|[A-Za-z_]*[Ii]n[Ff]light\s*=\s*false/.test(src),
-    `${what}：在途标志未复位（一次失败后机制会永久停摆）`);
+  assert.ok(
+    /[A-Za-z_]*[Pp]ending\s*=\s*true|[A-Za-z_]*[Ii]n[Ff]light\s*=\s*true/.test(src),
+    `${what}：缺少在途置位（并发请求会叠加）`
+  );
+  assert.ok(
+    /[A-Za-z_]*[Pp]ending\s*=\s*false|[A-Za-z_]*[Ii]n[Ff]light\s*=\s*false/.test(src),
+    `${what}：在途标志未复位（一次失败后机制会永久停摆）`
+  );
 }
 
 // ---------------------------------------------------------------------------
 // 请求序号防竞态
 // ---------------------------------------------------------------------------
 
-test('并发加载模块各自持有「赋值 + 比较」配对的请求序号', () => {
-  // 这些加载可能耗时数十秒（usage_query 上游 30s 超时）。无序号时旧响应覆盖新状态：
-  // 账号页把切换后的账号显示回原账号；看板在停止服务后回跳「运行中」。
-  assertSeqPattern(SERVICE, /\+\+_healthSeq|_healthSeq\s*=\s*[^=]/, /[!=]==?\s*_healthSeq|_healthSeq\s*[!=]==?/, 'service.js 健康检查');
-  assertSeqPattern(ACCOUNTS, /\+\+_accountsRequestSeq/, /[!=]==?\s*_accountsRequestSeq|_accountsRequestSeq\s*[!=]==?/, 'accounts.js 账号数据');
-  assertSeqPattern(DEBUG, /\+\+_snapshotsRequestSeq/, /[!=]==?\s*_snapshotsRequestSeq|_snapshotsRequestSeq\s*[!=]==?/, 'debug.js 快照列表');
-  assertSeqPattern(USAGE, /\+\+_usageRequestSeq/, /[!=]==?\s*_usageRequestSeq|_usageRequestSeq\s*[!=]==?/, 'usage.js 用量汇总');
-  assertSeqPattern(USAGE, /\+\+_usageEventsSeq/, /[!=]==?\s*_usageEventsSeq|_usageEventsSeq\s*[!=]==?/, 'usage.js 用量明细');
+test('guards.ts 的 createSeq 真正实现递增与相等校验', () => {
+  assert.ok(/seq\s*\+=\s*1/.test(GUARDS_TS), 'createSeq 缺少序号自增');
+  assert.ok(/return\s+token\s*===\s*seq/.test(GUARDS_TS), 'createSeq 缺少 isCurrent 等值校验');
+});
+
+test('并发加载模块各自持有「next() + isCurrent()」配对的请求序号', () => {
+  assertCreateSeqPair(APP_STORE, 'healthSeq', 'app.svelte.ts 健康检查');
+  assertCreateSeqPair(ACCOUNTS, 'loadSeq', 'AccountsView.svelte 账号数据');
+  assertCreateSeqPair(OBS, 'snapshotsSeq', 'ObservabilityView.svelte 快照列表');
+  assertCreateSeqPair(OBS, 'usageSeq', 'ObservabilityView.svelte 用量汇总');
+  assertCreateSeqPair(OBS, 'eventsSeq', 'ObservabilityView.svelte 用量明细');
 });
 
 test('健康轮询：在途守卫 + 隐藏停表 + 可见重起（三者缺一都会退化）', () => {
-  assertInFlightGuard(MAIN, 'main.js 健康轮询');
-  assert.ok(/visibilitychange/.test(MAIN), 'main.js 未处理 visibilitychange（隐藏后仍 7×24 轮询）');
-  // 必须同时存在「清理」与「起表」：只停不起会让轮询再也不跑
-  assert.ok(/clearInterval\s*\(\s*state\.healthTimer\s*\)/.test(MAIN), '隐藏时未清理轮询定时器');
-  assert.ok(/(setInterval\s*\([^)]*healthTimer|startHealthPolling\s*\()/.test(MAIN),
-    '可见时未重新起表（隐藏一次后轮询永久停摆）');
+  assertInFlightGuard(APP_STORE, 'app.svelte.ts 健康轮询');
+  assert.ok(/visibilitychange/.test(APP_STORE), 'app.svelte.ts 未处理 visibilitychange（隐藏后仍 7×24 轮询）');
+  assert.ok(/clearInterval\s*\(\s*healthPollTimer\s*\)/.test(APP_STORE), '隐藏时未清理轮询定时器');
+  assert.ok(/startTimer\s*\(\)/.test(APP_STORE), '可见时未重新起表（隐藏一次后轮询永久停摆）');
 });
 
-test('看板运行架构由 JS 写活值，不再依赖 HTML 硬编码占位', () => {
+test('看板运行架构由状态写活值，不再依赖硬编码占位', () => {
   assert.ok(
-    /getElementById\(\s*['"]dash-mode['"]\s*\)/.test(SERVICE),
-    'service.js 未引用 #dash-mode（会永远显示 HTML 里的静态文案）'
+    OVERVIEW.includes('app.runtimeModeLabel') && APP_STORE.includes('runtimeModeLabel'),
+    'OverviewView 未消费 app.runtimeModeLabel 动态运行架构标签'
   );
 });
 
@@ -95,8 +104,12 @@ test('看板运行架构由 JS 写活值，不再依赖 HTML 硬编码占位', (
 
 test('服务控制按钮按运行状态门控（停止态下「重启」不可点）', () => {
   assert.ok(
-    /btnRestart\.disabled\s*=\s*!isRunning/.test(SERVICE),
-    'service.js 未按运行状态门控 btnRestart：服务未运行时「重启」仍可点，语义错配'
+    /canRestart\s*\(\)\s*(?::\s*boolean\s*)?\{\s*return\s+running\s*&&\s*!lifecyclePending/.test(APP_STORE),
+    'app.svelte.ts 中 canRestart 必须在 !running 时返回 false'
+  );
+  assert.ok(
+    /id="btn-restart"[\s\S]*disabled=\{!app\.canRestart\}/.test(TOP_BAR),
+    'TopCommandBar.svelte 未将 #btn-restart 绑定 disabled={!app.canRestart}'
   );
 });
 
@@ -105,9 +118,12 @@ test('服务控制按钮按运行状态门控（停止态下「重启」不可�
 // ---------------------------------------------------------------------------
 
 test('auth_poll 轮询有「在途守卫 + 终态作废」双重防护', () => {
-  assertInFlightGuard(OAUTH, 'oauth.js 轮询');
-  // 代次：自增 + 比较配对（取消/成功后在途响应不得再判定成功）
-  assertSeqPattern(OAUTH, /\+{2}\w*[Gg]en|\w*[Gg]en\s*\+\+/, /[!=]==?\s*\w*[Gg]en|\w*[Gg]en\s*[!=]==?/, 'oauth.js 轮询代次');
+  assertInFlightGuard(OAUTH, 'OAuthDrawer.svelte 轮询');
+  assert.ok(
+    /\+{2}\w*[Gg]en|\w*[Gg]en\s*\+\+/.test(OAUTH) &&
+      /[!=]==?\s*\w*[Gg]en|\w*[Gg]en\s*[!=]==?/.test(OAUTH),
+    'OAuthDrawer.svelte 缺少轮询代次递增与校验配对'
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -115,28 +131,28 @@ test('auth_poll 轮询有「在途守卫 + 终态作废」双重防护', () => {
 // ---------------------------------------------------------------------------
 
 test('日志自动滚动：必须做贴底判断（不得无条件跳底），且提供可切换开关', () => {
-  // 反例：在 loadLogs 的轮询路径上「无条件」跳底（此前即如此，用户回溯时被 2s 轮询反复拉走）。
-  // 允许的出现形式只有两种：受 autoScroll 门控、或在用户主动恢复的点击处理里。
-  const pollJump = /viewer\.textContent\s*=[^\n]*\n\s*(?!if\s*\()viewer\.scrollTop\s*=\s*viewer\.scrollHeight/.test(LOGS);
-  assert.ok(!pollJump, 'logs.js 在替换内容后无条件跳到底部，用户无法向上回溯日志（排障时被 2s 轮询反复拉走）');
-  // 自动跳底若存在，必须紧跟受 autoScroll 门控
-  if (/viewer\.scrollTop\s*=\s*viewer\.scrollHeight/.test(LOGS)) {
-    assert.ok(
-      /if\s*\(\s*autoScroll\s*\)\s*viewer\.scrollTop\s*=\s*viewer\.scrollHeight/.test(LOGS),
-      'logs.js 的自动跳底未受 autoScroll 门控'
-    );
-  }
-  // 贴底判断需滚动几何量三者齐备
-  assert.ok(/scrollHeight/.test(LOGS) && /scrollTop/.test(LOGS) && /clientHeight/.test(LOGS),
-    'logs.js 缺少贴底几何判断（无法知道用户是否已上滚）');
-  assert.ok(/log-auto-scroll/.test(LOGS), 'logs.js 未接上 #log-auto-scroll 开关');
-  assert.ok(/aria-pressed/.test(LOGS), 'logs.js 未同步开关的 aria-pressed（读屏无法得知暂停态）');
+  assert.ok(
+    !/logPreEl\.scrollTop\s*=\s*logPreEl\.scrollHeight/.test(OBS) ||
+      /if\s*\(\s*shouldFollow\s*&&\s*logPreEl\s*\)\s*\{\s*logPreEl\.scrollTop\s*=\s*logPreEl\.scrollHeight/.test(OBS),
+    'ObservabilityView.svelte 的自动跳底必须受 shouldFollow 贴底状态门控'
+  );
+  assert.ok(
+    /scrollHeight/.test(OBS) && /scrollTop/.test(OBS) && /clientHeight/.test(OBS),
+    'ObservabilityView.svelte 缺少贴底几何判断（无法知道用户是否已上滚）'
+  );
+  assert.ok(
+    OBS.includes('id="btn-toggle-autoscroll"') && OBS.includes('aria-pressed={autoScroll}'),
+    'ObservabilityView.svelte 缺少 #btn-toggle-autoscroll 开关或 aria-pressed 状态同步'
+  );
 });
 
 test('日志清空需二次确认（排障证据链不可误删）', () => {
-  const i = LOGS.indexOf('btn-clear-logs');
-  assert.ok(i > -1, 'logs.js 未绑定清空按钮');
-  assert.ok(/showConfirm/.test(LOGS.slice(i, i + 900)), 'logs.js「清空日志」缺少 showConfirm 二次确认');
+  const i = OBS.indexOf('async function clearLogs');
+  assert.ok(i > -1, 'ObservabilityView.svelte 缺少 clearLogs');
+  const body = OBS.slice(i, i + 450);
+  const askIdx = body.indexOf('confirm.ask');
+  const invokeIdx = body.indexOf('proxy_clear_logs');
+  assert.ok(askIdx > -1 && invokeIdx > askIdx, 'ObservabilityView.svelte「清空日志」缺少 confirm.ask 二次确认');
 });
 
 // ---------------------------------------------------------------------------
@@ -144,60 +160,41 @@ test('日志清空需二次确认（排障证据链不可误删）', () => {
 // ---------------------------------------------------------------------------
 
 test('openExternal 实施协议白名单、不抛错、window.open 带 noopener', () => {
-  const i = UTILS.indexOf('openExternal');
-  assert.ok(i > -1, 'utils.js 缺 openExternal');
-  const fn = UTILS.slice(i, i + 1400);
+  const i = OPEN_EXT_TS.indexOf('export async function openExternal');
+  assert.ok(i > -1, 'open-external.ts 缺 openExternal');
+  const fn = OPEN_EXT_TS.slice(i);
   assert.ok(/new URL\(/.test(fn), 'openExternal 未解析 URL（无协议校验）');
   assert.ok(
-    /protocol\s*!==\s*['"]https?:['"]|protocol\s*===\s*['"]http:['"]/.test(fn),
-    'openExternal 未比对 protocol 白名单（半可信上游可下发任意站点引导用户「授权登录」）'
+    /protocol\s*!==\s*['"]https?:['"]|protocol\s*!==\s*['"]http:['"]/.test(fn),
+    'openExternal 未比对 http:/https: 白名单'
   );
   assert.ok(/return false/.test(fn), 'openExternal 未以 false 表示拒绝（调用方无法区分成败）');
-  assert.ok(/noopener/.test(fn), 'window.open 兜底缺 noopener,noreferrer');
+  assert.ok(/noopener,noreferrer/.test(fn), 'window.open 兜底缺 noopener,noreferrer');
 });
 
-test('源码更新不依赖 GitHub Release；NSIS 安装包必须给 Release 下载入口', () => {
-  // 旧口径把 Release 路径整体禁掉，导致 NSIS 用户只能看到「请重新 clone」。
-  // 现分流：源码检出继续 commit 比对 + 自更新；无 .git 的安装包检查最新 Release。
+test('源码更新不依赖 GitHub Release；安装包必须给 Release 下载入口', () => {
   assert.ok(
-    /release-install/.test(UPDATE),
-    'update-check.js 未处理 release-install，安装包用户仍会看到「更新不可用」'
+    UPDATE_STORE.includes('release_url') && UPDATE_STORE.includes('!res.supported'),
+    'update.svelte.ts 未消费 !res.supported 与 release_url：安装包用户缺少下载入口'
   );
   assert.ok(
-    /release_url/.test(UPDATE),
-    'update-check.js 未消费 release_url：安装包用户没有可点击的下载入口'
+    UPDATE_MODAL.includes('openExternal') &&
+      UPDATE_MODAL.includes('updateStore.statusState.releaseUrl'),
+    'UpdateModal.svelte 未复用 openExternal 打开 releaseUrl（绕过协议白名单会增加钓鱼风险）'
   );
   assert.ok(
-    /openExternal/.test(UPDATE),
-    'update-check.js 未复用 openExternal 打开发布页（绕过协议白名单会增加钓鱼风险）'
+    !/__TAURI__[^\n]*shell[^\n]*\.open/.test(UPDATE_STORE) &&
+      !/__TAURI__[^\n]*shell[^\n]*\.open/.test(UPDATE_MODAL),
+    '更新模块仍直接调 shell.open，绕过应用层校验'
   );
-  const releaseBranchIdx = UPDATE.indexOf("info.reason === 'release-install'");
-  assert.ok(releaseBranchIdx > -1, 'update-check.js 未判断 release-install 分支');
-  const releaseBranch = UPDATE.slice(releaseBranchIdx, releaseBranchIdx + 250);
-  assert.ok(
-    /renderReleaseInstall\s*\(\s*info\s*\)/.test(releaseBranch),
-    'release-install 分支未调用专用渲染：安装包用户仍会落进「更新不可用」'
-  );
-  const releaseFnIdx = UPDATE.indexOf('function renderReleaseInstall');
-  assert.ok(releaseFnIdx > -1, 'update-check.js 缺少 renderReleaseInstall');
-  const releaseFn = UPDATE.slice(releaseFnIdx, releaseFnIdx + 1400);
-  assert.ok(
-    /label:\s*'打开下载页'/.test(releaseFn) && /openExternal\(\s*info\.release_url\s*\)/.test(releaseFn),
-    '安装包更新必须提供「打开下载页」按钮并复用 openExternal'
-  );
-  assert.ok(
-    !/__TAURI__[^\n]*shell[^\n]*\.open/.test(UPDATE),
-    'update-check.js 仍直接调 shell.open，绕过应用层校验'
-  );
-  // 源码检出的应用内更新链路必须继续齐备
-  assert.ok(/apply_app_update/.test(UPDATE), 'update-check.js 未调用 apply_app_update（无法应用更新）');
-  assert.ok(/check_app_update/.test(UPDATE), 'update-check.js 未调用 check_app_update');
+  assert.ok(UPDATE_STORE.includes('apply_app_update'), 'update.svelte.ts 未调用 apply_app_update');
+  assert.ok(UPDATE_STORE.includes('check_app_update'), 'update.svelte.ts 未调用 check_app_update');
 });
 
 test('Mock invoke 不得把含密钥的实参打进控制台', () => {
-  const i = UTILS.indexOf('Mock Invoke');
-  assert.ok(i > -1, 'utils.js 缺 Mock invoke 分支');
-  const line = UTILS.slice(i, UTILS.indexOf('\n', i));
+  const i = TAURI_TS.indexOf('Mock Invoke');
+  assert.ok(i > -1, 'src/lib/api/tauri.ts 缺 Mock Invoke 分支');
+  const line = TAURI_TS.slice(i, TAURI_TS.indexOf('\n', i));
   assert.ok(!/\bargs\b/.test(line), 'Mock invoke 仍引用 args（dev/浏览器环境会输出 api_key 明文）');
 });
 
@@ -206,22 +203,22 @@ test('Mock invoke 不得把含密钥的实参打进控制台', () => {
 // ---------------------------------------------------------------------------
 
 test('读盘失败必须中止保存，且必须早于 save_app_settings', () => {
-  // dirty-merge 下，读盘失败若继续写盘，非 patch 字段会沿用内存 cache（含 api_key），
-  // 一次瞬时 IPC 失败即可把旧密钥写回磁盘。
-  const failIdx = SETTINGS.indexOf('读取磁盘设置失败');
-  assert.ok(failIdx > -1, 'settings.js 读盘失败分支未给出中止提示');
-  assert.ok(/return false/.test(SETTINGS.slice(failIdx, failIdx + 400)),
-    'settings.js 读盘失败分支未中止（会带着陈旧 cache 写盘）');
+  const failIdx = SETTINGS_STORE.indexOf('读取磁盘配置失败');
+  assert.ok(failIdx > -1, 'settings.svelte.ts 读盘失败分支未给出中止提示');
   assert.ok(
-    SETTINGS.indexOf('save_app_settings', failIdx) > failIdx,
-    'settings.js 读盘失败后仍走到 save_app_settings（旧密钥会被静默写回）'
+    /return false/.test(SETTINGS_STORE.slice(failIdx, failIdx + 200)),
+    'settings.svelte.ts 读盘失败分支未中止（会带着陈旧 cache 写盘）'
+  );
+  assert.ok(
+    SETTINGS_STORE.indexOf('save_app_settings', failIdx) > failIdx,
+    'settings.svelte.ts 读盘失败后仍走到 save_app_settings'
   );
 });
 
-test('自动拉起按 proxy_start 返回值区分「已启动」与「已在运行」', () => {
+test('自动拉起/启动按 proxy_start 返回值区分「已启动」与「已在运行」', () => {
   assert.ok(
-    /already-running/.test(SETTINGS),
-    'settings.js 未消费 proxy_start 的 already-running 返回值，会谎报「已按设置自动拉起」'
+    /already-running/.test(APP_STORE),
+    'app.svelte.ts 未消费 proxy_start 的 already-running 返回值'
   );
 });
 
@@ -230,27 +227,27 @@ test('自动拉起按 proxy_start 返回值区分「已启动」与「已在运�
 // ---------------------------------------------------------------------------
 
 test('剪贴板复制必须走 copyToClipboard（带失败检测），不得裸调 writeText', () => {
-  assert.ok(/\[data-copy\]/.test(MODELS), 'models.js 未注册 data-copy 按钮');
-  assert.ok(/copyToClipboard/.test(MODELS), 'models.js 未复用 copyToClipboard（无失败检测）');
+  assert.ok(/data-copy-model=/.test(MODELS), 'ModelsView.svelte 缺模型复制按钮');
+  assert.ok(/copyToClipboard/.test(MODELS), 'ModelsView.svelte 未复用 copyToClipboard（无失败检测）');
   assert.ok(
     !/navigator\.clipboard\.writeText/.test(MODELS),
-    'models.js 仍直接调 writeText：剪贴板被拒时仍会弹「已复制成功」'
+    'ModelsView.svelte 仍直接调 writeText：剪贴板被拒时仍可能误提示'
   );
 });
 
 test('云端同步失败须给出可辨识提示（不得谎报成功）', () => {
   assert.ok(
     /同步失败/.test(MODELS),
-    'models.js 未对降级路径给出提示（用户会误以为拿到了云端模型矩阵）'
+    'ModelsView.svelte 未对同步失败路径给出提示'
   );
 });
 
-test('可点击的非按钮元素必须键盘可达（下拉项 / 行内标签）', () => {
-  assert.ok(/tag-filter-item/.test(MODELS), 'models.js 未渲染标签筛选项');
-  assert.ok(/tabindex="0"/.test(MODELS), 'models.js 下拉项/标签缺 tabindex，键盘无法到达');
-  assert.ok(/role="button"/.test(MODELS), 'models.js 可点击元素缺 role="button"');
-  assert.ok(/keydown/.test(MODELS), 'models.js 缺键盘事件处理');
-  assert.ok(/preventDefault/.test(MODELS), 'models.js 键盘处理缺 preventDefault（Space 会滚动页面）');
+test('可点击的非按钮元素必须键盘可达（下拉项）', () => {
+  assert.ok(/tag-menu-item/.test(MODELS), 'ModelsView.svelte 未渲染标签筛选项');
+  assert.ok(/tabindex="0"/.test(MODELS), 'ModelsView.svelte 下拉项缺 tabindex，键盘无法到达');
+  assert.ok(/role="button"/.test(MODELS), 'ModelsView.svelte 可点击元素缺 role="button"');
+  assert.ok(/onkeydown=/.test(MODELS), 'ModelsView.svelte 缺键盘事件处理');
+  assert.ok(/preventDefault/.test(MODELS), 'ModelsView.svelte 键盘处理缺 preventDefault（Space 会滚动页面）');
 });
 
 // ---------------------------------------------------------------------------
@@ -258,20 +255,20 @@ test('可点击的非按钮元素必须键盘可达（下拉项 / 行内标签�
 // ---------------------------------------------------------------------------
 
 test('开关 input 必须视觉隐藏但可聚焦（display:none 会让键盘/读屏用户无法操作）', () => {
-  const m = /\.switch-label input\s*\{([^}]*)\}/.exec(CSS);
-  assert.ok(m, 'style.css 未找到 .switch-label input 规则');
-  assert.ok(!/display\s*:\s*none/.test(m[1]), '.switch-label input 用 display:none 隐藏，键盘与读屏不可达');
-  assert.ok(/opacity\s*:\s*0/.test(m[1]), '.switch-label input 未采用视觉隐藏（应 1px + opacity:0）');
+  const m = /\.switch input\s*\{([^}]*)\}/.exec(CSS);
+  assert.ok(m, 'components.css 未找到 .switch input 规则');
+  assert.ok(!/display\s*:\s*none/.test(m[1]), '.switch input 用 display:none 隐藏，键盘与读屏不可达');
+  assert.ok(/opacity\s*:\s*0/.test(m[1]), '.switch input 未采用视觉隐藏（应 1px + opacity:0）');
   assert.ok(
-    /\.switch-label input:focus-visible\s*\+\s*\.switch-slider/.test(CSS),
-    'style.css 缺少开关的 :focus-visible 焦点指示（应画在可见滑块上）'
+    /\.switch input:focus-visible\s*\+\s*\.switch-track/.test(CSS),
+    'components.css 缺少开关的 :focus-visible 焦点指示'
   );
 });
 
 test('按钮焦点环与徽章类定义齐备', () => {
-  assert.ok(/\.btn:focus-visible/.test(CSS), 'style.css 缺 .btn:focus-visible，Tab 到按钮无可见焦点');
-  for (const cls of ['.badge-success', '.badge-warn']) {
-    assert.ok(CSS.includes(cls), `style.css 缺少 ${cls} 定义（会渲染成裸文字）`);
+  assert.ok(/\.btn:focus-visible/.test(CSS), 'components.css 缺 .btn:focus-visible，Tab 到按钮无可见焦点');
+  for (const cls of ['.badge-ok', '.badge-warn']) {
+    assert.ok(CSS.includes(cls), `components.css 缺少 ${cls} 定义（会渲染成裸文字）`);
   }
 });
 
@@ -281,16 +278,19 @@ test('按钮焦点环与徽章类定义齐备', () => {
 
 test('账号列表读取失败必须渲染错误态，而非伪装成「尚未登录」', () => {
   assert.ok(
-    /status\s*!==\s*['"]fulfilled['"]/.test(ACCOUNTS) && /reason/.test(ACCOUNTS),
-    'accounts.js 未区分「列表为空」与「读取失败」，读失败会误导用户重新授权'
+    /accRes\.status\s*===\s*['"]fulfilled['"]/.test(ACCOUNTS) && /accRes\.reason/.test(ACCOUNTS),
+    'AccountsView.svelte 未区分「列表为空」与「读取失败」'
   );
 });
 
-test('_lastActiveUid 必须可被清空（服务停止后不得残留「当前活跃」）', () => {
-  // 必须是「按条件赋 null」的形状，而不是仅在 truthy 时赋值
+test('活跃账号与限流状态在服务停止后必须被清空（不得残留「当前活跃」）', () => {
   assert.ok(
-    /_lastActiveUid\s*=\s*[^;\n]*\?[^;\n]*:\s*null/.test(ACCOUNTS) || /_lastActiveUid\s*=\s*null/.test(ACCOUNTS),
-    '_lastActiveUid 只写不清：内核离线后仍显示上次的活跃账号'
+    /if\s*\(\s*!next\s*\)\s*\{\s*activeAccountName\s*=\s*['"]['"]/.test(APP_STORE),
+    'app.svelte.ts 服务停止后未清空 activeAccountName'
+  );
+  assert.ok(
+    /else\s*\{[\s\S]*rateLimit\s*=\s*null/.test(ACCOUNTS),
+    'AccountsView.svelte 服务停止后未清空 rateLimit'
   );
 });
 
@@ -298,28 +298,29 @@ test('_lastActiveUid 必须可被清空（服务停止后不得残留「当前�
 // 用量图表
 // ---------------------------------------------------------------------------
 
-test('用量图表空数据分支必须清空 X 轴（否则留着上次的时间标签）', () => {
-  const fnStart = USAGE.search(/function renderUsage\(/);
-  assert.ok(fnStart > -1, '未找到 renderUsage 函数');
-  const body = USAGE.slice(fnStart);
-  const clearIdx = body.indexOf("axis.textContent = ''");
-  const emptyIdx = body.indexOf('暂无数据');
-  assert.ok(clearIdx > -1, 'usage.js 未清空 X 轴（空数据后仍残留上次的时间标签）');
-  assert.ok(clearIdx < emptyIdx, 'usage.js 的 X 轴清空必须在「暂无数据」分支之前');
+test('用量图表空数据分支不会渲染残留数据柱或时间标签', () => {
+  const svgStart = OBS.indexOf('<svg class="usage-svg"');
+  const svgEnd = OBS.indexOf('</svg>', svgStart);
+  assert.ok(svgStart > -1 && svgEnd > svgStart, 'ObservabilityView.svelte 缺少 usage-svg');
+  const svg = OBS.slice(svgStart, svgEnd);
+  const emptyBranch = svg.slice(svg.indexOf('clippedBuckets.length === 0'), svg.indexOf('{:else}'));
+  assert.ok(emptyBranch.includes('暂无数据'), '空数据分支缺少「暂无数据」占位');
+  assert.ok(!emptyBranch.includes('<rect') && !emptyBranch.includes('fmtUsageHour'), '空数据分支不得包含数据柱或时间轴文本');
 });
 
 // ---------------------------------------------------------------------------
 // 更新检查 / Tab 记忆
 // ---------------------------------------------------------------------------
 
-test('静默更新检查失败必须落可辨识状态', () => {
-  assert.ok(/检查失败/.test(UPDATE), 'update-check.js 静默失败无信号，用户无法区分「从未检查」与「检查失败」');
-  assert.ok(/\.title\s*=/.test(UPDATE), 'update-check.js 失败态未落到 entry.title（用户看不到）');
+test('静默更新检查失败必须落可辨识状态并绑定到入口 title', () => {
+  assert.ok(/检查失败/.test(UPDATE_STORE), 'update.svelte.ts 静默失败无信号，用户无法区分「从未检查」与「检查失败」');
+  assert.ok(/entryTitle\s*=/.test(UPDATE_STORE), 'update.svelte.ts 失败态未落到 entryTitle');
+  assert.ok(LEFT_RAIL.includes('title={updateStore.entryTitle}'), 'LeftRail.svelte 未绑定 entryTitle');
 });
 
-test('Tab 切换写入存储并在启动时恢复', () => {
-  assert.ok(/sessionStorage|localStorage/.test(TABS), 'tabs.js 未持久化当前 Tab（刷新后总是回到看板）');
-  assert.ok(/setItem/.test(TABS), 'tabs.js 缺写入调用');
-  assert.ok(/getItem/.test(TABS), 'tabs.js 缺读取调用');
-  assert.ok(/\.click\(\)/.test(TABS), 'tabs.js 未在启动时触发恢复切换（读了也不用）');
+test('Tab / 工作区切换写入存储并在启动时恢复', () => {
+  assert.ok(/sessionStorage/.test(APP_STORE), 'app.svelte.ts 未持久化当前工作区');
+  assert.ok(/sessionStorage\.setItem/.test(APP_STORE), 'app.svelte.ts 缺写入调用');
+  assert.ok(/sessionStorage\.getItem/.test(APP_STORE), 'app.svelte.ts 缺读取调用');
+  assert.ok(/this\.restoreWorkspaceFromStorage\(\)/.test(APP_STORE), 'app.svelte.ts boot 时未调用 restoreWorkspaceFromStorage()');
 });

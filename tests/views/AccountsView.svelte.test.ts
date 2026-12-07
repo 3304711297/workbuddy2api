@@ -116,4 +116,46 @@ describe('AccountsView', () => {
     expect(mockInvoke).toHaveBeenCalledWith('proxy_rate_limit', expect.anything());
     expect(screen.getByText(/即时生效/)).toBeInTheDocument();
   });
+
+  test('反代上线后签到按钮自动解锁并在签到完成后锁定为今日已签到', async () => {
+    let online = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') {
+        if (!online) throw new Error('offline');
+        return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      }
+      if (cmd === 'accounts_list') {
+        return [{ uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 }];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: 'u1', nickname: 'Alice', total: 100, remain: 80, used: 20, is_paid_user: true, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') return { ok: true, data: { today_checked_in: false, active: true } };
+      if (cmd === 'proxy_checkin_claim') return { ok: true, credit: 20, streak_days: 3 };
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const btn = document.getElementById('btn-daily-checkin') as HTMLButtonElement;
+    expect(btn).toBeDisabled();
+
+    online = true;
+    await app.checkHealth();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(btn).toBeEnabled();
+
+    await fireEvent.click(btn);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(btn).toBeDisabled();
+    expect(btn.textContent).toContain('今日已签到');
+  });
 });

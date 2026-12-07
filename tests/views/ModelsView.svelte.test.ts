@@ -103,6 +103,20 @@ describe('ModelsView', () => {
     // 不渲染内部技术标签 craft
     expect(screen.queryByText('craft')).not.toBeInTheDocument();
 
+    // 验证行内默认思考强度展示为「默认 (跟随客户端)」，打开弹窗显示「默认（跟随客户端下发值）」与「🚫 关闭思考」并透传 null
+    const defaultRowBtn = screen.getAllByRole('button', { name: '默认 (跟随客户端)' })[0];
+    await fireEvent.click(defaultRowBtn);
+    await tick();
+    expect(screen.getByRole('option', { name: '默认（跟随客户端下发值）' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '🚫 关闭思考' })).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: '保存模型配置' }));
+    await Promise.resolve();
+    expect(mockInvoke).toHaveBeenCalledWith('model_save_config', {
+      modelId: 'glm-5.3-flash',
+      reasoningEffort: null,
+    });
+    await tick();
+
     // 点击模型 ID 原生 button 触发 copyToClipboard
     const copyBtn = document.querySelector('button.model-id-copy[data-copy-model="glm-5.3-flash"]') as HTMLButtonElement;
     expect(copyBtn).not.toBeNull();

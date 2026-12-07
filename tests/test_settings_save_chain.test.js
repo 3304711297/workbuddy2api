@@ -8,17 +8,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const SETTINGS_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'settings.js'), 'utf-8');
+const SETTINGS_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'stores', 'settings.svelte.ts'), 'utf-8');
 
-test('P1-4: persistSettings 具备 saveChain 串行单写队列以防御并发 Lost Update', () => {
+test('P1-4: persist 具备 saveChain 串行单写队列以防御并发 Lost Update', () => {
   assert.ok(
     SETTINGS_JS.includes('saveChain'),
-    'src/settings.js 必须引入 saveChain 串行写队列'
+    'src/lib/stores/settings.svelte.ts 必须引入 saveChain 串行写队列'
   );
   assert.ok(
-    /saveChain\s*=\s*saveChain\.catch\(\(\)\s*=>\s*\{\}\)\.then/.test(SETTINGS_JS) ||
-    /saveChain\s*=\s*saveChain\.then/.test(SETTINGS_JS),
-    'persistSettings 必须将保存操作挂载到 saveChain 队列中串行执行'
+    /saveChain\s*=\s*next\.catch/.test(SETTINGS_JS) && /saveChain\.then\(run,\s*run\)/.test(SETTINGS_JS),
+    'persist 必须将保存操作挂载到 saveChain 队列中串行执行'
   );
 });
 

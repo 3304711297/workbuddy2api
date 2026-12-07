@@ -283,6 +283,9 @@
       if (isRunning) {
         void refreshCheckinStatus();
         void loadAll();
+      } else {
+        checkedInToday = false;
+        rateLimit = null;
       }
     });
   });
@@ -316,6 +319,7 @@
       </button>
     </div>
     <button
+      id="btn-refresh-account-quota"
       type="button"
       class="btn btn-secondary"
       disabled={loading}
@@ -466,6 +470,23 @@
                 </span>
                 <span class="badge badge-warn">
                   {fb.reason || 'fallback'} ×{fb.count ?? 1}
+                </span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if rateLimit?.rollingUsage && Object.keys(rateLimit.rollingUsage).length > 0}
+          <div>
+            <div class="card-desc" style="margin-bottom: 4px;">滑动窗口请求量（今日 / 5h）</div>
+            {#each Object.entries(rateLimit.rollingUsage) as [modelId, ru]}
+              <div class="metric-row">
+                <span class="mono" style="font-size: 11.5px;">{modelId}</span>
+                <span class="mono muted" style="font-size: 11px;">
+                  今日 {ru.reqsToday ?? 0} · 5h {ru.reqs5h ?? 0}
+                  {#if (ru.err429_today ?? 0) > 0}
+                    <span class="text-danger"> · 429×{ru.err429_today}</span>
+                  {/if}
                 </span>
               </div>
             {/each}

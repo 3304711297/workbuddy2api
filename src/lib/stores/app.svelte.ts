@@ -33,10 +33,15 @@ let postActionHealthTimer: ReturnType<typeof setTimeout> | null = null;
 let bootAutoStartTimer: ReturnType<typeof setTimeout> | null = null;
 let bootUpdateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenProxyStatus: (() => void) | null = null;
+let visibilityListener: (() => void) | null = null;
+let pollInFlight = false;
 
 function setRunningState(next: boolean): void {
   if (running === next) return;
   running = next;
+  if (!next) {
+    activeAccountName = '';
+  }
   for (const listener of [...statusListeners]) {
     try {
       listener(next);
@@ -272,12 +277,16 @@ export const app = {
     awaitingPostActionHealth = true;
 
     try {
-      await invokeTauri('proxy_start', {
+      const msg = await invokeTauri<string>('proxy_start', {
         port: settings.cfg.port,
         desensitize: settings.cfg.desensitize,
       });
       lifecyclePending = false;
-      toast.push(`反代服务已启动 (:${settings.cfg.port})`, 'success');
+      const alreadyRunning = String(msg ?? '').includes('already-running');
+      toast.push(
+        alreadyRunning ? '反代服务已在运行' : `反代服务已启动 (:${settings.cfg.port})`,
+        alreadyRunning ? 'info' : 'success'
+      );
       postActionHealthTimer = setTimeout(() => {
         void this.checkHealth();
       }, POST_ACTION_HEALTH_DELAY_MS);
@@ -333,10 +342,35 @@ export const app = {
   },
 
   startPolling(): void {
-    if (healthPollTimer !== null) return;
-    healthPollTimer = setInterval(() => {
-      void this.checkHealth();
-    }, HEALTH_POLL_INTERVAL_MS);
+    const startTimer = () => {
+      if (healthPollTimer !== null) return;
+      healthPollTimer = setInterval(() => {
+        if (pollInFlight) return;
+        pollInFlight = true;
+        void this.checkHealth().finally(() => {
+          pollInFlight = false;
+        });
+      }, HEALTH_POLL_INTERVAL_MS);
+    };
+
+    if (typeof document !== 'undefined' && typeof document.hidden === 'boolean' && !visibilityListener) {
+      visibilityListener = () => {
+        if (document.hidden) {
+          if (healthPollTimer !== null) {
+            clearInterval(healthPollTimer);
+            healthPollTimer = null;
+          }
+        } else {
+          void this.checkHealth();
+          startTimer();
+        }
+      };
+      document.addEventListener('visibilitychange', visibilityListener);
+    }
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      startTimer();
+    }
   },
 
   stopPolling(): void {
@@ -346,6 +380,11 @@ export const app = {
       clearInterval(healthPollTimer);
       healthPollTimer = null;
     }
+    if (visibilityListener && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', visibilityListener);
+      visibilityListener = null;
+    }
+    pollInFlight = false;
     if (unlistenProxyStatus) {
       unlistenProxyStatus();
       unlistenProxyStatus = null;

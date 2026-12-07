@@ -14,42 +14,39 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
-const MODELS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'models.js'), 'utf-8');
-const HTML = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf-8');
-const CSS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'style.css'), 'utf-8');
+const MODELS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'views', 'ModelsView.svelte'), 'utf-8');
+const HTML = MODELS;
+const CSS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'styles', 'components.css'), 'utf-8');
 
 test('模型 id 渲染为可点击复制控件（data-copy-model 携带调用名）', () => {
   assert.ok(
-    /data-copy-model="\$\{esc\(m\.id\)\}"/.test(MODELS),
-    'models.js 未给模型 id 挂 data-copy-model，点击复制调用名不可用'
+    /data-copy-model=\{m\.id\}/.test(MODELS),
+    'ModelsView.svelte 未给模型 id 挂 data-copy-model={m.id}'
   );
   assert.ok(
     /class="model-id-copy/.test(MODELS),
-    'models.js 缺少 .model-id-copy 样式钩子'
+    'ModelsView.svelte 缺少 .model-id-copy 样式钩子'
   );
 });
 
 test('复制走 copyToClipboard 并在失败时报错（不得谎报成功）', () => {
-  const idx = MODELS.indexOf('data-copy-model');
-  assert.ok(idx > -1, '缺少 data-copy-model 渲染点');
-  const handler = MODELS.slice(MODELS.indexOf('modelsTbody?.addEventListener'));
   assert.ok(
-    /closest\('\[data-copy-model\]'\)/.test(handler),
-    '事件委托未识别 [data-copy-model] 点击'
+    /onclick=\{\(\) => void copyText\(m\.id,\s*m\.id\)\}/.test(MODELS),
+    '模型 ID button 未绑定 copyText(m.id, m.id)'
   );
   assert.ok(
-    /await copyToClipboard\(modelId\)/.test(handler),
+    /await copyToClipboard\(text\)/.test(MODELS),
     '复制模型名未复用 copyToClipboard（无法感知剪贴板失败）'
   );
   assert.ok(
-    /'复制失败，请手动选择文本复制'/.test(handler),
+    /'复制失败，请手动选择文本复制'/.test(MODELS),
     '复制失败时缺少可行动提示'
   );
 });
 
 test('模型名控件键盘可达（原生 button + aria-label）', () => {
   assert.ok(
-    /<button class="model-id-copy[\s\S]{0,200}aria-label="复制模型调用名/.test(MODELS),
+    /<button[\s\S]{0,120}class="model-id-copy"[\s\S]{0,160}aria-label=\{`复制模型调用名/.test(MODELS),
     '模型名控件必须是原生 button 且带 aria-label，否则键盘/读屏不可达'
   );
 });
