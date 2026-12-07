@@ -1,0 +1,99 @@
+import { describe, expect, test } from 'vitest';
+import {
+  filterModelTags,
+  getModelMultiplierInfo,
+  getMultiplierNum,
+  getNextWindowBoundaryDelayMs,
+  isNightWindowNow,
+  resolveBadgeAppearance,
+  sortModels,
+} from '../../src/lib/domain/models';
+
+describe('models 夜间窗口与三态倍率计算', () => {
+  test('isNightWindowNow 严格按北京时间 23:00–08:00 判定', () => {
+    // 23:00 CST = 15:00 UTC
+    expect(isNightWindowNow(new Date('2026-12-06T15:00:00Z'))).toBe(true);
+    // 07:59 CST = 23:59 UTC
+    expect(isNightWindowNow(new Date('2026-12-06T23:59:00Z'))).toBe(true);
+    // 08:00 CST = 00:00 UTC
+    expect(isNightWindowNow(new Date('2026-12-06T00:00:00Z'))).toBe(false);
+    // 22:59 CST = 14:59 UTC
+    expect(isNightWindowNow(new Date('2026-12-06T14:59:00Z'))).toBe(false);
+  });
+
+  test('getNextWindowBoundaryDelayMs 对齐下一个临界点并至少带 1000ms 缓冲', () => {
+    const d = getNextWindowBoundaryDelayMs(new Date('2026-12-06T14:59:30Z')); // 距 15:00 UTC 30s
+    expect(d).toBe(31_000);
+    const min = getNextWindowBoundaryDelayMs(new Date('2026-12-06T15:00:00Z'));
+    expect(min).toBeGreaterThanOrEqual(1000);
+  });
+
+  test('getMultiplierNum 区分 0（免费）与 null（未知，绝不返回 -1）', () => {
+    const day = new Date('2026-12-06T04:00:00Z'); // 12:00 CST
+    expect(getMultiplierNum({ credits: '—' }, day)).toBeNull();
+    expect(getMultiplierNum({ credits: undefined }, day)).toBeNull();
+    expect(getMultiplierNum({ credits: '未知' }, day)).toBeNull();
+    expect(getMultiplierNum({ credits: '0' }, day)).toBe(0);
+    expect(getMultiplierNum({ credits: '1.5x' }, day)).toBe(1.5);
+  });
+
+  test('夜间窗口下夜间免费模型 effective=0 且状态为 night_free，夜间折扣模型状态为 night_discount', () => {
+    const night = new Date('2026-12-06T16:00:00Z'); // 00:00 CST
+    const day = new Date('2026-12-06T06:00:00Z'); // 14:00 CST
+
+    const freeModel = { credits: '2.0x', tags: ['夜间免费', '双端'] };
+    expect(getModelMultiplierInfo(freeModel, night)).toMatchObject({
+      base: 2.0,
+      effective: 0,
+      effectiveRateStatus: 'night_free',
+    });
+    expect(getModelMultiplierInfo(freeModel, day)).toMatchObject({
+      base: 2.0,
+      effective: 2.0,
+      effectiveRateStatus: 'normal',
+    });
+
+    const discModel = { credits: '1.5x', tags: ['夜间折扣'] };
+    expect(getModelMultiplierInfo(discModel, night)).toMatchObject({
+      base: 1.5,
+      effective: 1.5,
+      effectiveRateStatus: 'night_discount',
+    });
+  });
+
+  test('sortModels 在升序与降序下都将未知倍率置底，升序时 0x 在正倍率之前', () => {
+    const day = new Date('2026-12-06T06:00:00Z');
+    const items = [
+      { id: 'u1', credits: '—', tags: [] },
+      { id: 'm2', credits: '2x', tags: [] },
+      { id: 'hy3', credits: '0', tags: [] },
+      { id: 'm1', credits: '0.5x', tags: [] },
+    ];
+
+    const asc = sortModels(items, 'credits', 'asc', day).map((x) => x.id);
+    expect(asc).toEqual(['hy3', 'm1', 'm2', 'u1']);
+
+    const desc = sortModels(items, 'credits', 'desc', day).map((x) => x.id);
+    expect(desc).toEqual(['m2', 'm1', 'hy3', 'u1']);
+  });
+
+  test('filterModelTags 仅剔除 craft 技术标签，保留全部来源与动态业务标签', () => {
+    expect(filterModelTags(['craft', ' Craft ', 'CodeBuddy', 'WorkBuddy', '双端', '夜间免费', '独家优惠'])).toEqual([
+      'CodeBuddy',
+      'WorkBuddy',
+      '双端',
+      '夜间免费',
+      '独家优惠',
+    ]);
+  });
+
+  test('resolveBadgeAppearance 透传上游合法 hex 色彩', () => {
+    const res = resolveBadgeAppearance(
+      '独家优惠',
+      { badges: [{ text: '独家优惠', color: '#ff5500', kind: 'exclusive' }] },
+      false
+    );
+    expect(res.customHexColor).toBe('#ff5500');
+    expect(res.text).toContain('独家优惠');
+  });
+});
