@@ -1,0 +1,119 @@
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
+
+const mockInvoke = vi.fn();
+
+vi.mock('../../src/lib/api/tauri', () => ({
+  invokeTauri: (...args: unknown[]) => mockInvoke(...args),
+  isTauriEnv: () => false,
+  listenTauriEvent: vi.fn().mockResolvedValue(() => {}),
+  setWindowBackgroundColor: vi.fn().mockResolvedValue(undefined),
+  copyToClipboard: vi.fn().mockResolvedValue(true),
+  openExternal: vi.fn().mockResolvedValue(true),
+}));
+
+import AccountsView from '../../src/views/AccountsView.svelte';
+import { app } from '../../src/lib/stores/app.svelte.ts';
+import { settings } from '../../src/lib/stores/settings.svelte.ts';
+
+describe('AccountsView', () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    settings.resetForTest();
+    app.resetForTest();
+  });
+
+  test('① 离线时签到按钮禁用且 title 含反代/启动；② accounts_list 失败显示错误卡而非未登录', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'accounts_list') throw new Error('accounts file corrupted');
+      if (cmd === 'usage_query') return { total: 0, remain: 0, used: 0, packages: [] };
+      if (cmd === 'proxy_rate_limit') return null;
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const checkinBtn = document.getElementById('btn-daily-checkin') as HTMLButtonElement;
+    expect(checkinBtn).toBeDisabled();
+    expect(checkinBtn.title).toMatch(/反代|启动/);
+    await fireEvent.click(checkinBtn);
+    expect(mockInvoke).not.toHaveBeenCalledWith('proxy_checkin_claim', expect.anything());
+
+    expect(screen.getByText(/读取失败|本地凭据读取异常/)).toBeInTheDocument();
+    expect(screen.queryByText(/尚未登录任何账号/)).not.toBeInTheDocument();
+  });
+
+  test('③ 轮换策略 change 纯 UI 不触发盘读取；④ 保存回读校验 config_source；⑤ 展示临期/降级/server 能力', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'accounts_list') {
+        return [
+          { uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+          { uid: 'u2', nickname: 'Bob', is_active: false, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: 'u1', nickname: 'Alice', total: 1000, remain: 800, used: 200, is_paid_user: true, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') {
+        return {
+          nightFree: true,
+          rotation: {
+            soonest_expire_day: '2026-12-10',
+            active_uid: 'u1',
+            mode: 'roundrobin',
+            config_source: 'live',
+          },
+          fallbacks: {
+            'glm-5.3': { actual: 'glm-5.3-flash', reason: '429_fallback', count: 2, lastLocal: '12:00:00' },
+          },
+          server: {
+            protocols: ['OpenAI Chat', 'Anthropic Messages'],
+            maxBodyMb: 32,
+          },
+          accountCooldowns: [{ uid: 'u2', model: 'glm-5.3', remainingSec: 45 }],
+        };
+      }
+      if (cmd === 'get_app_settings') {
+        return { ...settings.DEFAULT_CONFIG, rotate_mode: 'roundrobin', rotate_count: 3 };
+      }
+      if (cmd === 'save_app_settings') {
+        return 'ok';
+      }
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 展示临期、降级与 server 元数据
+    expect(screen.getByText(/2026-12-10/)).toBeInTheDocument();
+    expect(screen.getByText(/glm-5\.3-flash/)).toBeInTheDocument();
+    expect(screen.getByText(/32\s*MB/)).toBeInTheDocument();
+
+    mockInvoke.mockClear();
+
+    const modeSelect = document.getElementById('select-rotate-mode') as HTMLSelectElement;
+    await fireEvent.change(modeSelect, { target: { value: 'roundrobin' } });
+    expect(mockInvoke).not.toHaveBeenCalledWith('get_app_settings', expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith('save_app_settings', expect.anything());
+
+    await fireEvent.click(screen.getByRole('button', { name: '保存调度策略' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith('save_app_settings', expect.anything());
+    expect(mockInvoke).toHaveBeenCalledWith('get_app_settings', {});
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_rate_limit', expect.anything());
+    expect(screen.getByText(/即时生效/)).toBeInTheDocument();
+  });
+});

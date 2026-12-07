@@ -1,0 +1,476 @@
+<script lang="ts">
+  import { copyToClipboard, invokeTauri } from '../lib/api/tauri';
+  import type { CloseAction, LogLevel, ModelListMode } from '../lib/api/types';
+  import { settings } from '../lib/stores/settings.svelte.ts';
+  import { toast } from '../lib/stores/toast.svelte.ts';
+
+  const CREDENTIALS_DIR_HINT = '%LOCALAPPDATA%\\workbuddy2api';
+
+  let portDraft = $state<string | number>(settings.cfg.port);
+  let apiKeyDraft = $state(settings.cfg.api_key);
+  let snapshotsKeepDraft = $state<string | number>(settings.cfg.snapshots_keep);
+
+  $effect(() => {
+    portDraft = settings.cfg.port;
+    apiKeyDraft = settings.cfg.api_key;
+    snapshotsKeepDraft = settings.cfg.snapshots_keep;
+  });
+
+  function scrollToSection(id: string) {
+    document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
+  async function commitPort(e?: Event) {
+    const rawStr = String(portDraft ?? '').trim();
+    const val = rawStr ? Number(rawStr) : NaN;
+    if (!Number.isInteger(val) || val < 1024 || val > 65535) {
+      toast.push('监听端口必须为 1024–65535 的整数', 'error');
+      portDraft = settings.cfg.port;
+      if (e?.currentTarget instanceof HTMLInputElement) {
+        e.currentTarget.value = String(settings.cfg.port);
+      }
+      return;
+    }
+    if (val === settings.cfg.port) return;
+    settings.markPortTouched();
+    const ok = await settings.persist({ port: val });
+    if (ok) {
+      toast.push(`监听端口已保存为 ${val}（重启反代服务后生效）`, 'success');
+    } else {
+      portDraft = settings.cfg.port;
+      if (e?.currentTarget instanceof HTMLInputElement) {
+        e.currentTarget.value = String(settings.cfg.port);
+      }
+    }
+  }
+
+  async function toggleAutoStart(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ auto_start_proxy: el.checked });
+    if (ok) toast.push(el.checked ? '已开启随应用自启反代' : '已关闭随应用自启', 'success');
+  }
+
+  async function toggleLanAccess(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    if (el.checked && !settings.cfg.api_key.trim()) {
+      el.checked = false;
+      toast.push('开启局域网监听前请先配置 API Key，以防局域网/VPN/虚拟网卡未授权访问', 'warning');
+      return;
+    }
+    const nextHost = el.checked ? '0.0.0.0' : '127.0.0.1';
+    const ok = await settings.persist({ listen_host: nextHost });
+    if (ok) {
+      toast.push(
+        el.checked ? '已开启所有网卡监听 (0.0.0.0)，重启服务生效' : '已切换为仅本机回环监听 (127.0.0.1)',
+        'success'
+      );
+    } else {
+      el.checked = settings.cfg.listen_host === '0.0.0.0';
+    }
+  }
+
+  async function saveApiKey() {
+    const trimmed = apiKeyDraft.trim();
+    const patch =
+      !trimmed && settings.cfg.listen_host === '0.0.0.0'
+        ? { api_key: '', listen_host: '127.0.0.1' }
+        : { api_key: trimmed };
+    const ok = await settings.persist(patch);
+    if (ok) {
+      toast.push(trimmed ? '客户端 API Key 已保存' : 'API Key 已清空', 'success');
+    }
+  }
+
+  async function generateAndSaveApiKey() {
+    const key = settings.generateApiKey();
+    apiKeyDraft = key;
+    const ok = await settings.persist({ api_key: key });
+    if (ok) toast.push('已通过加密随机数生成并保存 32 位 API Key', 'success');
+  }
+
+  async function clearApiKey() {
+    apiKeyDraft = '';
+    const patch =
+      settings.cfg.listen_host === '0.0.0.0'
+        ? { api_key: '', listen_host: '127.0.0.1' }
+        : { api_key: '' };
+    const ok = await settings.persist(patch);
+    if (ok) {
+      toast.push(
+        patch.listen_host ? '已清空 API Key 并自动关闭 0.0.0.0 全网卡监听' : '已清空 API Key',
+        'info'
+      );
+    }
+  }
+
+  async function toggleDesensitize(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    settings.markDesensitizeTouched();
+    const ok = await settings.persist({ desensitize: el.checked });
+    if (ok) toast.push(el.checked ? '已开启敏感内容脱敏' : '已关闭脱敏', 'success');
+  }
+
+  async function changeModelListMode(e: Event) {
+    const el = e.currentTarget as HTMLSelectElement;
+    const mode = el.value as ModelListMode;
+    const ok = await settings.persist({ model_list_mode: mode });
+    if (ok) toast.push('模型清单模式已保存', 'success');
+  }
+
+  async function changeCloseAction(e: Event) {
+    const el = e.currentTarget as HTMLSelectElement;
+    const action = el.value as CloseAction;
+    const ok = await settings.persist({ close_action: action });
+    if (ok) toast.push('关闭主窗口行为已保存', 'success');
+  }
+
+  async function toggleDebugConsole(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ show_debug_console: el.checked });
+    if (ok) toast.push('已更新调试黑框设置', 'success');
+  }
+
+  async function changeLogLevel(e: Event) {
+    const el = e.currentTarget as HTMLSelectElement;
+    const level = el.value as LogLevel;
+    const ok = await settings.persist({ log_level: level });
+    if (ok) toast.push(`日志级别已更新为 ${level}`, 'success');
+  }
+
+  async function toggleLogPayloads(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ log_payloads: el.checked });
+    if (ok) toast.push(el.checked ? '已开启完整请求/响应落盘' : '已关闭正文落盘', 'info');
+  }
+
+  async function toggleSnapshots(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ snapshots: el.checked });
+    if (ok) toast.push(el.checked ? '已开启请求快照' : '已关闭请求快照', 'success');
+  }
+
+  async function commitSnapshotsKeep(e?: Event) {
+    const rawStr = String(snapshotsKeepDraft ?? '').trim();
+    const val = rawStr ? Number(rawStr) : NaN;
+    if (!Number.isInteger(val) || val < 10 || val > 2000) {
+      toast.push('快照保留条数必须为 10–2000 的整数', 'error');
+      snapshotsKeepDraft = settings.cfg.snapshots_keep;
+      if (e?.currentTarget instanceof HTMLInputElement) {
+        e.currentTarget.value = String(settings.cfg.snapshots_keep);
+      }
+      return;
+    }
+    if (val === settings.cfg.snapshots_keep) return;
+    const ok = await settings.persist({ snapshots_keep: val });
+    if (ok) toast.push(`快照保留上限已保存为 ${val}`, 'success');
+  }
+
+  async function copyText(text: string, label: string) {
+    const ok = await copyToClipboard(text);
+    if (ok) toast.push(`已复制 ${label}`, 'info');
+  }
+
+  async function openDataDir() {
+    try {
+      await invokeTauri('open_logs_dir', {});
+      toast.push('已打开应用数据目录', 'success');
+    } catch (err) {
+      toast.push(`打开目录失败: ${String(err)}`, 'error');
+    }
+  }
+</script>
+
+<div class="settings-layout">
+  <nav class="settings-anchors" aria-label="设置分组导航">
+    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-network')}>
+      网络与端点
+    </button>
+    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-security')}>
+      安全与鉴权
+    </button>
+    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-models')}>
+      模型与窗口
+    </button>
+    <button type="button" class="settings-anchor-btn" onclick={() => scrollToSection('settings-logging')}>
+      日志与运行时
+    </button>
+  </nav>
+
+  <div class="workspace-stack">
+    <section id="settings-network" class="card">
+      <div class="card-header">
+        <h2 class="card-title">网络与端点</h2>
+        <span class="badge badge-warn">端口与网卡变更需重启服务</span>
+      </div>
+
+      <div class="form-row">
+        <label for="input-port" class="form-info">
+          <div class="form-label">本地监听端口</div>
+          <div class="form-hint">范围 1024–65535（默认 8787）</div>
+        </label>
+        <input
+          id="input-port"
+          type="number"
+          min="1024"
+          max="65535"
+          class="input mono"
+          style="width: 110px;"
+          bind:value={portDraft}
+          onchange={(e) => void commitPort(e)}
+        />
+      </div>
+
+      <div class="form-row">
+        <label for="chk-auto-start" class="form-info">
+          <div class="form-label">应用启动时自动拉起反代</div>
+          <div class="form-hint">托盘重建窗口时不会重复触发自动拉起</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-auto-start"
+            type="checkbox"
+            checked={settings.cfg.auto_start_proxy}
+            onchange={(e) => void toggleAutoStart(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-lan-access" class="form-info">
+          <div class="form-label">允许其它设备接入（绑定 0.0.0.0）</div>
+          <div class="form-hint">
+            绑定所有网卡（包括局域网、VPN 与虚拟网卡）；必须先设置 API Key 后方可开启。
+            {#if settings.cfg.listen_host === '0.0.0.0' && settings.lanIp}
+              当前局域网地址：<span class="mono">http://{settings.lanIp}:{settings.cfg.port}/v1</span>
+            {/if}
+          </div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-lan-access"
+            type="checkbox"
+            checked={settings.cfg.listen_host === '0.0.0.0'}
+            onchange={(e) => void toggleLanAccess(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </section>
+
+    <section id="settings-security" class="card">
+      <div class="card-header">
+        <h2 class="card-title">安全与鉴权</h2>
+        <span class="badge badge-ok">立即生效 / 脱敏随服务</span>
+      </div>
+
+      <div class="form-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+        <div class="form-info">
+          <div class="form-label">客户端访问 API Key（Bearer / x-api-key）</div>
+          <div class="form-hint">
+            留空时仅本机回环可免密调用；设置后需在客户端通过 Authorization: Bearer 或 x-api-key 传入。
+          </div>
+        </div>
+        <div class="toolbar-group">
+          <input
+            id="input-api-key"
+            type="text"
+            class="input mono"
+            style="flex: 1; min-width: 200px;"
+            placeholder="留空不鉴权（推荐局域网暴露前设置随机密钥）"
+            bind:value={apiKeyDraft}
+          />
+          <button type="button" class="btn btn-primary btn-sm" onclick={() => void saveApiKey()}>
+            保存密钥
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => void generateAndSaveApiKey()}>
+            生成随机密钥
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onclick={() => void copyText(apiKeyDraft, 'API Key')}
+          >
+            复制
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm text-danger" onclick={() => void clearApiKey()}>
+            清空
+          </button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-desensitize" class="form-info">
+          <div class="form-label">发送前自动脱敏请求内容（--desensitize）</div>
+          <div class="form-hint">清洗高敏感字段，降低上下文外泄风险</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-desensitize"
+            type="checkbox"
+            checked={settings.cfg.desensitize}
+            onchange={(e) => void toggleDesensitize(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </section>
+
+    <section id="settings-models" class="card">
+      <div class="card-header">
+        <h2 class="card-title">模型清单与窗口行为</h2>
+        <span class="badge badge-ok">即时生效</span>
+      </div>
+
+      <div class="form-row">
+        <label for="select-model-list-mode" class="form-info">
+          <div class="form-label">/v1/models 清单返回模式</div>
+          <div id="model-list-mode-note" class="form-hint">
+            {settings.getModelListModeNote(settings.cfg.model_list_mode)}
+          </div>
+        </label>
+        <select
+          id="select-model-list-mode"
+          class="select"
+          value={settings.cfg.model_list_mode}
+          onchange={(e) => void changeModelListMode(e)}
+        >
+          <option value="all">全部已知模型 (all)</option>
+          <option value="available">仅当前已授权可用 (available)</option>
+        </select>
+      </div>
+
+      <div class="form-row">
+        <label for="select-close-action" class="form-info">
+          <div class="form-label">点击窗口关闭按钮行为</div>
+          <div class="form-hint">最小化到托盘将销毁 WebView 窗口以释放显存/内存，同时保持反代运行</div>
+        </label>
+        <select
+          id="select-close-action"
+          class="select"
+          value={settings.cfg.close_action}
+          onchange={(e) => void changeCloseAction(e)}
+        >
+          <option value="hide_to_tray">隐藏到系统托盘</option>
+          <option value="quit">直接退出并停止服务</option>
+        </select>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-debug-console" class="form-info">
+          <div class="form-label">启动时弹出外部控制台窗口</div>
+          <div class="form-hint">仅用于 Windows 下排查 Python 内核启动阶段问题</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-debug-console"
+            type="checkbox"
+            checked={settings.cfg.show_debug_console}
+            onchange={(e) => void toggleDebugConsole(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <div class="form-info">
+          <div class="form-label">凭据与数据目录</div>
+          <div class="form-hint mono">{CREDENTIALS_DIR_HINT}</div>
+        </div>
+        <div class="toolbar-group">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            onclick={() => void copyText(CREDENTIALS_DIR_HINT, '数据目录路径')}
+          >
+            复制路径
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => void openDataDir()}>
+            打开目录
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="settings-logging" class="card">
+      <div class="card-header">
+        <h2 class="card-title">日志、快照与高级运行时</h2>
+        <span class="badge badge-warn">部分项需重启内核</span>
+      </div>
+
+      <div class="form-row">
+        <label for="select-log-level" class="form-info">
+          <div class="form-label">结构化日志级别</div>
+          <div class="form-hint">排查链路问题可临时调高至 debug 或 trace</div>
+        </label>
+        <select
+          id="select-log-level"
+          class="select"
+          value={settings.cfg.log_level}
+          onchange={(e) => void changeLogLevel(e)}
+        >
+          <option value="info">info（常规）</option>
+          <option value="debug">debug（调试）</option>
+          <option value="trace">trace（详尽追踪）</option>
+        </select>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-log-payloads" class="form-info">
+          <div class="form-label">将完整请求/响应正文写入日志文件</div>
+          <div class="form-hint text-warning">
+            隐私警示：开启后 Prompt 与模型返回正文将落盘本地，请在排查完毕后及时关闭。
+          </div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-log-payloads"
+            type="checkbox"
+            checked={settings.cfg.log_payloads}
+            onchange={(e) => void toggleLogPayloads(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-snapshots" class="form-info">
+          <div class="form-label">启用请求快照录制（用于快调重放）</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-snapshots"
+            type="checkbox"
+            checked={settings.cfg.snapshots}
+            onchange={(e) => void toggleSnapshots(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="input-snapshots-keep" class="form-info">
+          <div class="form-label">快照滚动保留上限</div>
+          <div class="form-hint">有效范围 10–2000 条（默认 200）</div>
+        </label>
+        <input
+          id="input-snapshots-keep"
+          type="number"
+          min="10"
+          max="2000"
+          class="input mono"
+          style="width: 110px;"
+          bind:value={snapshotsKeepDraft}
+          onchange={(e) => void commitSnapshotsKeep(e)}
+        />
+      </div>
+
+      <div id="runtime-advanced-hint" class="card" style="background: var(--bg-elevated); padding: 12px;">
+        <strong style="font-size: 12.5px;">高级运行时参数提示</strong>
+        <p class="card-desc">
+          如需覆盖上游超时、流式保活、并发流控阈值（例如 WORKBUDDY_MIN_REQ_INTERVAL 等），请在系统环境变量中配置后重启反代服务或重启应用生效。
+        </p>
+      </div>
+    </section>
+  </div>
+</div>

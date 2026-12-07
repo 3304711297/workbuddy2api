@@ -1,0 +1,622 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import { invokeTauri } from '../lib/api/tauri';
+  import type {
+    AccountItem,
+    AccountUsageSummary,
+    AppConfig,
+    CheckinClaimResult,
+    CheckinStatusResult,
+    RateLimitPayload,
+    RotateMode,
+  } from '../lib/api/types';
+  import { createSeq } from '../lib/domain/guards';
+  import { deriveRotationSummary } from '../lib/domain/rotation';
+  import { app } from '../lib/stores/app.svelte.ts';
+  import { confirm } from '../lib/stores/confirm.svelte.ts';
+  import { settings } from '../lib/stores/settings.svelte.ts';
+  import { toast } from '../lib/stores/toast.svelte.ts';
+
+  interface Props {
+    refreshTick?: number;
+  }
+
+  let { refreshTick = 0 }: Props = $props();
+
+  let accounts = $state<AccountItem[]>([]);
+  let accountsError = $state<string | null>(null);
+  let loading = $state(false);
+  let usageSummary = $state<AccountUsageSummary | null>(null);
+  let rateLimit = $state<RateLimitPayload | null>(null);
+
+  let checkinPending = $state(false);
+  let checkedInToday = $state(false);
+  let checkinEventEnded = $state(false);
+
+  let refreshingTokenUid = $state<string | null>(null);
+  let switchingUid = $state<string | null>(null);
+
+  let draftRotateMode = $state<RotateMode>('off');
+  let draftRotateCount = $state(1);
+  let rotationSaving = $state(false);
+  let rotationSavedHint = $state('');
+
+  const loadSeq = createSeq();
+  const rlSeq = createSeq();
+  let unsubStatus: (() => void) | null = null;
+  let initialized = false;
+
+  const activeAccount = $derived(accounts.find((a) => a.is_active) ?? accounts[0] ?? null);
+  const rotationSummary = $derived(deriveRotationSummary(draftRotateMode, accounts.length));
+  const showSingleRoundRobinWarn = $derived(
+    draftRotateMode === 'roundrobin' && (accounts.length < 2 || Number(draftRotateCount) <= 1)
+  );
+
+  const checkinDisabled = $derived(
+    !app.running || checkinPending || checkedInToday || checkinEventEnded
+  );
+
+  const checkinLabel = $derived.by(() => {
+    if (checkinPending) return '签到中...';
+    if (checkedInToday) return '今日已签到';
+    if (checkinEventEnded) return '活动已结束';
+    return '每日签到';
+  });
+
+  const checkinTitle = $derived.by(() => {
+    if (!app.running) return '请先启动反代服务后再进行每日签到';
+    if (checkedInToday) return '今日签到积分已领取';
+    if (checkinEventEnded) return '签到活动已结束';
+    return '领取今日签到积分';
+  });
+
+  const usagePercent = $derived.by(() => {
+    if (!usageSummary || !usageSummary.total) return 0;
+    const pct = Math.round((usageSummary.used / usageSummary.total) * 100);
+    return Math.max(0, Math.min(100, pct));
+  });
+
+  function formatExpire(ts: number): string {
+    if (!ts) return '—';
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return '—';
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  async function refreshCheckinStatus() {
+    if (!app.running) return;
+    try {
+      const res = await invokeTauri<CheckinStatusResult>('proxy_checkin_status', {
+        port: settings.cfg.port || 8787,
+      });
+      if (res?.ok && res.data) {
+        if (res.data.today_checked_in) checkedInToday = true;
+        if (res.data.active === false) checkinEventEnded = true;
+      }
+    } catch {
+      // 忽略老版本内核无签到状态端点的情形
+    }
+  }
+
+  async function loadAll() {
+    const seq = loadSeq.next();
+    loading = true;
+    const port = settings.cfg.port || 8787;
+
+    try {
+      const [accRes, usageRes, rlRes] = await Promise.allSettled([
+        invokeTauri<AccountItem[]>('accounts_list', {}),
+        invokeTauri<AccountUsageSummary>('usage_query', {}),
+        invokeTauri<RateLimitPayload | null>('proxy_rate_limit', { port }),
+      ]);
+
+      if (!loadSeq.isCurrent(seq)) return;
+
+      if (accRes.status === 'fulfilled') {
+        accounts = Array.isArray(accRes.value) ? accRes.value : [];
+        accountsError = null;
+      } else {
+        accountsError = String(accRes.reason);
+      }
+
+      if (usageRes.status === 'fulfilled') {
+        usageSummary = usageRes.value ?? null;
+      }
+
+      if (rlRes.status === 'fulfilled') {
+        rateLimit = rlRes.value ?? null;
+      }
+
+      if (app.running) {
+        void refreshCheckinStatus();
+      }
+    } finally {
+      if (loadSeq.isCurrent(seq)) {
+        loading = false;
+      }
+    }
+  }
+
+  async function claimDailyCheckin() {
+    if (checkinDisabled) return;
+    checkinPending = true;
+    try {
+      const res = await invokeTauri<CheckinClaimResult>('proxy_checkin_claim', {
+        port: settings.cfg.port || 8787,
+      });
+      if (res?.ok) {
+        checkedInToday = true;
+        const streak = res.streak_days ? `（连续 ${res.streak_days} 天）` : '';
+        toast.push(`签到成功：+${res.credit ?? 0} 积分${streak}`, 'success');
+        void loadAll();
+      } else if (res?.status === 'already_claimed') {
+        checkedInToday = true;
+        toast.push('今日已完成签到', 'info');
+      } else if (res?.status === 'event_ended') {
+        checkinEventEnded = true;
+        toast.push('签到活动已结束', 'warning');
+      } else {
+        toast.push(`签到失败: ${res?.error || res?.msg || '未知错误'}`, 'error');
+      }
+    } catch (err) {
+      toast.push(`签到请求失败: ${String(err)}`, 'error');
+    } finally {
+      checkinPending = false;
+    }
+  }
+
+  async function refreshToken(uid?: string) {
+    if (refreshingTokenUid !== null) return;
+    const targetUid = uid ?? activeAccount?.uid ?? null;
+    refreshingTokenUid = targetUid ?? '__active__';
+    try {
+      await invokeTauri('accounts_refresh_token', targetUid ? { uid: targetUid } : {});
+      toast.push('Token 刷新成功', 'success');
+      await loadAll();
+    } catch (err) {
+      toast.push(`刷新 Token 失败: ${String(err)}`, 'error');
+    } finally {
+      refreshingTokenUid = null;
+    }
+  }
+
+  async function switchAccount(uid: string) {
+    if (switchingUid !== null) return;
+    switchingUid = uid;
+    try {
+      await invokeTauri('accounts_switch', { uid });
+      toast.push('已切换活跃账号', 'success');
+      await loadAll();
+    } catch (err) {
+      toast.push(`切换账号失败: ${String(err)}`, 'error');
+    } finally {
+      switchingUid = null;
+    }
+  }
+
+  async function deleteAccount(acc: AccountItem) {
+    const ok = await confirm.ask({
+      title: '删除账号凭据',
+      message: `确定要删除账号「${acc.nickname || acc.uid}」的本地凭据吗？`,
+      confirmText: '确认删除',
+      danger: true,
+    });
+    if (!ok) return;
+
+    try {
+      await invokeTauri('accounts_delete', { uid: acc.uid });
+      toast.push('已删除本地凭据', 'info');
+      await loadAll();
+    } catch (err) {
+      toast.push(`删除账号失败: ${String(err)}`, 'error');
+    }
+  }
+
+  async function saveRotationPolicy() {
+    if (rotationSaving) return;
+    const countNum = Number(draftRotateCount);
+    if (!Number.isInteger(countNum) || countNum < 1 || countNum > 100) {
+      toast.push('轮换请求阈值必须为 1–100 的整数', 'warning');
+      return;
+    }
+
+    rotationSaving = true;
+    rotationSavedHint = '';
+    const seq = rlSeq.next();
+    try {
+      const ok = await settings.persist({
+        rotate_mode: draftRotateMode,
+        rotate_count: countNum,
+      });
+      if (!ok) return;
+
+      const verified = await invokeTauri<Partial<AppConfig>>('get_app_settings', {});
+      if (verified.rotate_mode) {
+        draftRotateMode = verified.rotate_mode;
+      }
+      if (verified.rotate_count) {
+        draftRotateCount = verified.rotate_count;
+      }
+
+      const rl = await invokeTauri<RateLimitPayload | null>('proxy_rate_limit', {
+        port: settings.cfg.port || 8787,
+      }).catch(() => null);
+      if (rlSeq.isCurrent(seq) && rl) {
+        rateLimit = rl;
+      }
+
+      const source = rl?.rotation?.config_source;
+      rotationSavedHint = source ? `策略已落盘并校验 · 即时生效 (${source})` : '策略已保存并完成回读校验';
+      toast.push('多账号轮换策略已保存', 'success');
+    } catch (err) {
+      toast.push(`保存调度策略失败: ${String(err)}`, 'error');
+    } finally {
+      rotationSaving = false;
+    }
+  }
+
+  function handleRotateModeChange(e: Event) {
+    const target = e.currentTarget as HTMLSelectElement;
+    draftRotateMode = target.value as RotateMode;
+    rotationSavedHint = '';
+  }
+
+  function handleRotateCountInput() {
+    rotationSavedHint = '';
+  }
+
+  $effect(() => {
+    if (refreshTick > 0) {
+      void loadAll();
+    }
+  });
+
+  onMount(() => {
+    if (!initialized) {
+      initialized = true;
+      draftRotateMode = settings.cfg.rotate_mode;
+      draftRotateCount = settings.cfg.rotate_count || 1;
+    }
+    void loadAll();
+    unsubStatus = app.onServiceStatusChange((isRunning) => {
+      if (isRunning) {
+        void refreshCheckinStatus();
+        void loadAll();
+      }
+    });
+  });
+
+  onDestroy(() => {
+    loadSeq.invalidate();
+    rlSeq.invalidate();
+    unsubStatus?.();
+  });
+</script>
+
+<div class="workspace-stack">
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <button
+        type="button"
+        class="btn btn-primary"
+        onclick={() => app.setOAuthDrawerOpen(true)}
+      >
+        + 网页授权登录
+      </button>
+      <button
+        id="btn-daily-checkin"
+        type="button"
+        class="btn btn-secondary"
+        disabled={checkinDisabled}
+        title={checkinTitle}
+        onclick={() => void claimDailyCheckin()}
+      >
+        {checkinLabel}
+      </button>
+    </div>
+    <button
+      type="button"
+      class="btn btn-secondary"
+      disabled={loading}
+      onclick={() => void loadAll()}
+    >
+      {loading ? '同步中...' : '刷新全部'}
+    </button>
+  </div>
+
+  {#if accountsError}
+    <section class="card" style="border-color: var(--danger);">
+      <div class="card-header">
+        <h2 class="card-title text-danger">本地凭据读取异常（读取失败）</h2>
+        <button type="button" class="btn btn-primary btn-sm" onclick={() => void loadAll()}>
+          重试读取
+        </button>
+      </div>
+      <p class="card-desc">请先重试或检查凭据文件是否损坏（不会误判为未登录）。错误详情：{accountsError}</p>
+    </section>
+  {:else if accounts.length === 0 && !loading}
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">尚未登录任何账号</h2>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          onclick={() => app.setOAuthDrawerOpen(true)}
+        >
+          立即网页授权登录
+        </button>
+      </div>
+      <p class="card-desc">授权完成后凭据将自动保存到本地，并激活该账号用于反代转发。</p>
+    </section>
+  {/if}
+
+  <div class="bento-grid">
+    <section class="card" aria-labelledby="active-account-title">
+      <div class="card-header">
+        <h2 id="active-account-title" class="card-title">当前活跃账号与积分包</h2>
+        {#if activeAccount}
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            disabled={refreshingTokenUid !== null}
+            onclick={() => void refreshToken(activeAccount.uid)}
+          >
+            {refreshingTokenUid === activeAccount.uid ? '刷新中...' : '刷新 Token'}
+          </button>
+        {/if}
+      </div>
+
+      {#if activeAccount}
+        <div class="metric-row">
+          <span class="muted">昵称 / UID</span>
+          <span>
+            <strong>{activeAccount.nickname || activeAccount.phone_number || '未命名'}</strong>
+            <span class="mono muted"> · {activeAccount.uid}</span>
+          </span>
+        </div>
+        <div class="metric-row">
+          <span class="muted">凭据状态</span>
+          <span class="badge" class:badge-danger={activeAccount.token_expired} class:badge-ok={!activeAccount.token_expired}>
+            {activeAccount.token_expired ? '已过期' : '有效'} · {formatExpire(activeAccount.token_expires_at)}
+          </span>
+        </div>
+      {/if}
+
+      {#if usageSummary}
+        <div>
+          <div class="toolbar" style="margin-bottom: 6px;">
+            <span class="card-desc">
+              总积分：已用 <strong class="mono">{usageSummary.used}</strong> / {usageSummary.total}
+            </span>
+            <span class="badge badge-accent mono">剩余 {usageSummary.remain}</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style={`width: ${usagePercent}%;`}></div>
+          </div>
+        </div>
+
+        {#if usageSummary.packages && usageSummary.packages.length > 0}
+          <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 6px;">
+            {#each usageSummary.packages as pkg}
+              <div class="metric-row">
+                <span class="mono" style="font-size: 12px;">{pkg.code}</span>
+                <span class="mono muted">剩余 {pkg.remain} / {pkg.total} {pkg.unit}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+    </section>
+
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      <section class="card" aria-labelledby="rate-limit-title">
+        <div class="card-header">
+          <h2 id="rate-limit-title" class="card-title">流控观测与网关能力</h2>
+          {#if rateLimit?.nightFree}
+            <span class="badge badge-ok">夜间免费生效中（指定模型）</span>
+          {/if}
+        </div>
+
+        {#if rateLimit?.rotation}
+          <div class="toolbar-group">
+            {#if rateLimit.rotation.soonest_expire_day}
+              <span class="badge badge-warn">临期优先：{rateLimit.rotation.soonest_expire_day}</span>
+            {/if}
+            {#if rateLimit.rotation.active_uid}
+              <span class="badge mono">调度 UID：{rateLimit.rotation.active_uid}</span>
+            {/if}
+          </div>
+        {/if}
+
+        {#if rateLimit?.models && Object.keys(rateLimit.models).length > 0}
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            {#each Object.entries(rateLimit.models) as [modelId, entry]}
+              <div class="metric-row">
+                <span class="mono" style="font-size: 11.5px;">{modelId}</span>
+                <div class="toolbar-group">
+                  <span
+                    class="badge"
+                    class:badge-danger={entry.isActiveAccountLimited}
+                    class:badge-warn={!entry.isActiveAccountLimited && entry.state === 'limited'}
+                    class:badge-ok={entry.state === 'normal' || entry.state === 'expired'}
+                  >
+                    {entry.isActiveAccountLimited
+                      ? '当前账号受限'
+                      : entry.state === 'limited'
+                        ? '备用账号避让'
+                        : '已恢复'}
+                  </span>
+                  {#if entry.lastSeenLocal}
+                    <span class="mono muted" style="font-size: 11px;">{entry.lastSeenLocal}</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if rateLimit?.fallbacks && Object.keys(rateLimit.fallbacks).length > 0}
+          <div>
+            <div class="card-desc" style="margin-bottom: 4px;">静默降级记录</div>
+            {#each Object.entries(rateLimit.fallbacks) as [reqModel, fb]}
+              <div class="metric-row">
+                <span class="mono" style="font-size: 11.5px;">
+                  {reqModel} → {fb.actual || '—'}
+                </span>
+                <span class="badge badge-warn">
+                  {fb.reason || 'fallback'} ×{fb.count ?? 1}
+                </span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if rateLimit?.server}
+          <div class="toolbar-group">
+            {#each rateLimit.server.protocols ?? [] as proto}
+              <span class="badge badge-accent">{proto}</span>
+            {/each}
+            {#if rateLimit.server.maxBodyMb}
+              <span class="badge">请求上限 {rateLimit.server.maxBodyMb} MB</span>
+            {/if}
+          </div>
+        {/if}
+      </section>
+
+      <section class="card" aria-labelledby="rotation-policy-title">
+        <div class="card-header">
+          <h2 id="rotation-policy-title" class="card-title">多账号调度策略</h2>
+          <span
+            class="badge"
+            class:badge-ok={rotationSummary.badgeVariant === 'success'}
+            class:badge-accent={rotationSummary.badgeVariant === 'info'}
+          >
+            {rotationSummary.badgeText}
+          </span>
+        </div>
+
+        <div class="form-row">
+          <label for="select-rotate-mode" class="form-info">
+            <div class="form-label">调度模式</div>
+          </label>
+          <select
+            id="select-rotate-mode"
+            class="select"
+            value={draftRotateMode}
+            onchange={handleRotateModeChange}
+          >
+            <option value="off">关闭调度（固定活跃账号）</option>
+            <option value="failover">限流自动故障转移 (failover)</option>
+            <option value="roundrobin">按次数均衡轮换 (roundrobin)</option>
+          </select>
+        </div>
+
+        {#if rotationSummary.showCountInput}
+          <div class="form-row">
+            <label for="input-rotate-count" class="form-info">
+              <div class="form-label">每次轮换请求阈值 (1–100)</div>
+            </label>
+            <input
+              id="input-rotate-count"
+              type="number"
+              min="1"
+              max="100"
+              class="input mono"
+              style="width: 90px;"
+              bind:value={draftRotateCount}
+              oninput={handleRotateCountInput}
+            />
+          </div>
+        {/if}
+
+        <p class="card-desc">{rotationSummary.hintText}</p>
+        {#if showSingleRoundRobinWarn}
+          <p class="text-warning" style="font-size: 12px;">
+            轮换调度无效（N=1 等价原地不动），建议至少登录两个账号并调高切换计数。
+          </p>
+        {/if}
+
+        <div class="toolbar">
+          <span id="rotation-active-uid" class="card-desc mono">
+            {rotationSavedHint || `活跃 UID：${rateLimit?.rotation?.active_uid || activeAccount?.uid || '—'}`}
+          </span>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={rotationSaving}
+            onclick={() => void saveRotationPolicy()}
+          >
+            {rotationSaving ? '保存中...' : '保存调度策略'}
+          </button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  {#if accounts.length > 0}
+    <section class="card" aria-labelledby="accounts-pool-title">
+      <div class="card-header">
+        <h2 id="accounts-pool-title" class="card-title">多账号池 ({accounts.length})</h2>
+      </div>
+      <div class="accounts-grid">
+        {#each accounts as acc (acc.uid)}
+          {@const cooldowns = (rateLimit?.accountCooldowns ?? []).filter((c) => c.uid === acc.uid)}
+          <div class="account-card" class:active={acc.is_active}>
+            <div class="card-header">
+              <strong>{acc.nickname || acc.phone_number || acc.uid}</strong>
+              <span class="badge" class:badge-ok={acc.is_active}>
+                {acc.is_active ? '● 活跃中' : '○ 待机就绪'}
+              </span>
+            </div>
+            <div class="mono muted" style="font-size: 11px;">UID: {acc.uid}</div>
+            <div style="font-size: 11.5px;">
+              <span class={acc.token_expired ? 'text-danger' : 'text-success'}>
+                {acc.token_expired ? '凭据已过期' : '凭据有效'}
+              </span>
+              <span class="muted"> · {formatExpire(acc.token_expires_at)}</span>
+            </div>
+
+            {#if cooldowns.length > 0}
+              <div class="toolbar-group">
+                {#each cooldowns as cd}
+                  <span class="badge badge-warn mono">
+                    冷却 {cd.model} ({cd.remainingSec ?? '?'}s)
+                  </span>
+                {/each}
+              </div>
+            {/if}
+
+            <div class="toolbar-group" style="margin-top: auto;">
+              {#if !acc.is_active}
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={switchingUid !== null}
+                  onclick={() => void switchAccount(acc.uid)}
+                >
+                  设为活跃
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={refreshingTokenUid !== null}
+                onclick={() => void refreshToken(acc.uid)}
+              >
+                刷新
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm text-danger"
+                onclick={() => void deleteAccount(acc)}
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+</div>
