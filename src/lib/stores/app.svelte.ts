@@ -406,11 +406,17 @@ export const app = {
         }
         toast.push(`反代服务已启动 (:${settings.cfg.port})`, 'success');
       } else {
-        // 注意：Rust proxy_start 遇到已有子进程时返回的是本次请求端口而非真实监听端口，
-        // 绝不可用未核实的请求端口覆盖 knownPort。
-        const knownPort = activePort ?? readStoredActivePort();
+        // 新版 Rust 会随 ProxyHandle 返回真实运行端口；仅当回显端口与请求端口一致时，才用已知/持久化端口兜底
+        const portMatch = raw.match(/already-running\(port\s+(\d+)\)/);
+        const reportedPort = portMatch ? Number(portMatch[1]) : null;
+        const authoritativePort =
+          reportedPort !== null && Number.isInteger(reportedPort) && reportedPort !== configuredPort
+            ? reportedPort
+            : null;
+        const knownPort = authoritativePort ?? activePort ?? readStoredActivePort();
         if (knownPort !== null && knownPort !== configuredPort) {
           activePort = knownPort;
+          writeStoredActivePort(knownPort);
           toast.push(
             `反代服务仍在旧端口 :${knownPort} 运行，请点击「重启」或「停止」后再切换至 :${configuredPort}`,
             'info'
@@ -436,7 +442,8 @@ export const app = {
     lifecyclePending = true;
 
     try {
-      await invokeTauri('proxy_stop', {});
+      const stopPort = activePort ?? readStoredActivePort() ?? (settings.cfg.port || 8787);
+      await invokeTauri('proxy_stop', { port: stopPort });
       healthSeq.invalidate();
       accountNameSeq.invalidate();
       awaitingPostActionHealth = false;
@@ -461,9 +468,11 @@ export const app = {
     awaitingPostActionHealth = true;
 
     try {
+      const stopPort = activePort ?? readStoredActivePort();
       const msg = await invokeTauri<string>('proxy_restart', {
         port: settings.cfg.port,
         desensitize: settings.cfg.desensitize,
+        stopPort: stopPort ?? undefined,
       });
       const raw = String(msg ?? '');
       if (raw.includes('already-running')) {

@@ -14,7 +14,12 @@ use tauri::{
 
 pub mod commands;
 
-pub struct ProxyHandle(pub Mutex<Option<Child>>);
+pub struct ProxyChild {
+    pub child: Child,
+    pub port: u16,
+}
+
+pub struct ProxyHandle(pub Mutex<Option<ProxyChild>>);
 
 /// 进程内「首次开窗」门控：只有进程启动后第一次打开主窗口能拿到 `true`。
 ///
@@ -524,8 +529,8 @@ pub fn update_tray_status<R: tauri::Runtime>(
 ) {
     let mut is_running = false;
     if let Ok(mut guard) = proxy_handle.0.lock() {
-        if let Some(child) = guard.as_mut() {
-            if child.try_wait().map(|s| s.is_none()).unwrap_or(false) {
+        if let Some(entry) = guard.as_mut() {
+            if entry.child.try_wait().map(|s| s.is_none()).unwrap_or(false) {
                 is_running = true;
             }
         }
@@ -610,8 +615,9 @@ pub fn run_app() {
                                     if let Some(handle) = app_handle.try_state::<ProxyHandle>() {
                                         let mut is_running = false;
                                         if let Ok(mut guard) = handle.0.lock() {
-                                            if let Some(child) = guard.as_mut() {
-                                                if child
+                                            if let Some(entry) = guard.as_mut() {
+                                                if entry
+                                                    .child
                                                     .try_wait()
                                                     .map(|s| s.is_none())
                                                     .unwrap_or(false)
@@ -624,6 +630,7 @@ pub fn run_app() {
                                             let _ = commands::proxy_stop(
                                                 handle.clone(),
                                                 app_handle.clone(),
+                                                None,
                                             );
                                         } else {
                                             // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
@@ -656,7 +663,7 @@ pub fn run_app() {
                                         let start_handle = handle.clone();
                                         let start_app = app_handle.clone();
                                         if let Err(err) = run_tray_restart_sequence(
-                                            || commands::proxy_stop(stop_handle, stop_app),
+                                            || commands::proxy_stop(stop_handle, stop_app, None),
                                             || std::thread::sleep(std::time::Duration::from_millis(350)),
                                             || {
                                                 commands::proxy_start(
@@ -1154,11 +1161,13 @@ mod window_resize_tests {
     fn test_spawn_tray_proxy_action_is_nonblocking_and_serialized() {
         let lock = Arc::new(Mutex::new(()));
         let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (started1_tx, started1_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         let t0 = std::time::Instant::now();
         let o1 = order.clone();
         spawn_tray_proxy_action("test-tray-1", lock.clone(), move || {
+            let _ = started1_tx.send(());
             std::thread::sleep(std::time::Duration::from_millis(80));
             o1.lock().unwrap().push(1);
         });
@@ -1168,6 +1177,8 @@ mod window_resize_tests {
             "托盘事件派发必须立即返回，不得阻塞主线程（实际耗时 {:?}）",
             elapsed_dispatch
         );
+        // 等任务 1 确实拿到锁进入临界区后再派发任务 2，消除线程调度顺序竞态
+        started1_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
 
         let o2 = order.clone();
         spawn_tray_proxy_action("test-tray-2", lock, move || {

@@ -837,7 +837,7 @@ fn phase_is_handoff_ready_or_later(phase: &str) -> bool {
 fn stop_proxy_before_exit(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(state) = app.try_state::<crate::ProxyHandle>() {
-        if let Err(err) = crate::commands::proxy_stop(state, app.clone()) {
+        if let Err(err) = crate::commands::proxy_stop(state, app.clone(), None) {
             eprintln!("[update] 退出前停止反代失败（不阻断退出）：{err}");
         }
     }

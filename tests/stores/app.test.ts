@@ -395,6 +395,51 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canRestart).toBe(true);
   });
 
+  test('即使 localStorage 为空，Rust proxy_start 返回权威旧端口 already-running(port 8787) 也能恢复并传递给 stopProxy/restartProxy', async () => {
+    settings.cfg.port = 9123;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_start') return 'already-running(port 8787)';
+      if (cmd === 'proxy_health') {
+        if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        throw new Error('connection refused');
+      }
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_restart') return 'started(port 9123)';
+      if (cmd === 'proxy_stop') return 'stopped';
+      return {};
+    });
+
+    // 无任何 active_port 持久化缓存
+    expect(localStorage.getItem('workbuddy2api.active_port')).toBeNull();
+    await app.startProxy();
+    await vi.advanceTimersByTimeAsync(600);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(app.running).toBe(true);
+    expect(app.activePort).toBe(8787);
+
+    // 1) 未重启前先测手动停止：把活跃端口 8787 传给 proxy_stop 用于孤儿清理
+    mockInvoke.mockClear();
+    await app.stopProxy();
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_stop', { port: 8787 });
+
+    // 2) 重新以冷态权威端口 8787 恢复后再测 restartProxy：把 8787 传作 stopPort
+    await app.startProxy();
+    await vi.advanceTimersByTimeAsync(600);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(app.activePort).toBe(8787);
+
+    mockInvoke.mockClear();
+    await app.restartProxy();
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_restart', {
+      port: 9123,
+      desensitize: true,
+      stopPort: 8787,
+    });
+  });
+
   test('restartProxy 收到 already-running 时绝不误报「正在重启反代服务...」，应立即收口并报错', async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };

@@ -139,6 +139,17 @@ fn official_runtime_python(home: &Path) -> PathBuf {
 // 反代控制与测试
 // ---------------------------------------------------------------------------
 
+fn active_child_port_or_reap(guard: &mut Option<crate::ProxyChild>) -> Result<Option<u16>, String> {
+    if let Some(entry) = guard.as_mut() {
+        if entry.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            return Ok(Some(entry.port));
+        }
+        // 旧进程已自行退出：回收陈旧句柄，允许重新启动新内核
+        let _ = guard.take();
+    }
+    Ok(None)
+}
+
 #[tauri::command]
 pub fn proxy_start(
     handle: State<'_, ProxyHandle>,
@@ -153,10 +164,8 @@ pub fn proxy_start(
     let desensitize = desensitize.unwrap_or(cfg.desensitize);
 
     let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
-    if let Some(child) = guard.as_mut() {
-        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            return Ok(format!("already-running(port {port})"));
-        }
+    if let Some(actual_port) = active_child_port_or_reap(&mut guard)? {
+        return Ok(format!("already-running(port {actual_port})"));
     }
 
     // converter.py 定位：`WORKBUDDY2API_CONVERTER`（兼容旧名 `C2O_CONVERTER`）环境变量优先 → 资源目录 → 可执行文件目录逐级向上 → 当前工作目录兜底
@@ -310,7 +319,7 @@ pub fn proxy_start(
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("启动反代失败: {e}"))?;
-    *guard = Some(child);
+    *guard = Some(crate::ProxyChild { child, port });
 
     // 广播服务状态变更事件
     use tauri::Emitter;
@@ -537,11 +546,27 @@ pub(crate) fn wait_timeout(child: &mut std::process::Child, timeout: std::time::
     child.try_wait().map(|s| s.is_some()).unwrap_or(false)
 }
 
+fn orphan_candidate_ports(explicit: Option<u16>, cfg_port: u16) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(2);
+    if let Some(p) = explicit.filter(|p| *p > 0) {
+        ports.push(p);
+    }
+    if cfg_port > 0 && !ports.contains(&cfg_port) {
+        ports.push(cfg_port);
+    }
+    ports
+}
+
 #[tauri::command]
-pub fn proxy_stop(handle: State<'_, ProxyHandle>, app: tauri::AppHandle) -> Result<String, String> {
+pub fn proxy_stop(
+    handle: State<'_, ProxyHandle>,
+    app: tauri::AppHandle,
+    port: Option<u16>,
+) -> Result<String, String> {
     let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
 
-    if let Some(child) = guard.as_mut() {
+    if let Some(entry) = guard.as_mut() {
+        let child = &mut entry.child;
         let pid = child.id();
 
         // 1. 检查是否早已自行退出：若已退出，直接回收句柄
@@ -586,21 +611,23 @@ pub fn proxy_stop(handle: State<'_, ProxyHandle>, app: tauri::AppHandle) -> Resu
         // handle 为空 = 本 GUI 从未启动过内核。但端口上可能仍有**孤儿内核**在监听
         // （上一个 GUI 退出后 converter.py 无父进程退出检测，变孤儿继续占端口，
         // 实测：GUI 9284 已死而其 converter 链 9180→4344 仍监听 8787）。
-        // 此时用户点「停止」理应能清掉它，否则状态卡永远显示「运行中」且关不掉。
-        match orphan_killer::find_and_kill_orphan(crate::load_app_config().port) {
-            Ok(Some(pid)) => {
-                rotate_proxy_log_if_oversized();
-                use tauri::Emitter;
-                let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
-                Ok(format!("已清理残留的孤儿内核进程（PID {pid}）"))
+        // 优先探测调用方传入的候选端口（如修改配置前已知的运行端口），再回退到磁盘配置端口。
+        let cfg_port = crate::load_app_config().port;
+        for candidate_port in orphan_candidate_ports(port, cfg_port) {
+            match orphan_killer::find_and_kill_orphan(candidate_port) {
+                Ok(Some(pid)) => {
+                    rotate_proxy_log_if_oversized();
+                    use tauri::Emitter;
+                    let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
+                    return Ok(format!("已清理残留的孤儿内核进程（PID {pid}）"));
+                }
+                Ok(None) => continue,
+                Err(e) => return Err(e),
             }
-            Ok(None) => {
-                use tauri::Emitter;
-                let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
-                Ok("not-running".into())
-            }
-            Err(e) => Err(e),
         }
+        use tauri::Emitter;
+        let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
+        Ok("not-running".into())
     }
 }
 
@@ -625,9 +652,10 @@ pub fn stop_for_exit(handle: &ProxyHandle) {
     let Ok(mut guard) = handle.0.lock() else {
         return; // 锁中毒（持锁线程已 panic）：已无法安全操作子进程，交给 OS 收尾
     };
-    let Some(child) = guard.as_mut() else {
+    let Some(entry) = guard.as_mut() else {
         return; // 本 GUI 从未启动过内核：无句柄可回收，跳过孤儿探测
     };
+    let child = &mut entry.child;
     if matches!(child.try_wait(), Ok(Some(_))) {
         let _ = guard.take(); // 早已自行退出，只回收句柄
         return;
@@ -954,8 +982,9 @@ pub async fn proxy_restart(
     app: tauri::AppHandle,
     port: Option<u16>,
     desensitize: Option<bool>,
+    stop_port: Option<u16>,
 ) -> Result<String, String> {
-    let _ = proxy_stop(handle.clone(), app.clone());
+    proxy_stop(handle.clone(), app.clone(), stop_port)?;
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     proxy_start(handle, app, port, desensitize)
 }
@@ -1780,7 +1809,11 @@ pub async fn snapshot_replay(
     let url = format!("http://127.0.0.1:{port}{ep}");
     let client = super::shared::local_client(120);
     let mut req = client.post(&url).json(&body);
-    if let Some(k) = api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    let effective_key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(configured_api_key);
+    if let Some(k) = effective_key {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
     let start = std::time::Instant::now();
@@ -2260,7 +2293,10 @@ mod usage_tests {
             &mut child,
             std::time::Duration::from_millis(3000)
         ));
-        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(child)));
+        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
+            child,
+            port: 8787,
+        })));
         stop_for_exit(&handle);
         assert!(
             handle.0.lock().unwrap().is_none(),
@@ -2279,7 +2315,10 @@ mod usage_tests {
             .spawn()
             .expect("failed to spawn test python process");
         let pid = child.id();
-        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(child)));
+        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
+            child,
+            port: 8787,
+        })));
 
         let start = std::time::Instant::now();
         stop_for_exit(&handle);
@@ -2296,8 +2335,8 @@ mod usage_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             waited += 50;
             let mut guard = handle.0.lock().unwrap();
-            if let Some(c) = guard.as_mut() {
-                if matches!(c.try_wait(), Ok(Some(_))) {
+            if let Some(entry) = guard.as_mut() {
+                if matches!(entry.child.try_wait(), Ok(Some(_))) {
                     break;
                 }
             }
@@ -2337,11 +2376,14 @@ mod usage_tests {
             .expect("failed to spawn test python process");
         let _ = child.wait(); // 确保已经退出
 
-        let handle = ProxyHandle(std::sync::Mutex::new(Some(child)));
+        let handle = ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
+            child,
+            port: 8787,
+        })));
         {
             let mut guard = handle.0.lock().unwrap();
-            let c = guard.as_mut().unwrap();
-            assert!(c.try_wait().unwrap().is_some());
+            let entry = guard.as_mut().unwrap();
+            assert!(entry.child.try_wait().unwrap().is_some());
             // 确认已退出后 take 释放
             let _ = guard.take();
         }
@@ -2351,6 +2393,37 @@ mod usage_tests {
             let guard = handle.0.lock().unwrap();
             assert!(guard.is_none(), "释放后应为 None，重复 stop 不发生 panic");
         }
+    }
+
+    #[test]
+    fn test_active_child_port_or_reap_returns_actual_port_and_reaps_exited() {
+        let child = Command::new("python")
+            .args(["-c", "import time; time.sleep(10)"])
+            .spawn()
+            .expect("failed to spawn test python process");
+        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
+            child,
+            port: 8787,
+        })));
+        {
+            let mut guard = handle.0.lock().unwrap();
+            // 无论外层传入期望端口是什么，必须返回子进程实际启动时的端口 8787
+            assert_eq!(active_child_port_or_reap(&mut guard).unwrap(), Some(8787));
+            let entry = guard.as_mut().unwrap();
+            let _ = entry.child.kill();
+            let _ = entry.child.wait();
+            // 进程已退出时必须回收句柄并返回 None
+            assert_eq!(active_child_port_or_reap(&mut guard).unwrap(), None);
+            assert!(guard.is_none());
+        }
+    }
+
+    #[test]
+    fn test_orphan_candidate_ports_dedups_and_orders_explicit_before_cfg() {
+        assert_eq!(orphan_candidate_ports(Some(8787), 9123), vec![8787, 9123]);
+        assert_eq!(orphan_candidate_ports(Some(8787), 8787), vec![8787]);
+        assert_eq!(orphan_candidate_ports(None, 9123), vec![9123]);
+        assert_eq!(orphan_candidate_ports(Some(0), 8787), vec![8787]);
     }
 }
 
