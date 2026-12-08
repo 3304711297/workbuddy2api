@@ -22,6 +22,7 @@ class _PacerContext:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self._acquired:
+            self._acquired = False
             self._pacer._exit(self._model, had_error=(exc_type is not None))
         return False
 

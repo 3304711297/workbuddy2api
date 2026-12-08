@@ -37,7 +37,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -508,51 +508,68 @@ _accounts_cache: tuple[str, dict[str, dict]] = ("", {})
 _accounts_sig: tuple[float, int] = (0.0, 0)
 
 
+_ACCOUNTS_FILE_LOCK = threading.RLock()
+
+
+def _atomic_write_json(target: Path, data: dict) -> None:
+    """线程/进程安全的原子写 JSON（唯一临时文件 + os.replace）。"""
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _read_all_accounts(force: bool = False) -> tuple[str, dict[str, dict]]:
     """读取 accounts.json 中的活跃 UID 与所有账号字典（按 mtime+size 签名缓存）。"""
     global _accounts_sig, _accounts_cache
-    acc_path = _accounts_file()
-    try:
-        st = acc_path.stat()
-    except OSError:
-        _accounts_sig = (0.0, 0)
-        _accounts_cache = ("", {})
-        return "", {}
-    sig = (st.st_mtime, st.st_size)
-    if not force and sig == _accounts_sig and _accounts_cache[1]:
+    with _ACCOUNTS_FILE_LOCK:
+        acc_path = _accounts_file()
+        try:
+            st = acc_path.stat()
+        except OSError:
+            _accounts_sig = (0.0, 0)
+            _accounts_cache = ("", {})
+            return "", {}
+        sig = (st.st_mtime, st.st_size)
+        if not force and sig == _accounts_sig and _accounts_cache[1]:
+            return _accounts_cache
+        try:
+            cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+            active_uid = cfg.get("active_uid") or ""
+            accounts = cfg.get("accounts") or {}
+            if isinstance(accounts, dict):
+                _accounts_cache = (active_uid, accounts)
+                _accounts_sig = sig
+        except Exception:
+            pass
         return _accounts_cache
-    try:
-        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
-        active_uid = cfg.get("active_uid") or ""
-        accounts = cfg.get("accounts") or {}
-        if isinstance(accounts, dict):
-            _accounts_cache = (active_uid, accounts)
-            _accounts_sig = sig
-    except Exception:
-        pass
-    return _accounts_cache
 
 
 def _set_active_account(target_uid: str) -> bool:
     """原子更新 accounts.json 的 active_uid。"""
     global _accounts_sig
-    acc_path = _accounts_file()
-    if not acc_path.is_file():
-        return False
-    try:
-        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
-        if target_uid not in cfg.get("accounts", {}):
+    with _ACCOUNTS_FILE_LOCK:
+        acc_path = _accounts_file()
+        if not acc_path.is_file():
             return False
-        cfg["active_uid"] = target_uid
-        tmp_acc = acc_path.with_suffix(acc_path.suffix + ".tmp")
-        with open(tmp_acc, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_acc, acc_path)
-        _accounts_sig = (0.0, 0)
-        return True
-    except Exception as e:
-        _log(f"切换 active_uid 失败: {e}")
-        return False
+        try:
+            cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+            if target_uid not in cfg.get("accounts", {}):
+                return False
+            cfg["active_uid"] = target_uid
+            _atomic_write_json(acc_path, cfg)
+            _accounts_sig = (0.0, 0)
+            return True
+        except Exception as e:
+            _log(f"切换 active_uid 失败: {e}")
+            return False
 
 
 def _is_valid_auth_json(path: Path) -> bool:
@@ -816,26 +833,24 @@ class CredentialManager:
         current_active = None
 
         # 1. 明确 accounts.json 为真源：若 accounts.json 存在，必须成功写回，失败抛异常阻断提交
-        acc_path = _accounts_file()
-        if acc_path.is_file():
-            try:
-                cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
-                accounts = cfg.get("accounts") or {}
-                active_uid = cfg.get("active_uid")
-                current_active = active_uid
-                write_uid = target_uid if (target_uid and target_uid in accounts) else active_uid
-                if not write_uid or write_uid not in accounts:
-                    raise ValueError(f"accounts.json 缺少目标账号 (target={target_uid}, active={active_uid})")
-                accounts[write_uid]["auth"] = new_auth
-                tmp_acc = acc_path.with_suffix(acc_path.suffix + ".tmp")
-                with open(tmp_acc, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
-                os.replace(tmp_acc, acc_path)
-                global _accounts_sig
-                _accounts_sig = (0.0, 0)
-            except Exception as e:
-                _log(f"写入 accounts.json 失败：{e}")
-                raise RuntimeError(f"写入真源 accounts.json 失败：{e}") from e
+        with _ACCOUNTS_FILE_LOCK:
+            acc_path = _accounts_file()
+            if acc_path.is_file():
+                try:
+                    cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+                    accounts = cfg.get("accounts") or {}
+                    active_uid = cfg.get("active_uid")
+                    current_active = active_uid
+                    write_uid = target_uid if (target_uid and target_uid in accounts) else active_uid
+                    if not write_uid or write_uid not in accounts:
+                        raise ValueError(f"accounts.json 缺少目标账号 (target={target_uid}, active={active_uid})")
+                    accounts[write_uid]["auth"] = new_auth
+                    _atomic_write_json(acc_path, cfg)
+                    global _accounts_sig
+                    _accounts_sig = (0.0, 0)
+                except Exception as e:
+                    _log(f"写入 accounts.json 失败：{e}")
+                    raise RuntimeError(f"写入真源 accounts.json 失败：{e}") from e
 
         # 2. .info 为兼容镜像：回写单文件凭据
         if self.path:
@@ -1025,19 +1040,17 @@ class CredentialManager:
             if not new_auth.get("refreshExpiresAt") and new_auth.get("refreshExpiresIn"):
                 new_auth["refreshExpiresAt"] = int(time.time() * 1000) + new_auth["refreshExpiresIn"] * 1000
 
-            acc_path = _accounts_file()
-            if acc_path.is_file():
-                try:
-                    cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
-                    if uid in cfg.get("accounts", {}):
-                        cfg["accounts"][uid]["auth"] = new_auth
-                        tmp_acc = acc_path.with_suffix(acc_path.suffix + ".tmp")
-                        with open(tmp_acc, "w", encoding="utf-8") as f:
-                            json.dump(cfg, f, ensure_ascii=False, indent=2)
-                        os.replace(tmp_acc, acc_path)
-                        _read_all_accounts(force=True)
-                except Exception as e:
-                    _log(f"写回刷新 token 失败: {e}")
+            with _ACCOUNTS_FILE_LOCK:
+                acc_path = _accounts_file()
+                if acc_path.is_file():
+                    try:
+                        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+                        if uid in cfg.get("accounts", {}):
+                            cfg["accounts"][uid]["auth"] = new_auth
+                            _atomic_write_json(acc_path, cfg)
+                            _read_all_accounts(force=True)
+                    except Exception as e:
+                        _log(f"写回刷新 token 失败: {e}")
 
     def summary(self) -> dict:
         s = self._session()
@@ -2403,9 +2416,9 @@ app.add_middleware(OriginGuardMiddleware)
 _LOG_LOCK = threading.Lock()
 
 
-_RE_BEARER = re.compile(r'(Bearer\s+)[A-Za-z0-9_\-\.]{8,}')
+_RE_BEARER = re.compile(r'(Bearer\s+)[A-Za-z0-9_\-\.\+/=]{8,}', re.IGNORECASE)
 _RE_SENSITIVE_KEYS = re.compile(
-    r'("?(?:accessToken|refreshToken|token|api[_-]?key|password)"?\s*[:=]\s*["\']?)[^"\'\s,{}]+(["\']?)',
+    r'("?(?:accessToken|refreshToken|token|api[_-]?key|password|atRestSecretKey)"?\s*[:=]\s*["\']?)[^"\'\s,{}]+(["\']?)',
     re.IGNORECASE,
 )
 
@@ -2504,7 +2517,8 @@ def _sync_usage_ring_locked():
     if start == 0:
         _USAGE_RING.clear()
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        enc = "utf-8-sig" if start == 0 else "utf-8"
+        with open(path, "r", encoding=enc) as f:
             f.seek(start)
             for line in f:
                 rec = _parse_usage_line(line)
@@ -2730,11 +2744,11 @@ def _check_auth(authorization: Optional[str], x_api_key: Optional[str]):
         return
     token = ""
     # 若直接以 Python 函数调用（未走 FastAPI 依赖注入），参数默认值可能为 Header 对象
-    if authorization and isinstance(authorization, str) and authorization.startswith("Bearer "):
+    if authorization and isinstance(authorization, str) and authorization[:7].lower() == "bearer ":
         token = authorization[7:].strip()
     if not token and x_api_key and isinstance(x_api_key, str):
         token = x_api_key
-    if not hmac.compare_digest(token, key):
+    if not hmac.compare_digest(token.encode("utf-8"), str(key).encode("utf-8")):
         raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key", "type": "auth_error"}})
 
 
@@ -4803,6 +4817,8 @@ async def chat_completions(request: Request,
         payload = json.loads(raw_body)
     except Exception as e:
         raise HTTPException(status_code=400, detail={"error": {"message": f"bad json: {e}", "type": "invalid_request_error"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail={"error": {"message": "request body must be a JSON object", "type": "invalid_request_error"}})
 
     _snap_context("/v1/chat/completions", payload)
     messages = payload.get("messages") or []
@@ -4911,12 +4927,16 @@ async def chat_completions(request: Request,
                 ] + [(b"x-workbuddy-active-account", new_uid.encode("utf-8"))]
 
         async def _paced_stream():
+            stream_entered = False
             try:
                 if pacer_ctx:
                     await pacer_ctx.__aenter__()
+                stream_entered = True
                 async for chunk in _stream_upstream(url, headers, body, model_name, t0, rid, rotator=rotator, uid=uid, requested_model=model_name, on_account_switched=_sync_stream_hdr):
                     yield chunk
             finally:
+                if uid and not stream_entered:
+                    _release_probe(uid, model_name)
                 if pacer_ctx:
                     await pacer_ctx.__aexit__(None, None, None)
 
@@ -4943,6 +4963,8 @@ async def chat_completions(request: Request,
                 async for chunk in _safe_stream_upstream(url, headers, body, model_name, t0, rid, rotator=rotator, uid=uid, requested_model=model_name, on_account_switched=_sync_safe_hdr):
                     yield chunk
             finally:
+                if uid:
+                    _release_probe(uid, model_name)
                 if pacer_ctx:
                     await pacer_ctx.__aexit__(None, None, None)
 
@@ -4954,6 +4976,7 @@ async def chat_completions(request: Request,
         return resp
 
     # 非流式：后端只支持流式，这里把后端 SSE 聚合成单个 chat.completion 响应
+    probe_uid = uid
     retry_budget = rotator.get_retry_budget(model_name)
     max_attempts = retry_budget + 1
     blank_retries = 0
@@ -4963,89 +4986,93 @@ async def chat_completions(request: Request,
     collected = None
     ttft_ms = None
 
-    for attempt in range(max_attempts):
-        # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
-        url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
-        _ensure_intl_system(body, headers)
-        try:
-            async with (pacer_ctx if pacer_ctx else asyncio.nullcontext()):
-                async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
-                    async with c.stream("POST", url, headers=headers, json=body) as r:
-                        if r.status_code != 200:
-                            raw = await r.aread()
-                            err_str = raw.decode('utf-8', 'replace')
-                            _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
-                            _log(f"[{rid}] ── ERROR BODY ──\n{err_str}", level="debug")
-                            if _is_content_policy_violation(r.status_code, err_str):
-                                _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
-                                _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
-                                              requested_model=model_name, fallback_reason=fallback_reason)
-                                return JSONResponse(status_code=400, content=_safe_err_raw(raw, r.status_code))
-                            _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
-                            if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
-                                fallback_tried = True
-                                fb = GPT_FALLBACK_MAP[body["model"]]
-                                fallback_reason = "11102 unauthorized"
-                                actual_model = fb
-                                _mark_model_unavailable(body["model"], uid=uid)  # 运行时学习
-                                _record_fallback_event(model_name, actual_model, fallback_reason)  # 降级感知
-                                _log(f"[{rid}] ⚠️ 原请求模型 {model_name} (映射: {body['model']}) 上游未授权 (11102)，平滑降级至实际模型 {actual_model} 重试 (原因: {fallback_reason})")
-                                body["model"] = fb
-                                continue
-                            elif _is_unauthorized_model_error(r.status_code, err_str):
-                                # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
-                                # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
-                                # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
-                                # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
-                                # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
-                                _mark_model_unavailable(body.get("model") or model_name, uid=uid)
-                            if attempt < max_attempts - 1:
-                                failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
-                                if failover:
-                                    uid, headers = failover
-                                    await _failover_jitter(rid)
-                                    continue
-                            # 不可重试：直接按 OpenAI 协议形状返回，且不再回到循环（确定性 4xx 重发只会白烧上游额度）
-                            _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}",
-                                          requested_model=model_name, fallback_reason=fallback_reason)
-                            return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
-                        collected, ttft_ms = await _collect_stream(r, t0)
-                        # 空拒答（上游抽样误伤）：同账号重试，绝不切号（切号只会白烧另一账号额度）
-                        if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES:
-                            blank_retries += 1
-                            _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
-                                 f"tokens=0, 正文仅拒答文案)，同账号重试 "
-                                 f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
-                            collected = None
-                            ttft_ms = None
-                            await _failover_jitter(rid)
-                            continue
-                        break
-        except HTTPException as e:
-            _record_usage(actual_model, False, t0, error=f"HTTP {e.status_code}",
-                          requested_model=model_name, fallback_reason=fallback_reason)
+    try:
+        for attempt in range(max_attempts):
+            # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
+            url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
+            _ensure_intl_system(body, headers)
             try:
-                _dl = json.dumps(e.detail, ensure_ascii=False) if not isinstance(e.detail, str) else e.detail
-                _record_rate_limit(model_name, _dl, uid=uid)
-            except Exception:
-                pass
-            raise
-        except httpx.HTTPError as e:
-            err_payload = getattr(e, "raw", None) or str(e)
-            if attempt < max_attempts - 1:
-                failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
-                if failover:
-                    uid, headers = failover
-                    await _failover_jitter(rid)
-                    continue
-            _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
-            _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
-                          requested_model=model_name, fallback_reason=fallback_reason)
-            return JSONResponse(status_code=502, content={"error": {"message": f"upstream error: {e}", "type": "upstream_error"}})
-        except Exception as e:
-            _record_usage(actual_model, False, t0, error=f"{type(e).__name__}: {e}",
-                          requested_model=model_name, fallback_reason=fallback_reason)
-            raise
+                async with (pacer_ctx if pacer_ctx else nullcontext()):
+                    async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
+                        async with c.stream("POST", url, headers=headers, json=body) as r:
+                            if r.status_code != 200:
+                                raw = await r.aread()
+                                err_str = raw.decode('utf-8', 'replace')
+                                _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
+                                _log(f"[{rid}] ── ERROR BODY ──\n{err_str}", level="debug")
+                                if _is_content_policy_violation(r.status_code, err_str):
+                                    _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
+                                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                                  requested_model=model_name, fallback_reason=fallback_reason)
+                                    return JSONResponse(status_code=400, content=_safe_err_raw(raw, r.status_code))
+                                _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
+                                if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
+                                    fallback_tried = True
+                                    fb = GPT_FALLBACK_MAP[body["model"]]
+                                    fallback_reason = "11102 unauthorized"
+                                    actual_model = fb
+                                    _mark_model_unavailable(body["model"], uid=uid)  # 运行时学习
+                                    _record_fallback_event(model_name, actual_model, fallback_reason)  # 降级感知
+                                    _log(f"[{rid}] ⚠️ 原请求模型 {model_name} (映射: {body['model']}) 上游未授权 (11102)，平滑降级至实际模型 {actual_model} 重试 (原因: {fallback_reason})")
+                                    body["model"] = fb
+                                    continue
+                                elif _is_unauthorized_model_error(r.status_code, err_str):
+                                    # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
+                                    # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
+                                    # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
+                                    # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
+                                    # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
+                                    _mark_model_unavailable(body.get("model") or model_name, uid=uid)
+                                if attempt < max_attempts - 1:
+                                    failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
+                                    if failover:
+                                        uid, headers = failover
+                                        await _failover_jitter(rid)
+                                        continue
+                                # 不可重试：直接按 OpenAI 协议形状返回，且不再回到循环（确定性 4xx 重发只会白烧上游额度）
+                                _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}",
+                                              requested_model=model_name, fallback_reason=fallback_reason)
+                                return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
+                            collected, ttft_ms = await _collect_stream(r, t0)
+                            # 空拒答（上游抽样误伤）：同账号重试，绝不切号（切号只会白烧另一账号额度）
+                            if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
+                                blank_retries += 1
+                                _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
+                                     f"tokens=0, 正文仅拒答文案)，同账号重试 "
+                                     f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
+                            break
+            except HTTPException as e:
+                _record_usage(actual_model, False, t0, error=f"HTTP {e.status_code}",
+                              requested_model=model_name, fallback_reason=fallback_reason)
+                try:
+                    _dl = json.dumps(e.detail, ensure_ascii=False) if not isinstance(e.detail, str) else e.detail
+                    _record_rate_limit(model_name, _dl, uid=uid)
+                except Exception:
+                    pass
+                raise
+            except httpx.HTTPError as e:
+                err_payload = getattr(e, "raw", None) or str(e)
+                if attempt < max_attempts - 1:
+                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                    if failover:
+                        uid, headers = failover
+                        await _failover_jitter(rid)
+                        continue
+                _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
+                _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
+                              requested_model=model_name, fallback_reason=fallback_reason)
+                return JSONResponse(status_code=502, content={"error": {"message": f"upstream error: {e}", "type": "upstream_error"}})
+            except Exception as e:
+                _record_usage(actual_model, False, t0, error=f"{type(e).__name__}: {e}",
+                              requested_model=model_name, fallback_reason=fallback_reason)
+                raise
+    finally:
+        if probe_uid:
+            _release_probe(probe_uid, model_name)
     if collected is None:
         raise HTTPException(status_code=502, detail={"error": {"message": "failed to collect upstream response", "type": "upstream_error"}})
     _log_finish(model_name, t0, collected, rid, actual_model=actual_model, fallback_reason=fallback_reason)
@@ -5080,9 +5107,8 @@ async def anthropic_messages(
     anthropic_version: Optional[str] = Header(default=None, alias="anthropic-version"),
 ):
     """Anthropic Messages 协议兼容端点（支持 Claude Code CLI / Cline 等工具原生接入）。"""
-    auth_key = x_api_key or authorization
     try:
-        _check_auth(auth_key, auth_key)
+        _check_auth(authorization, x_api_key)
     except HTTPException as e:
         return JSONResponse(
             status_code=e.status_code,
@@ -5108,6 +5134,11 @@ async def anthropic_messages(
         return JSONResponse(
             status_code=400,
             content={"type": "error", "error": {"type": "invalid_request_error", "message": f"bad json: {e}"}},
+        )
+    if not isinstance(raw_body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "request body must be a JSON object"}},
         )
 
     _snap_context("/v1/messages", raw_body)
@@ -5216,9 +5247,11 @@ async def anthropic_messages(
             translator = AnthropicStreamTranslator(model=raw_body.get("model", model_name))
             upstream_gen = _stream_upstream(url, headers, body, model_name, t0, rid, rotator=rotator, uid=uid, requested_model=model_name, on_account_switched=_sync_stream_hdr)
             buf = ""
+            stream_entered = False
             try:
                 if pacer_ctx:
                     await pacer_ctx.__aenter__()
+                stream_entered = True
                 async for chunk in upstream_gen:
                     text = chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else str(chunk)
                     buf += text
@@ -5242,6 +5275,8 @@ async def anthropic_messages(
                 for ev in translator.finalize():
                     yield ev.encode("utf-8")
             finally:
+                if uid and not stream_entered:
+                    _release_probe(uid, model_name)
                 if hasattr(upstream_gen, "aclose"):
                     try:
                         await upstream_gen.aclose()
@@ -5258,6 +5293,7 @@ async def anthropic_messages(
         return resp
 
     # 非流式
+    probe_uid = uid
     retry_budget = rotator.get_retry_budget(model_name)
     max_attempts = retry_budget + 1
     blank_retries = 0
@@ -5267,86 +5303,95 @@ async def anthropic_messages(
     collected = None
     ttft_ms = None
 
-    for attempt in range(max_attempts):
-        # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
-        url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
-        _ensure_intl_system(body, headers)
-        try:
-            async with (pacer_ctx if pacer_ctx else asyncio.nullcontext()):
-                async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
-                    async with c.stream("POST", url, headers=headers, json=body) as r:
-                        if r.status_code != 200:
-                            raw = await r.aread()
-                            err_str = raw.decode('utf-8', 'replace')
-                            _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
-                            if _is_content_policy_violation(r.status_code, err_str):
-                                _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
-                                _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
-                                              requested_model=model_name, fallback_reason=fallback_reason)
-                                return JSONResponse(
-                                    status_code=400,
-                                    content={"type": "error", "error": {"type": "invalid_request_error", "message": "上游内容安全审核未通过 (11140)，请调整提示词后重试"}},
-                                )
-                            _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
-                            if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
-                                fallback_tried = True
-                                fb = GPT_FALLBACK_MAP[body["model"]]
-                                fallback_reason = "11102 unauthorized"
-                                actual_model = fb
-                                _mark_model_unavailable(body["model"], uid=uid)  # 运行时学习
-                                _record_fallback_event(model_name, actual_model, fallback_reason)  # 降级感知
-                                _log(f"[{rid}] ⚠️ 原请求模型 {model_name} (映射: {body['model']}) 上游未授权 (11102)，平滑降级至实际模型 {actual_model} 重试 (原因: {fallback_reason})")
-                                body["model"] = fb
-                                continue
-                            elif _is_unauthorized_model_error(r.status_code, err_str):
-                                # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
-                                # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
-                                # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
-                                # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
-                                # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
-                                _mark_model_unavailable(body.get("model") or model_name, uid=uid)
-                            if attempt < max_attempts - 1:
-                                failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
-                                if failover:
-                                    uid, headers = failover
-                                    await _failover_jitter(rid)
+    try:
+        for attempt in range(max_attempts):
+            # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
+            url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
+            _ensure_intl_system(body, headers)
+            try:
+                async with (pacer_ctx if pacer_ctx else nullcontext()):
+                    async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
+                        async with c.stream("POST", url, headers=headers, json=body) as r:
+                            if r.status_code != 200:
+                                raw = await r.aread()
+                                err_str = raw.decode('utf-8', 'replace')
+                                _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
+                                if _is_content_policy_violation(r.status_code, err_str):
+                                    _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
+                                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                                  requested_model=model_name, fallback_reason=fallback_reason)
+                                    return JSONResponse(
+                                        status_code=400,
+                                        content={"type": "error", "error": {"type": "invalid_request_error", "message": "上游内容安全审核未通过 (11140)，请调整提示词后重试"}},
+                                    )
+                                _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
+                                if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
+                                    fallback_tried = True
+                                    fb = GPT_FALLBACK_MAP[body["model"]]
+                                    fallback_reason = "11102 unauthorized"
+                                    actual_model = fb
+                                    _mark_model_unavailable(body["model"], uid=uid)  # 运行时学习
+                                    _record_fallback_event(model_name, actual_model, fallback_reason)  # 降级感知
+                                    _log(f"[{rid}] ⚠️ 原请求模型 {model_name} (映射: {body['model']}) 上游未授权 (11102)，平滑降级至实际模型 {actual_model} 重试 (原因: {fallback_reason})")
+                                    body["model"] = fb
                                     continue
-                            _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}",
-                                          requested_model=model_name, fallback_reason=fallback_reason)
-                            return JSONResponse(status_code=r.status_code, content=_anthropic_error_body(raw, r.status_code))
-                        collected, ttft_ms = await _collect_stream(r, t0)
-                        # 空拒答（上游抽样误伤）：同账号重试，绝不切号
-                        if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES:
-                            blank_retries += 1
-                            _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
-                                 f"tokens=0, 正文仅拒答文案)，同账号重试 "
-                                 f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
-                            collected = None
-                            ttft_ms = None
-                            await _failover_jitter(rid)
-                            continue
-                        break
-        except HTTPException:
-            raise
-        except httpx.HTTPError as e:
-            err_payload = getattr(e, "raw", None) or str(e)
-            if attempt < max_attempts - 1:
-                failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
-                if failover:
-                    uid, headers = failover
-                    await _failover_jitter(rid)
-                    continue
-            _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
-            _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
-                          requested_model=model_name, fallback_reason=fallback_reason)
-            return JSONResponse(
-                status_code=502,
-                content={"type": "error", "error": {"type": "api_error", "message": f"upstream error: {e}"}},
-            )
-        except Exception as e:
-            _record_usage(actual_model, False, t0, error=f"{type(e).__name__}: {e}",
-                          requested_model=model_name, fallback_reason=fallback_reason)
-            raise
+                                elif _is_unauthorized_model_error(r.status_code, err_str):
+                                    # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
+                                    # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
+                                    # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
+                                    # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
+                                    # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
+                                    _mark_model_unavailable(body.get("model") or model_name, uid=uid)
+                                if attempt < max_attempts - 1:
+                                    failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
+                                    if failover:
+                                        uid, headers = failover
+                                        await _failover_jitter(rid)
+                                        continue
+                                _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}",
+                                              requested_model=model_name, fallback_reason=fallback_reason)
+                                return JSONResponse(status_code=r.status_code, content=_anthropic_error_body(raw, r.status_code))
+                            collected, ttft_ms = await _collect_stream(r, t0)
+                            # 空拒答（上游抽样误伤）：同账号重试，绝不切号
+                            if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
+                                blank_retries += 1
+                                _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
+                                     f"tokens=0, 正文仅拒答文案)，同账号重试 "
+                                     f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
+                            break
+            except HTTPException:
+                raise
+            except httpx.HTTPError as e:
+                err_payload = getattr(e, "raw", None) or str(e)
+                if attempt < max_attempts - 1:
+                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                    if failover:
+                        uid, headers = failover
+                        await _failover_jitter(rid)
+                        continue
+                _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
+                _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
+                              requested_model=model_name, fallback_reason=fallback_reason)
+                return JSONResponse(
+                    status_code=502,
+                    content={"type": "error", "error": {"type": "api_error", "message": f"upstream error: {e}"}},
+                )
+            except Exception as e:
+                _record_usage(actual_model, False, t0, error=f"{type(e).__name__}: {e}",
+                              requested_model=model_name, fallback_reason=fallback_reason)
+                raise
+    finally:
+        if probe_uid:
+            _release_probe(probe_uid, model_name)
+    if collected is None:
+        return JSONResponse(
+            status_code=502,
+            content={"type": "error", "error": {"type": "api_error", "message": "failed to collect upstream response"}},
+        )
 
     _log_finish(model_name, t0, collected, rid, actual_model=actual_model, fallback_reason=fallback_reason)
     _mark_model_available(body["model"], uid=uid)  # 实际成功模型，含 fallback
@@ -5400,6 +5445,8 @@ async def openai_responses(
         raw_body = json.loads(body_bytes)
     except Exception as e:
         raise HTTPException(status_code=400, detail={"error": {"message": f"bad json: {e}", "type": "invalid_request_error"}})
+    if not isinstance(raw_body, dict):
+        raise HTTPException(status_code=400, detail={"error": {"message": "request body must be a JSON object", "type": "invalid_request_error"}})
 
     _snap_context("/v1/responses", raw_body)
     if responses_request_to_chat is None or ResponsesStreamConverter is None:
@@ -5490,11 +5537,13 @@ async def openai_responses(
 
         async def _responses_stream_generator():
             upstream_gen = _stream_upstream(url, headers, body, model_name, t0, rid, rotator=rotator, uid=uid, requested_model=model_name, on_account_switched=_sync_stream_hdr)
+            stream_entered = False
             try:
                 if pacer_ctx:
                     await pacer_ctx.__aenter__()
                 converter_inst = ResponsesStreamConverter(model=mapped_model)
                 buf = ""
+                stream_entered = True
                 async for chunk in upstream_gen:
                     try:
                         text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else str(chunk)
@@ -5544,6 +5593,8 @@ async def openai_responses(
                     cached_msgs.append(asst_msg)
                     cache_response_messages(converter_inst.resp_id, cached_msgs)
             finally:
+                if uid and not stream_entered:
+                    _release_probe(uid, model_name)
                 if hasattr(upstream_gen, "aclose"):
                     try:
                         await upstream_gen.aclose()
@@ -5555,6 +5606,7 @@ async def openai_responses(
         resp = DeferredHeaderStreamingResponse(_responses_stream_generator(), media_type="text/event-stream", headers=active_hdr)
         return resp
 
+    probe_uid = uid
     retry_budget = rotator.get_retry_budget(model_name) if rotator else 1
     max_attempts = retry_budget + 1
     blank_retries = 0
@@ -5564,74 +5616,80 @@ async def openai_responses(
     collected = None
     ttft_ms = None
 
-    for attempt in range(max_attempts):
-        # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
-        url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
-        _ensure_intl_system(body, headers)
-        try:
-            async with (pacer_ctx if pacer_ctx else asyncio.nullcontext()):
-                async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
-                    async with c.stream("POST", url, headers=headers, json=body) as r:
-                        if r.status_code != 200:
-                            raw = await r.aread()
-                            err_str = raw.decode("utf-8", "replace")
-                            _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
-                            if _is_content_policy_violation(r.status_code, err_str):
-                                _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
-                                _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
-                                              requested_model=model_name, fallback_reason=fallback_reason)
-                                return JSONResponse(status_code=400, content=_safe_err_raw(raw, r.status_code))
-                            _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
-                            if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
-                                fallback_tried = True
-                                fb = GPT_FALLBACK_MAP[body["model"]]
-                                fallback_reason = "11102 unauthorized"
-                                actual_model = fb
-                                _mark_model_unavailable(body["model"], uid=uid)
-                                _record_fallback_event(model_name, actual_model, fallback_reason)
-                                body["model"] = fb
-                                continue
-                            elif _is_unauthorized_model_error(r.status_code, err_str):
-                                # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
-                                # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
-                                # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
-                                # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
-                                # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
-                                _mark_model_unavailable(body.get("model") or model_name, uid=uid)
-                            if attempt < max_attempts - 1 and rotator:
-                                failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
-                                if failover:
-                                    uid, headers = failover
-                                    await _failover_jitter(rid)
+    try:
+        for attempt in range(max_attempts):
+            # 换号后按新账号的区域重算主机（池内可能同时有国内版与国际版账号）
+            url = _upstream_url(UPSTREAM_CHAT_PATH, headers)
+            _ensure_intl_system(body, headers)
+            try:
+                async with (pacer_ctx if pacer_ctx else nullcontext()):
+                    async with _shared_client_ctx(timeout=_SHARED_TIMEOUT_DEFAULT) as c:
+                        async with c.stream("POST", url, headers=headers, json=body) as r:
+                            if r.status_code != 200:
+                                raw = await r.aread()
+                                err_str = raw.decode("utf-8", "replace")
+                                _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
+                                if _is_content_policy_violation(r.status_code, err_str):
+                                    _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
+                                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                                  requested_model=model_name, fallback_reason=fallback_reason)
+                                    return JSONResponse(status_code=400, content=_safe_err_raw(raw, r.status_code))
+                                _record_rate_limit(model_name, err_str, uid=uid, status_code=r.status_code)
+                                if not fallback_tried and _is_unauthorized_model_error(r.status_code, err_str) and body.get("model") in GPT_FALLBACK_MAP:
+                                    fallback_tried = True
+                                    fb = GPT_FALLBACK_MAP[body["model"]]
+                                    fallback_reason = "11102 unauthorized"
+                                    actual_model = fb
+                                    _mark_model_unavailable(body["model"], uid=uid)
+                                    _record_fallback_event(model_name, actual_model, fallback_reason)
+                                    body["model"] = fb
                                     continue
-                            # 不可重试：按 OpenAI 协议形状返回，且不再回到循环（确定性 4xx 重发只会白烧上游额度）
-                            _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}", requested_model=model_name, fallback_reason=fallback_reason)
-                            return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
-                        collected, ttft_ms = await _collect_stream(r, t0)
-                        # 空拒答（上游抽样误伤）：同账号重试，绝不切号
-                        if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES:
-                            blank_retries += 1
-                            _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
-                                 f"tokens=0, 正文仅拒答文案)，同账号重试 "
-                                 f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
-                            collected = None
-                            ttft_ms = None
-                            await _failover_jitter(rid)
-                            continue
-                        break
-        except HTTPException as e:
-            _record_usage(actual_model, False, t0, error=f"HTTP {e.status_code}", requested_model=model_name, fallback_reason=fallback_reason)
-            raise
-        except httpx.HTTPError as e:
-            err_payload = getattr(e, "raw", None) or str(e)
-            if attempt < max_attempts - 1 and rotator:
-                failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
-                if failover:
-                    uid, headers = failover
-                    await _failover_jitter(rid)
-                    continue
-            _record_usage(actual_model, False, t0, error=f"upstream error: {e}", requested_model=model_name, fallback_reason=fallback_reason)
-            raise HTTPException(status_code=502, detail={"error": {"message": f"upstream error: {e}", "type": "api_error"}})
+                                elif _is_unauthorized_model_error(r.status_code, err_str):
+                                    # 11102 且不在降级映射表：无降级可走，但**必须记账**。降级分支内的记账只覆盖
+                                    # GPT_FALLBACK_MAP 的 7 个模型；其余（实测 gemini-3.5-flash 无海外授权、
+                                    # deepseek-v4.1-flash-sg 上游无此 id）此前直接落到错误返回、从不记账，于是
+                                    # model_list_mode=available 的清单会继续把它标成 available —— 清单里看得见、
+                                    # 点了就 400（踩雷不记账）。此处只记账，**不**引入静默降级（语义另议）。
+                                    _mark_model_unavailable(body.get("model") or model_name, uid=uid)
+                                if attempt < max_attempts - 1 and rotator:
+                                    failover = _call_failover(rotator, uid, model_name, r.status_code, err_str, attempt=attempt)
+                                    if failover:
+                                        uid, headers = failover
+                                        await _failover_jitter(rid)
+                                        continue
+                                # 不可重试：按 OpenAI 协议形状返回，且不再回到循环（确定性 4xx 重发只会白烧上游额度）
+                                _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}", requested_model=model_name, fallback_reason=fallback_reason)
+                                return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
+                            collected, ttft_ms = await _collect_stream(r, t0)
+                            # 空拒答（上游抽样误伤）：同账号重试，绝不切号
+                            if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
+                                blank_retries += 1
+                                _log(f"[{rid}] ⚠️ 上游抽样空拒答 (finish={collected['choices'][0].get('finish_reason')}, "
+                                     f"tokens=0, 正文仅拒答文案)，同账号重试 "
+                                     f"({blank_retries}/{_BLANK_REFUSAL_MAX_RETRIES})...")
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
+                            break
+            except HTTPException as e:
+                _record_usage(actual_model, False, t0, error=f"HTTP {e.status_code}", requested_model=model_name, fallback_reason=fallback_reason)
+                raise
+            except httpx.HTTPError as e:
+                err_payload = getattr(e, "raw", None) or str(e)
+                if attempt < max_attempts - 1 and rotator:
+                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                    if failover:
+                        uid, headers = failover
+                        await _failover_jitter(rid)
+                        continue
+                _record_usage(actual_model, False, t0, error=f"upstream error: {e}", requested_model=model_name, fallback_reason=fallback_reason)
+                raise HTTPException(status_code=502, detail={"error": {"message": f"upstream error: {e}", "type": "api_error"}})
+    finally:
+        if probe_uid:
+            _release_probe(probe_uid, model_name)
+    if collected is None:
+        raise HTTPException(status_code=502, detail={"error": {"message": "failed to collect upstream response", "type": "upstream_error"}})
 
     _log_finish(model_name, t0, collected, rid, actual_model=actual_model, fallback_reason=fallback_reason)
     if collected is not None:
@@ -7084,6 +7142,8 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                            fallback_reason=fallback_reason)
         raise
     finally:
+        if uid and uid != curr_uid:
+            _release_probe(uid, model_name)
         if curr_uid:
             _release_probe(curr_uid, model_name)
         # 最终安全网：若仍有其他未记录退出的分支，兜底补记一次
@@ -7176,10 +7236,12 @@ async def checkin_status(
 ):
     """查询签到活动状态（today_checked_in / active / end_time 等）。"""
     _check_auth(authorization, x_api_key)
-    try:
+    def _do_status():
         cred = _get_checkin_cred()
         headers = cred.get_headers()
-        body = _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
+        return _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
+    try:
+        body = await asyncio.to_thread(_do_status)
     except Exception as e:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(e)})
     if body.get("code") not in (0, None):
@@ -7194,13 +7256,18 @@ async def checkin_claim(
 ):
     """执行每日签到领取（GUI 按钮手动触发；成功返回 credit / streak_days）。"""
     _check_auth(authorization, x_api_key)
-    try:
+    def _do_claim():
         cred = _get_checkin_cred()
         headers = cred.get_headers()
         # 先查活动状态：今日已签到则不再发领取请求（幂等 + 减少无效风控暴露）
         st_body = _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
         st = (st_body.get("data") or {}) if st_body.get("code") in (0, None) else {}
         if st.get("today_checked_in"):
+            return None, st
+        return _checkin_post(_upstream_url(_CHECKIN_CLAIM_PATH, headers), headers), st
+    try:
+        body, st = await asyncio.to_thread(_do_claim)
+        if body is None:
             return {
                 "ok": False,
                 "status": "already_claimed",
@@ -7209,7 +7276,6 @@ async def checkin_claim(
                 "streak_days": st.get("streak_days") or 0,
                 "activity": {"active": st.get("active"), "end_time": st.get("end_time")},
             }
-        body = _checkin_post(_upstream_url(_CHECKIN_CLAIM_PATH, headers), headers)
     except Exception as e:
         return JSONResponse(status_code=503, content={"ok": False, "error": str(e)})
     code = body.get("code")
