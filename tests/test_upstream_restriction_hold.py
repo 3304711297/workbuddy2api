@@ -105,8 +105,8 @@ def test_two_distinct_accounts_trigger_hold():
     hold = converter._note_account_restriction("u2")
     assert hold > 0
     remain = converter._restriction_hold_remaining()
-    # 默认调用路径等价「单域即全池」：首次暂停必须是短暂停，不是 30 分钟账号级冷却
-    assert 0 < remain <= converter._RESTRICTION_PAUSE_BASE_SEC
+    # 默认调用路径等价「单域即全池」：首次暂停必须是短暂停，不是 30 分钟账号级冷却（留 1ms 容差避开 IEEE-754 1-ULP 误差）
+    assert 0 < remain <= converter._RESTRICTION_PAUSE_BASE_SEC + 0.001
 
 
 def test_reset_clears_hold():
@@ -194,7 +194,7 @@ def test_first_pause_is_short_not_thirty_minutes():
     first = _restrict("u2", pool=4)
     assert first == converter._RESTRICTION_PAUSE_BASE_SEC
     remain = converter._restriction_pause_remaining("cn")
-    assert 0 < remain <= converter._RESTRICTION_PAUSE_BASE_SEC
+    assert 0 < remain <= converter._RESTRICTION_PAUSE_BASE_SEC + 0.001
 
 
 def test_consecutive_pauses_double_until_cap():
@@ -254,7 +254,7 @@ def test_whole_pool_gate_drops_only_when_every_realm_is_paused():
     _restrict("g1", "global", pool=10, known=known)
     _restrict("g2", "global", pool=10, known=known)
     assert converter._restriction_pause_remaining("global") > 0
-    assert 0 < converter._restriction_hold_remaining() <= converter._RESTRICTION_PAUSE_MAX_SEC
+    assert 0 < converter._restriction_hold_remaining() <= converter._RESTRICTION_PAUSE_MAX_SEC + 0.001
 
 
 def test_restriction_scope_buckets_accounts_by_realm():
@@ -313,7 +313,8 @@ def test_account_cooldown_keeps_thirty_minutes_hard_constraint():
     converter._record_account_restriction("u1", "glm-5.2", RESTRICT_BODY)
     entry = converter._ACCOUNT_COOLDOWNS[("u1", "glm-5.2")]
     remain = entry["monotonic_until"] - time.monotonic()
-    assert 1700 < remain <= 1800
+    # Windows 下相邻两次 time.monotonic() 若落在同一时钟 tick，(t0 + 1800.0) - t0 可能因 IEEE-754 舍入多出 1 ULP（约 1800.0000000000002）
+    assert 1700 < remain <= 1800.001
 
 
 def test_reset_clears_realm_buckets():
