@@ -301,7 +301,7 @@ fn merge_provider_fallback(mut current: HermesEndpointSnapshot, root: &Mapping) 
 }
 
 fn read_hermes_endpoint(path: &Path, our_port: Option<u16>) -> HermesEndpointSnapshot {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = super::shared::read_text_strip_bom(path) else {
         return HermesEndpointSnapshot::default();
     };
     let Ok(Value::Mapping(root)) = serde_yaml::from_str::<Value>(&raw) else {
@@ -356,10 +356,16 @@ pub fn agent_detect(port: Option<u16>) -> Result<AgentStatus, String> {
     let zcode_c = zcode_cli_path();
     let zcode_v = zcode_v2_path();
     let zcode_installed = zcode_c.exists() || zcode_v.exists();
+    let port_str = our_port.to_string();
     let mut zcode_provider_registered = false;
-    if zcode_c.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&zcode_c) {
-            zcode_provider_registered = raw.contains("workbuddy") && raw.contains("8787");
+    for zp in [&zcode_c, &zcode_v] {
+        if zp.exists() {
+            if let Ok(raw) = super::shared::read_text_strip_bom(zp) {
+                if raw.contains("workbuddy") && raw.contains(&port_str) {
+                    zcode_provider_registered = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -444,16 +450,16 @@ pub fn zcode_remove() -> Result<String, String> {
         if !path.exists() {
             continue;
         }
-        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        if let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(obj) = cfg.as_object_mut() {
-                if let Some(provs) = obj.get_mut("provider").and_then(|v| v.as_object_mut()) {
-                    provs.remove("workbuddy");
-                }
+        let raw = super::shared::read_text_strip_bom(&path).map_err(|e| e.to_string())?;
+        let mut cfg = serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|e| format!("解析配置文件 {} 失败: {e}", path.display()))?;
+        if let Some(obj) = cfg.as_object_mut() {
+            if let Some(provs) = obj.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                provs.remove("workbuddy");
             }
-            let out = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-            std::fs::write(&path, out).map_err(|e| e.to_string())?;
         }
+        let out = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        super::shared::atomic_write_file(&path, &out).map_err(|e| e.to_string())?;
     }
     Ok("已清理配置文件中的 workbuddy 残留。注意：ZCode Desktop 模型设置里手动添加的 WorkBuddy 条目存储在其内部数据库，需在界面中手动删除".into())
 }

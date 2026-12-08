@@ -187,10 +187,17 @@ pub(super) fn load_accounts_state() -> AccountsState {
 }
 
 /// 安全原子写入文件（Windows 平台安全替换）：
-/// 1. 先写入稳定且可识别的临时文件（`<file_name>.tmp`）；
+/// 1. 先写入进程与序号隔离的临时文件（`<file_name>.<pid>.<seq>.tmp`）；
 /// 2. sync_all 确保数据完全刷入磁盘介质后关闭文件句柄；
 /// 3. rename 原子替换目标文件（Windows 上目标文件已存在时会安全覆盖）；
 /// 4. 若写入或替换失败，自动清理临时文件，确保原文件保留完整且无 .tmp 残留。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACCOUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn lock_accounts() -> std::sync::MutexGuard<'static, ()> {
+    ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -200,7 +207,8 @@ pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp_path = target.with_file_name(format!("{file_name}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = target.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
 
     // 1. 完整写入临时文件并落盘
     {
@@ -309,23 +317,28 @@ mod tests {
         assert_eq!(upstream_base_for(&serde_json::json!({})), UPSTREAM_BASE_CN);
     }
 
+    fn has_any_tmp_file(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+    }
+
     #[test]
     fn test_atomic_write_file_normal() {
         let dir = std::env::temp_dir().join(format!("c2o_test_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let target = dir.join("accounts.json");
-        let tmp_file = dir.join("accounts.json.tmp");
-
-        // 确保初态清理
-        let _ = std::fs::remove_file(&target);
-        let _ = std::fs::remove_file(&tmp_file);
 
         let content = "{\"active_uid\":\"123\",\"accounts\":{}}";
         assert!(atomic_write_file(&target, content).is_ok());
 
         assert!(target.exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
-        assert!(!tmp_file.exists(), "成功后不得遗留 .tmp 文件");
+        assert!(!has_any_tmp_file(&dir), "成功后不得遗留 .tmp 文件");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -333,9 +346,9 @@ mod tests {
     #[test]
     fn test_atomic_write_file_overwrite() {
         let dir = std::env::temp_dir().join(format!("c2o_test_overwrite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let target = dir.join("accounts.json");
-        let tmp_file = dir.join("accounts.json.tmp");
 
         // 先写入初版
         std::fs::write(&target, "old_version").unwrap();
@@ -344,7 +357,7 @@ mod tests {
         assert!(atomic_write_file(&target, new_content).is_ok());
 
         assert_eq!(std::fs::read_to_string(&target).unwrap(), new_content);
-        assert!(!tmp_file.exists(), "覆盖保存成功后不得遗留 .tmp 文件");
+        assert!(!has_any_tmp_file(&dir), "覆盖保存成功后不得遗留 .tmp 文件");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -352,9 +365,9 @@ mod tests {
     #[test]
     fn test_atomic_write_file_failure_preserves_original() {
         let dir = std::env::temp_dir().join(format!("c2o_test_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let target = dir.join("accounts.json");
-        let tmp_file = dir.join("accounts.json.tmp");
 
         let original = "original_protected_content";
         std::fs::write(&target, original).unwrap();
@@ -383,7 +396,7 @@ mod tests {
             original,
             "保存失败时原文件必须保持完整"
         );
-        assert!(!tmp_file.exists(), "失败时临时文件必须被清理");
+        assert!(!has_any_tmp_file(&dir), "失败时临时文件必须被清理");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

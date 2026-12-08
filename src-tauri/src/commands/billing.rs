@@ -243,7 +243,7 @@ pub fn load_model_settings() -> HashMap<String, serde_json::Value> {
 pub fn save_model_settings(settings: &HashMap<String, serde_json::Value>) -> Result<(), String> {
     let p = model_settings_db_path();
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&p, raw).map_err(|e| e.to_string())?;
+    super::shared::atomic_write_file(&p, &raw).map_err(|e| e.to_string())?;
     Ok(())
 }
 

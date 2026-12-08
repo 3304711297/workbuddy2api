@@ -102,11 +102,15 @@ fn auth_token_expiry(auth: &serde_json::Value, now_ms: i64) -> (i64, bool) {
 
 #[tauri::command]
 pub async fn auth_begin(platform: String) -> Result<LoginState, String> {
-    let url = format!("https://copilot.tencent.com/v2/plugin/auth/state?platform={platform}");
+    let url = reqwest::Url::parse_with_params(
+        "https://copilot.tencent.com/v2/plugin/auth/state",
+        &[("platform", platform.as_str())],
+    )
+    .map_err(|e| e.to_string())?;
     // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
     let client = super::shared::upstream_client(30);
     let resp = client
-        .post(&url)
+        .post(url)
         .header("Content-Type", "application/json")
         .header("X-No-Authorization", "true")
         .header("X-No-User-Id", "true")
@@ -136,11 +140,15 @@ pub async fn auth_begin(platform: String) -> Result<LoginState, String> {
 
 #[tauri::command]
 pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
-    let url = format!("https://copilot.tencent.com/v2/plugin/auth/token?state={state}");
+    let url = reqwest::Url::parse_with_params(
+        "https://copilot.tencent.com/v2/plugin/auth/token",
+        &[("state", state.as_str())],
+    )
+    .map_err(|e| e.to_string())?;
     // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
     let client = super::shared::upstream_client(30);
     let resp = client
-        .get(&url)
+        .get(url)
         .header("X-No-Authorization", "true")
         .header("X-No-User-Id", "true")
         .header("X-No-Enterprise-Id", "true")
@@ -179,10 +187,12 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
                                     auth_val,
                                     auth_received_at_ms,
                                 );
+                                let _guard = super::shared::lock_accounts();
                                 let mut st = load_accounts_state();
                                 st.active_uid = uid.clone();
                                 st.accounts.insert(uid, full_session);
-                                let _ = save_accounts_state(&st);
+                                save_accounts_state(&st)
+                                    .map_err(|e| format!("保存账号凭据失败: {e}"))?;
                             }
                         }
                     }
@@ -233,17 +243,19 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
 
 #[tauri::command]
 pub fn accounts_switch(uid: String) -> Result<String, String> {
+    let _guard = super::shared::lock_accounts();
     let mut st = load_accounts_state();
     if !st.accounts.contains_key(&uid) {
-        return Err(format!("未找到账号: {uid}"));
+        return Err(format!("账号不存在: {uid}"));
     }
     st.active_uid = uid.clone();
     save_accounts_state(&st)?;
-    Ok(format!("已切换活跃账号至 {uid}"))
+    Ok(format!("已切换活跃账号为 {uid}"))
 }
 
 #[tauri::command]
 pub fn accounts_delete(uid: String) -> Result<String, String> {
+    let _guard = super::shared::lock_accounts();
     let mut st = load_accounts_state();
     st.accounts.remove(&uid);
     if st.active_uid == uid {
@@ -255,20 +267,39 @@ pub fn accounts_delete(uid: String) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, String> {
-    let mut st = load_accounts_state();
-    let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
-    let session = st.accounts.get_mut(&target_uid).ok_or_else(|| format!("未找到指定账号: {target_uid}"))?;
-
-    let auth = session.get("auth").ok_or("缺少 auth 节点")?;
-    let refresh_token = auth.get("refreshToken").and_then(|v| v.as_str()).ok_or("缺少 refreshToken")?;
-    let access_token = auth.get("accessToken").and_then(|v| v.as_str()).unwrap_or_default();
-    let acct = session.get("account").ok_or("缺少 account 节点")?;
-    let uid_str = acct.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
+    let (target_uid, access_token, refresh_token, uid_str, upstream_base) = {
+        let _guard = super::shared::lock_accounts();
+        let st = load_accounts_state();
+        let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
+        let session = st
+            .accounts
+            .get(&target_uid)
+            .ok_or_else(|| format!("未找到指定账号: {target_uid}"))?;
+        let auth = session.get("auth").ok_or("缺少 auth 节点")?;
+        let refresh_token = auth
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .ok_or("缺少 refreshToken")?
+            .to_string();
+        let access_token = auth
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let acct = session.get("account").ok_or("缺少 account 节点")?;
+        let uid_str = acct
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let upstream_base = super::shared::upstream_base_for(auth).to_string();
+        (target_uid, access_token, refresh_token, uid_str, upstream_base)
+    };
 
     // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401），绕过环境代理避免节点故障
     let client = super::shared::upstream_client(30);
     let resp = client
-        .post(format!("{}/v2/plugin/auth/token/refresh", super::shared::upstream_base_for(auth)))
+        .post(format!("{upstream_base}/v2/plugin/auth/token/refresh"))
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("X-Refresh-Token", refresh_token)
@@ -286,10 +317,17 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
     }
 
     if let Some(new_data) = body.get("data") {
+        // await 返回后重新持锁读取最新 accounts.json，避免覆盖并发期间的切换/删除/新增
+        let _guard = super::shared::lock_accounts();
+        let mut st = load_accounts_state();
+        let session = st
+            .accounts
+            .get_mut(&target_uid)
+            .ok_or_else(|| format!("账号在刷新期间已被移除: {target_uid}"))?;
         merge_refreshed_auth(session, new_data, chrono::Utc::now().timestamp_millis());
+        save_accounts_state(&st)?;
     }
 
-    save_accounts_state(&st)?;
     Ok("Token 刷新成功".into())
 }
 
