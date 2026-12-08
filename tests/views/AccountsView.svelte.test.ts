@@ -305,5 +305,73 @@ describe('AccountsView', () => {
     expect(screen.getByText(/流控信息读取失败/)).toBeInTheDocument();
     expect(screen.getByText(/401 Unauthorized/)).toBeInTheDocument();
   });
+
+  test('P2-2 & P2-1: claimDailyCheckin 在途期间切换账号，迟到响应不得污染新账号且运行时 RPC 走 effectivePort', async () => {
+    let activeUid = 'u1';
+    let resolveClaim!: (v: unknown) => void;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { uid?: string; port?: number }) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [
+          { uid: 'u1', nickname: 'Alice', is_active: activeUid === 'u1', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+          { uid: 'u2', nickname: 'Bob', is_active: activeUid === 'u2', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
+      if (cmd === 'accounts_switch') {
+        activeUid = args?.uid ?? 'u2';
+        return 'ok';
+      }
+      if (cmd === 'usage_query') return { total: 100, remain: 80, used: 20, packages: [] };
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') {
+        return { ok: true, data: { today_checked_in: false, active: true } };
+      }
+      if (cmd === 'proxy_checkin_claim') {
+        return new Promise((r) => {
+          resolveClaim = r;
+        });
+      }
+      return {};
+    });
+
+    settings.cfg.port = 8787;
+    await app.checkHealth();
+    // 改配置端口至 9123，未重启前实际仍在 8787 运行
+    settings.cfg.port = 9123;
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // proxy_rate_limit 与 proxy_checkin_status 必须继续发往有效监听端口 8787
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_rate_limit', { port: 8787 });
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_checkin_status', { port: 8787 });
+
+    // u1 发起签到并在途挂起
+    const checkinBtn = document.getElementById('btn-daily-checkin') as HTMLButtonElement;
+    await fireEvent.click(checkinBtn);
+    await Promise.resolve();
+
+    // 切换活跃账号到 u2
+    const switchBtn = screen.getByRole('button', { name: '设为活跃' });
+    await fireEvent.click(switchBtn);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 旧 u1 的签到请求迟到成功返回：绝不可把 u2 的按钮标成「今日已签到」
+    resolveClaim({ ok: true, credit: 20, streak_days: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(checkinBtn).toBeEnabled();
+    expect(checkinBtn.textContent).toContain('每日签到');
+    expect(checkinBtn.textContent).not.toContain('今日已签到');
+  });
 });
+
 

@@ -11,6 +11,7 @@ export type ObservabilitySub = 'usage' | 'logs' | 'debug';
 export type SettingsSub = 'network' | 'security' | 'models' | 'logging';
 
 const TAB_STORAGE_KEY = 'workbuddy2api.tab';
+const ACTIVE_PORT_STORAGE_KEY = 'workbuddy2api.active_port';
 const HEALTH_POLL_INTERVAL_MS = 5000;
 const POST_ACTION_HEALTH_DELAY_MS = 600;
 const POST_ACTION_RETRY_DELAY_MS = 500;
@@ -113,6 +114,31 @@ async function refreshActiveAccountName(): Promise<void> {
   }
 }
 
+function readStoredActivePort(): number | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(ACTIVE_PORT_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActivePort(port: number | null): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (port === null) {
+      localStorage.removeItem(ACTIVE_PORT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(ACTIVE_PORT_STORAGE_KEY, String(port));
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
 function parseHealthyStatus(res: { status?: string } | null | undefined): boolean {
   return Boolean(res) && (!res?.status || res.status === 'ok');
 }
@@ -123,6 +149,7 @@ function applyHealthyResult(
 ): true {
   awaitingPostActionHealth = false;
   activePort = listeningPort;
+  writeStoredActivePort(listeningPort);
   setRunningState(true);
   runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
   lastHealthTime = formatNowTime();
@@ -148,8 +175,8 @@ async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolea
     if (!healthSeq.isCurrent(seq)) return running;
   }
 
-  // 配置端口未就绪时，回查此前已确认在线的运行端口，避免改端口未重启期间误判离线而锁死停止/重启按钮
-  const fallbackPort = activePort;
+  // 配置端口未就绪时，回查此前已确认在线（或持久化保留）的运行端口，避免改端口未重启/WebView重建后误判离线
+  const fallbackPort = activePort ?? readStoredActivePort();
   if (fallbackPort !== null && fallbackPort !== configuredPort) {
     try {
       const fallbackRes = await invokeTauri<{
@@ -169,6 +196,7 @@ async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolea
 
   if (!preserveAwaitingOnFailure) {
     awaitingPostActionHealth = false;
+    writeStoredActivePort(null);
   }
   activePort = null;
   setRunningState(false);
@@ -369,22 +397,28 @@ export const app = {
       lifecyclePending = false;
       const raw = String(msg ?? '');
       const alreadyRunning = raw.includes('already-running');
-      const portMatch = raw.match(/(?:already-running|started)\(port\s+(\d+)\)/);
-      const reportedPort = portMatch ? Number(portMatch[1]) : null;
-      if (reportedPort !== null && Number.isFinite(reportedPort)) {
-        activePort = reportedPort;
-      }
       const configuredPort = settings.cfg.port || 8787;
-      if (alreadyRunning && reportedPort !== null && reportedPort !== configuredPort) {
-        toast.push(
-          `反代服务仍在旧端口 :${reportedPort} 运行，请点击「重启」或「停止」后再切换至 :${configuredPort}`,
-          'info'
-        );
+      if (!alreadyRunning) {
+        const startedMatch = raw.match(/started\(port\s+(\d+)\)/);
+        const startedPort = startedMatch ? Number(startedMatch[1]) : configuredPort;
+        if (Number.isInteger(startedPort)) {
+          activePort = startedPort;
+          writeStoredActivePort(startedPort);
+        }
+        toast.push(`反代服务已启动 (:${settings.cfg.port})`, 'success');
       } else {
-        toast.push(
-          alreadyRunning ? '反代服务已在运行' : `反代服务已启动 (:${settings.cfg.port})`,
-          alreadyRunning ? 'info' : 'success'
-        );
+        // 注意：Rust proxy_start 遇到已有子进程时返回的是本次请求端口而非真实监听端口，
+        // 绝不可用未核实的请求端口覆盖 knownPort。
+        const knownPort = activePort ?? readStoredActivePort();
+        if (knownPort !== null && knownPort !== configuredPort) {
+          activePort = knownPort;
+          toast.push(
+            `反代服务仍在旧端口 :${knownPort} 运行，请点击「重启」或「停止」后再切换至 :${configuredPort}`,
+            'info'
+          );
+        } else {
+          toast.push('反代服务已在运行', 'info');
+        }
       }
       schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
     } catch (err) {
@@ -408,6 +442,7 @@ export const app = {
       accountNameSeq.invalidate();
       awaitingPostActionHealth = false;
       activePort = null;
+      writeStoredActivePort(null);
       setRunningState(false);
       runtimeModeLabel = '—';
       toast.push('反代服务已停止', 'info');
@@ -433,10 +468,8 @@ export const app = {
       });
       const raw = String(msg ?? '');
       if (raw.includes('already-running')) {
-        const portMatch = raw.match(/already-running\(port\s+(\d+)\)/);
-        if (portMatch) {
-          activePort = Number(portMatch[1]);
-        }
+        // Rust 在此分支同样回显请求端口；保留先前已确认的 activePort / 持久化端口供健康检查回查
+        activePort = activePort ?? readStoredActivePort();
         lifecyclePending = false;
         awaitingPostActionHealth = false;
         postActionGen += 1;
@@ -444,6 +477,7 @@ export const app = {
         return;
       }
       activePort = null;
+      writeStoredActivePort(null);
       lifecyclePending = false;
       toast.push('正在重启反代服务...', 'info');
       schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
@@ -533,6 +567,7 @@ export const app = {
                 healthSeq.invalidate();
                 awaitingPostActionHealth = false;
                 activePort = null;
+                writeStoredActivePort(null);
                 setRunningState(false);
                 runtimeModeLabel = '—';
               }
@@ -583,6 +618,7 @@ export const app = {
     oauthDrawerOpen = false;
     running = false;
     activePort = null;
+    writeStoredActivePort(null);
     lifecyclePending = false;
     awaitingPostActionHealth = false;
     activeAccountName = '';

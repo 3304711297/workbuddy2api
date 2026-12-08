@@ -20,7 +20,7 @@
   const testSeq = createSeq();
   let unsubStatus: (() => void) | null = null;
 
-  const port = $derived(settings.cfg.port || 8787);
+  const port = $derived(app.effectivePort);
   const baseUrl = $derived(`http://127.0.0.1:${port}/v1`);
   const maskedKey = $derived(effectiveApiKey(settings.cfg.api_key));
   const serverProtocols = $derived(rateLimit?.server?.protocols ?? []);
@@ -175,7 +175,12 @@
       </div>
 
       <div>
-        <div class="card-desc" style="margin-bottom: 4px;">Base URL</div>
+        <div class="card-desc" style="margin-bottom: 4px;">
+          Base URL
+          {#if app.portPendingRestart}
+            <span class="badge badge-warn" style="margin-left: 6px;">重启后生效 :{settings.cfg.port}</span>
+          {/if}
+        </div>
         <div class="copy-row">
           <div class="copy-value">{baseUrl}</div>
           <button

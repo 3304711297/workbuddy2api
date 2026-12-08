@@ -31,6 +31,7 @@
   let rateLimitError = $state<string | null>(null);
 
   let checkinPending = $state(false);
+  let activeClaimSeq: number | null = null;
   let checkedInToday = $state(false);
   let checkinEventEnded = $state(false);
 
@@ -45,6 +46,7 @@
   const loadSeq = createSeq();
   const rlSeq = createSeq();
   const checkinSeq = createSeq();
+  const checkinClaimSeq = createSeq();
   let unsubStatus: (() => void) | null = null;
   let initialized = false;
 
@@ -91,7 +93,7 @@
     const seq = checkinSeq.next();
     try {
       const res = await invokeTauri<CheckinStatusResult>('proxy_checkin_status', {
-        port: settings.cfg.port || 8787,
+        port: app.effectivePort,
       });
       if (!checkinSeq.isCurrent(seq) || !app.running) return;
       if (res?.ok && res.data) {
@@ -107,7 +109,7 @@
     const seq = loadSeq.next();
     const rlToken = rlSeq.next();
     loading = true;
-    const port = settings.cfg.port || 8787;
+    const port = app.effectivePort;
 
     try {
       const [accRes, usageRes, rlRes] = await Promise.allSettled([
@@ -149,12 +151,18 @@
 
   async function claimDailyCheckin() {
     if (checkinDisabled) return;
+    const claimSeq = checkinClaimSeq.next();
+    const targetUid = activeAccount?.uid ?? null;
+    activeClaimSeq = claimSeq;
     checkinPending = true;
     checkinSeq.invalidate();
     try {
       const res = await invokeTauri<CheckinClaimResult>('proxy_checkin_claim', {
-        port: settings.cfg.port || 8787,
+        port: app.effectivePort,
       });
+      if (!checkinClaimSeq.isCurrent(claimSeq) || !app.running || (activeAccount?.uid ?? null) !== targetUid) {
+        return;
+      }
       if (res?.ok) {
         checkinSeq.invalidate();
         checkedInToday = true;
@@ -173,9 +181,16 @@
         toast.push(`签到失败: ${res?.error || res?.msg || '未知错误'}`, 'error');
       }
     } catch (err) {
-      toast.push(`签到请求失败: ${String(err)}`, 'error');
+      if (checkinClaimSeq.isCurrent(claimSeq) && app.running) {
+        toast.push(`签到请求失败: ${String(err)}`, 'error');
+      }
     } finally {
       checkinPending = false;
+      if (activeClaimSeq === claimSeq) {
+        activeClaimSeq = null;
+      } else if (activeClaimSeq !== null) {
+        checkinPending = true;
+      }
     }
   }
 
@@ -199,6 +214,12 @@
     switchingUid = uid;
     try {
       await invokeTauri('accounts_switch', { uid });
+      checkinSeq.invalidate();
+      checkinClaimSeq.invalidate();
+      activeClaimSeq = null;
+      checkinPending = false;
+      checkedInToday = false;
+      checkinEventEnded = false;
       toast.push('已切换活跃账号', 'success');
       await loadAll();
     } catch (err) {
@@ -253,10 +274,11 @@
       }
 
       const rl = await invokeTauri<RateLimitPayload | null>('proxy_rate_limit', {
-        port: settings.cfg.port || 8787,
+        port: app.effectivePort,
       }).catch(() => null);
       if (rlSeq.isCurrent(seq) && rl) {
         rateLimit = rl;
+        rateLimitError = null;
       }
 
       const source = rl?.rotation?.config_source;
@@ -299,6 +321,9 @@
       } else {
         rlSeq.invalidate();
         checkinSeq.invalidate();
+        checkinClaimSeq.invalidate();
+        activeClaimSeq = null;
+        checkinPending = false;
         checkedInToday = false;
         checkinEventEnded = false;
         rateLimit = null;
@@ -311,6 +336,7 @@
     loadSeq.invalidate();
     rlSeq.invalidate();
     checkinSeq.invalidate();
+    checkinClaimSeq.invalidate();
     unsubStatus?.();
   });
 </script>

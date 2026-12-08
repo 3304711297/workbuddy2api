@@ -51,8 +51,8 @@ describe('OverviewView', () => {
       return null;
     });
 
-    await app.checkHealth();
     settings.cfg.port = 9123;
+    await app.checkHealth();
     render(OverviewView);
 
     await tick();
@@ -164,5 +164,54 @@ describe('OverviewView', () => {
     const pre = document.querySelector('pre.code-block');
     expect(pre?.textContent?.trim().length).toBeGreaterThan(0);
   });
+
+  test('P2-1: 运行在旧端口期间保存新端口尚未重启时，Base URL 与测试请求均使用当前监听端口并提示待重启目标', async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_health') {
+        if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        throw new Error('connection refused');
+      }
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_rate_limit') {
+        return { server: { protocols: ['OpenAI Chat'], maxBodyMb: 16 } };
+      }
+      if (cmd === 'proxy_test_chat') {
+        return {
+          success: true,
+          model: 'glm-5.3-flash',
+          response: 'ok',
+          latency_ms: 42,
+          ttft_ms: 10,
+          protocol: 'chat',
+        };
+      }
+      return null;
+    });
+
+    settings.cfg.port = 8787;
+    await app.checkHealth();
+    // 修改目标端口为 9123（尚未重启）
+    settings.cfg.port = 9123;
+
+    render(OverviewView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_rate_limit', { port: 8787 });
+    expect(screen.getByText('http://127.0.0.1:8787/v1')).toBeInTheDocument();
+    expect(screen.getByText(/重启后生效.*9123/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: /测试连通性/ }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_test_chat', {
+      port: 8787,
+      model: 'glm-5.3-flash',
+      protocol: 'chat',
+    });
+  });
 });
+
 

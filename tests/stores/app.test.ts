@@ -299,10 +299,50 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canStart).toBe(true);
   });
 
-  test('startProxy 遇到旧端口 already-running 时同步 activePort，避免健康检查切到新端口后误判离线', async () => {
+  test('startProxy 遇到旧端口 already-running（Rust 返回请求端口）时不得覆盖已知 activePort，且 WebView 重建可恢复旧端口', async () => {
+    settings.cfg.port = 8787;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      // 模拟真实 Rust proxy_start：即使旧进程仍在 8787 运行，也会按传入参数返回 already-running(port <请求端口>)
+      if (cmd === 'proxy_start') return `already-running(port ${args?.port ?? 8787})`;
+      if (cmd === 'proxy_restart') return `already-running(port ${args?.port ?? 8787})`;
+      if (cmd === 'proxy_health') {
+        if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        throw new Error('connection refused');
+      }
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG, port: 9123 };
+      if (cmd === 'claim_initial_startup') return false;
+      if (cmd === 'app_update_resume') return null;
+      return {};
+    });
+
+    // 先在 8787 确认在线（并记住 activePort=8787）
+    await app.checkHealth();
+    expect(app.activePort).toBe(8787);
+
+    // 改配置端口为 9123，restartProxy 若因 stop 失败返回 already-running(port 9123)，绝不能用请求端口 9123 覆盖 8787
+    settings.cfg.port = 9123;
+    await app.restartProxy();
+    expect(app.activePort).toBe(8787);
+    expect(await app.checkHealth()).toBe(true);
+    expect(app.running).toBe(true);
+
+    // 若 HideToTray 销毁并重建 WebView：内存状态丢失但 localStorage 留存 8787，boot 后仍能从 9123 回落找回 8787
+    app.resetForTest();
+    settings.cfg.port = 9123;
+    localStorage.setItem('workbuddy2api.active_port', '8787');
+    await app.boot();
+    expect(app.running).toBe(true);
+    expect(app.activePort).toBe(8787);
+    expect(app.canStop).toBe(true);
+    expect(app.canRestart).toBe(true);
+  });
+
+  test('startProxy 在冷态遇到 already-running(port 9123) 且无内存 activePort 时，依据持久化端口仍能恢复', async () => {
+    localStorage.setItem('workbuddy2api.active_port', '8787');
     settings.cfg.port = 9123;
     mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
-      if (cmd === 'proxy_start') return 'already-running(port 8787)';
+      if (cmd === 'proxy_start') return `already-running(port ${args?.port ?? 9123})`;
       if (cmd === 'proxy_health') {
         if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
         throw new Error('connection refused');
