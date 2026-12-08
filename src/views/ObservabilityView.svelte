@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { copyToClipboard, invokeTauri } from '../lib/api/tauri';
   import type {
     SnapshotItem,
@@ -59,8 +59,18 @@
   let selectedSnapId = $state<string | null>(null);
   let replayRunning = $state(false);
   let replayResult = $state<SnapshotReplayResponse | null>(null);
+  let replayResultSnapId = $state<string | null>(null);
   const snapshotsSeq = createSeq();
   const replaySeq = createSeq();
+
+  function selectSnapshot(id: string) {
+    if (selectedSnapId === id) return;
+    selectedSnapId = id;
+    replaySeq.invalidate();
+    replayRunning = false;
+    replayResult = null;
+    replayResultSnapId = null;
+  }
 
   const clippedBuckets = $derived<UsageBucket[]>(
     cachedSummary ? clipHourlyByRange(cachedSummary.hourly ?? [], range).slice(-48) : []
@@ -230,10 +240,26 @@
     try {
       const res = await invokeTauri<SnapshotsListResponse>('snapshots_list', { limit: 100 });
       if (!snapshotsSeq.isCurrent(seq)) return;
+      const prevSelectedId = selectedSnapId;
       snapshots = Array.isArray(res?.snapshots) ? res.snapshots : [];
       snapshotsTotal = typeof res?.total === 'number' ? res.total : snapshots.length;
-      if (snapshots.length > 0 && !snapshots.some((s) => s.id === selectedSnapId)) {
-        selectedSnapId = snapshots[0].id;
+      if (snapshots.length === 0) {
+        if (prevSelectedId !== null) {
+          selectedSnapId = null;
+          replaySeq.invalidate();
+          replayRunning = false;
+          replayResult = null;
+          replayResultSnapId = null;
+        }
+      } else if (!snapshots.some((s) => s.id === selectedSnapId)) {
+        const nextId = snapshots[0].id;
+        selectedSnapId = nextId;
+        if (prevSelectedId !== nextId) {
+          replaySeq.invalidate();
+          replayRunning = false;
+          replayResult = null;
+          replayResultSnapId = null;
+        }
       }
       if (manual) {
         toast.push('快照列表已刷新', 'success');
@@ -266,6 +292,7 @@
       snapshotsTotal = 0;
       selectedSnapId = null;
       replayResult = null;
+      replayResultSnapId = null;
       toast.push('已清空请求快照', 'info');
     } catch (err) {
       toast.push(`清空快照失败: ${String(err)}`, 'error');
@@ -273,27 +300,30 @@
   }
 
   async function replaySelectedSnapshot() {
-    if (!selectedSnap || replayRunning) return;
+    const targetSnap = selectedSnap;
+    if (!targetSnap || replayRunning) return;
     const ok = await confirm.ask({
       title: '重放请求快照',
-      message: `将向本机 :${settings.cfg.port || 8787} ${selectedSnap.endpoint} 重放该请求（可能产生实际额度消耗）。继续吗？`,
+      message: `将向本机 :${app.effectivePort} ${targetSnap.endpoint} 重放该请求（可能产生实际额度消耗）。继续吗？`,
     });
-    if (!ok) return;
+    if (!ok || selectedSnap?.id !== targetSnap.id) return;
 
     const seq = replaySeq.next();
     replayRunning = true;
     replayResult = null;
+    replayResultSnapId = null;
     try {
       const res = await invokeTauri<SnapshotReplayResponse>('snapshot_replay', {
-        id: selectedSnap.id,
-        port: settings.cfg.port || 8787,
+        id: targetSnap.id,
+        port: app.effectivePort,
         apiKey: settings.cfg.api_key.trim() || null,
       });
-      if (!replaySeq.isCurrent(seq)) return;
+      if (!replaySeq.isCurrent(seq) || selectedSnap?.id !== targetSnap.id) return;
       replayResult = res;
+      replayResultSnapId = targetSnap.id;
       toast.push(`重放完成：HTTP ${res.status} (${res.latency_ms}ms)`, 'success');
     } catch (err) {
-      if (replaySeq.isCurrent(seq)) {
+      if (replaySeq.isCurrent(seq) && selectedSnap?.id === targetSnap.id) {
         toast.push(`重放失败: ${String(err)}`, 'error');
       }
     } finally {
@@ -305,7 +335,7 @@
 
   async function copyReplayCurl() {
     if (!selectedSnap) return;
-    const port = settings.cfg.port || 8787;
+    const port = app.effectivePort;
     const bodyStr = JSON.stringify(selectedSnap.req ?? {});
     const curl = [
       `curl -X POST "http://127.0.0.1:${port}${selectedSnap.endpoint}" \\`,
@@ -350,7 +380,7 @@
 
   $effect(() => {
     const sub = app.observabilitySub;
-    syncActiveSubView(sub);
+    untrack(() => syncActiveSubView(sub));
     return () => {
       clearTimers();
     };
@@ -445,9 +475,11 @@
         <span class="kpi-sub">输入 + 输出</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">平均延迟 & TPS</span>
+        <span class="kpi-label">平均延迟 & TPS{range !== 'all' ? '（全量）' : ''}</span>
         <span class="kpi-value">{Math.round(summaryKpi.avgLatency)}ms</span>
-        <span class="kpi-sub">{summaryKpi.tps ? `${summaryKpi.tps.toFixed(1)} tok/s` : 'TPS —'}</span>
+        <span class="kpi-sub">
+          {summaryKpi.tps ? `${summaryKpi.tps.toFixed(1)} tok/s` : 'TPS —'}{range !== 'all' ? ' · 全量均值' : ''}
+        </span>
       </div>
     </div>
 
@@ -659,10 +691,7 @@
             type="button"
             class="snapshot-item"
             class:active={selectedSnap?.id === snap.id}
-            onclick={() => {
-              selectedSnapId = snap.id;
-              replayResult = null;
-            }}
+            onclick={() => selectSnapshot(snap.id)}
           >
             <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
               <span class="mono" style="font-size: 11.5px;">{snap.endpoint}</span>
@@ -709,7 +738,7 @@
             </div>
           </div>
 
-          {#if replayResult}
+          {#if replayResult && replayResultSnapId === selectedSnap?.id}
             <div class="badge badge-accent mono">
               重放结果：HTTP {replayResult.status} · {replayResult.latency_ms}ms
               {replayResult.excerpt ? ` · ${replayResult.excerpt}` : ''}

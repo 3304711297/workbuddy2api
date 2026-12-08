@@ -28,6 +28,7 @@
   let loading = $state(false);
   let usageSummary = $state<AccountUsageSummary | null>(null);
   let rateLimit = $state<RateLimitPayload | null>(null);
+  let rateLimitError = $state<string | null>(null);
 
   let checkinPending = $state(false);
   let checkedInToday = $state(false);
@@ -94,15 +95,15 @@
       });
       if (!checkinSeq.isCurrent(seq) || !app.running) return;
       if (res?.ok && res.data) {
-        if (res.data.today_checked_in) checkedInToday = true;
-        if (res.data.active === false) checkinEventEnded = true;
+        checkedInToday = Boolean(res.data.today_checked_in);
+        checkinEventEnded = res.data.active === false;
       }
     } catch {
       // 忽略老版本内核无签到状态端点的情形
     }
   }
 
-  async function loadAll() {
+  async function loadAll(refreshCheckin = true) {
     const seq = loadSeq.next();
     const rlToken = rlSeq.next();
     loading = true;
@@ -130,9 +131,13 @@
 
       if (rlRes.status === 'fulfilled' && rlSeq.isCurrent(rlToken)) {
         rateLimit = rlRes.value ?? null;
+        rateLimitError = null;
+      } else if (rlRes.status === 'rejected' && rlSeq.isCurrent(rlToken)) {
+        rateLimit = null;
+        rateLimitError = app.running ? String(rlRes.reason) : null;
       }
 
-      if (loadSeq.isCurrent(seq) && app.running) {
+      if (refreshCheckin && loadSeq.isCurrent(seq) && app.running) {
         void refreshCheckinStatus();
       }
     } finally {
@@ -145,19 +150,23 @@
   async function claimDailyCheckin() {
     if (checkinDisabled) return;
     checkinPending = true;
+    checkinSeq.invalidate();
     try {
       const res = await invokeTauri<CheckinClaimResult>('proxy_checkin_claim', {
         port: settings.cfg.port || 8787,
       });
       if (res?.ok) {
+        checkinSeq.invalidate();
         checkedInToday = true;
         const streak = res.streak_days ? `（连续 ${res.streak_days} 天）` : '';
         toast.push(`签到成功：+${res.credit ?? 0} 积分${streak}`, 'success');
-        void loadAll();
+        void loadAll(false);
       } else if (res?.status === 'already_claimed') {
+        checkinSeq.invalidate();
         checkedInToday = true;
         toast.push('今日已完成签到', 'info');
       } else if (res?.status === 'event_ended') {
+        checkinSeq.invalidate();
         checkinEventEnded = true;
         toast.push('签到活动已结束', 'warning');
       } else {
@@ -291,7 +300,9 @@
         rlSeq.invalidate();
         checkinSeq.invalidate();
         checkedInToday = false;
+        checkinEventEnded = false;
         rateLimit = null;
+        rateLimitError = null;
       }
     });
   });
@@ -428,6 +439,12 @@
             <span class="badge badge-ok">夜间免费生效中（指定模型）</span>
           {/if}
         </div>
+
+        {#if app.running && rateLimitError}
+          <div class="badge badge-danger" style="white-space: normal;">
+            流控信息读取失败：{rateLimitError}
+          </div>
+        {/if}
 
         {#if rateLimit?.rotation}
           <div class="toolbar-group">

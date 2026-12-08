@@ -731,6 +731,7 @@ if ($GuiPid -gt 0) {
 
 $previousSha = $null
 $stashed = $false
+$allowRollbackReset = $false
 $proc = $null   # 本次拉起的新版 GUI 进程；catch 分支按此 PID 精确终止
 
 try {
@@ -757,6 +758,7 @@ try {
         if ($stashCode -eq 0) { $stashed = $true }
         else { Throw-Failure 'stash-failed' '工作树有未提交改动且 stash 失败，为避免丢失改动已中止更新' }
     }
+    $allowRollbackReset = $true
 
     # ── 3. 快进到远端分支 ───────────────────────────────────────────────────
     # --ff-only：本地领先或已分叉时直接失败，绝不产生合并提交或覆盖用户提交
@@ -979,7 +981,7 @@ catch {
     $rollbackStashRestored = $true
     $rollbackRebuildOk = $false
 
-    if ($previousSha) {
+    if ($previousSha -and $allowRollbackReset -and $kind -ne 'stash-failed') {
         Write-State -Phase 'rolling-back' -Message '更新失败，正在回滚到更新前的版本'
         try {
             Push-Location $InstallRoot
@@ -1058,7 +1060,9 @@ catch {
     } elseif ($rollbackSourceRestored) {
         '源码已回滚，但旧版产物重新构建失败，请手动编译或检查工作区。'
     } else {
-        if ($stashed) {
+        if ($kind -eq 'stash-failed') {
+            '更新在保存工作区改动前中止，未执行回滚，未提交改动保留在原工作区中。'
+        } elseif ($stashed) {
             '未能回滚源码，已放弃恢复 stash 以免污染现场。未提交改动仍安全保存在 git stash 中，请手动检查工作区。'
         } else {
             '未能回滚，请手动检查工作区。'
@@ -1087,8 +1091,13 @@ catch {
     # 正确写法：管道结果先加括号成表达式，再用 -join 拼接。
     $failureDetail = (@($message, $hint, $rollbackSummary, "详细日志：$LogPath") | Where-Object { $_ }) -join "`n"
 
-    Write-State -Phase 'failed' -Message $failureTitle -FailureKind $kind `
-        -Detail $failureDetail
+    if ($rolledBack) {
+        Write-State -Phase 'rolled-back' -Message $failureTitle -FailureKind $kind `
+            -Detail $failureDetail
+    } else {
+        Write-State -Phase 'failed' -Message $failureTitle -FailureKind $kind `
+            -Detail $failureDetail
+    }
 
     # 外部 ui.html 呈现终端状态并等待用户操作，绝不弹 MessageBox
     Publish-UiTerminal -Status $failureStatus -Message $failureTitle -Detail $failureDetail

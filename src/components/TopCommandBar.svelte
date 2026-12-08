@@ -17,7 +17,10 @@
     <span class="status-pill" class:online={app.running}>
       <span class="status-dot" aria-hidden="true"></span>
       <span>{app.running ? '运行中' : '已停止'}</span>
-      <span class="mono">:{settings.cfg.port}</span>
+      <span class="mono">:{app.effectivePort}</span>
+      {#if app.portPendingRestart}
+        <span class="mono" title="已保存新端口配置，需重启内核后生效">→:{settings.cfg.port} 待重启</span>
+      {/if}
     </span>
     <div class="cmd-meta">
       <span class="badge">{app.runtimeModeLabel}</span>

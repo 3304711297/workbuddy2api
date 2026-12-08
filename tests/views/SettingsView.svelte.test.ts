@@ -150,4 +150,70 @@ describe('SettingsView', () => {
     await tick();
     expect((document.getElementById('input-port') as HTMLInputElement).value).toBe('9333');
   });
+
+  test('P2-3: save_app_settings 在途期间继续编辑草稿，迟到的旧保存完成绝不覆盖新输入', async () => {
+    let resolveSave!: (v: string) => void;
+    let savedPayload: Record<string, unknown> = {};
+    mockInvoke.mockImplementation(async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'save_app_settings') {
+        savedPayload = args?.settings ?? {};
+        return new Promise<string>((r) => {
+          resolveSave = r;
+        });
+      }
+      return null;
+    });
+
+    render(SettingsView);
+    await tick();
+
+    // 切到安全页，输入 key-v1 并点「保存密钥」，此时 save_app_settings 在途挂起
+    await fireEvent.click(screen.getByRole('tab', { name: '安全与鉴权' }));
+    await tick();
+    const apiKeyInput = document.getElementById('input-api-key') as HTMLInputElement;
+    await fireEvent.input(apiKeyInput, { target: { value: 'key-v1' } });
+    await fireEvent.click(screen.getByRole('button', { name: '保存密钥' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(savedPayload.api_key).toBe('key-v1');
+
+    // 在途期间用户又继续把密钥改成了 key-v2
+    await fireEvent.input(apiKeyInput, { target: { value: 'key-v2-newer' } });
+
+    // 旧 save('key-v1') 迟到完成：绝不得将输入框回写为 'key-v1' 或清掉 dirty
+    resolveSave('ok');
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(apiKeyInput.value).toBe('key-v2-newer');
+  });
+
+  test('P2-5: 设置导航标签支持方向键与 Home/End 漫游切换与焦点同步', async () => {
+    render(SettingsView);
+    await tick();
+
+    const tabNetwork = screen.getByRole('tab', { name: '网络与端点' });
+    const tabSecurity = screen.getByRole('tab', { name: '安全与鉴权' });
+    const tabLogging = screen.getByRole('tab', { name: '日志与运行时' });
+
+    expect(tabNetwork).toHaveAttribute('tabindex', '0');
+    expect(tabSecurity).toHaveAttribute('tabindex', '-1');
+
+    tabNetwork.focus();
+    await fireEvent.keyDown(tabNetwork, { key: 'ArrowDown' });
+    await tick();
+    expect(tabSecurity).toHaveAttribute('aria-selected', 'true');
+    expect(tabSecurity).toHaveAttribute('tabindex', '0');
+    expect(document.activeElement).toBe(tabSecurity);
+
+    await fireEvent.keyDown(tabSecurity, { key: 'End' });
+    await tick();
+    expect(tabLogging).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(tabLogging);
+  });
 });
+
+

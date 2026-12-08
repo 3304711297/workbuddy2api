@@ -502,6 +502,21 @@ pub(crate) fn spawn_tray_proxy_action<F>(
         });
 }
 
+fn run_tray_restart_sequence<FStop, FSleep, FStart>(
+    stop_fn: FStop,
+    sleep_fn: FSleep,
+    start_fn: FStart,
+) -> Result<String, String>
+where
+    FStop: FnOnce() -> Result<String, String>,
+    FSleep: FnOnce(),
+    FStart: FnOnce() -> Result<String, String>,
+{
+    stop_fn()?;
+    sleep_fn();
+    start_fn()
+}
+
 pub fn update_tray_status<R: tauri::Runtime>(
     proxy_handle: &ProxyHandle,
     status_item: &MenuItem<R>,
@@ -636,17 +651,24 @@ pub fn run_app() {
                                     if let Some(handle) = app_handle.try_state::<ProxyHandle>() {
                                         // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
                                         let cfg = load_app_config();
-                                        let _ = commands::proxy_stop(
-                                            handle.clone(),
-                                            app_handle.clone(),
-                                        );
-                                        std::thread::sleep(std::time::Duration::from_millis(350));
-                                        let _ = commands::proxy_start(
-                                            handle.clone(),
-                                            app_handle.clone(),
-                                            Some(cfg.port),
-                                            Some(cfg.desensitize),
-                                        );
+                                        let stop_handle = handle.clone();
+                                        let stop_app = app_handle.clone();
+                                        let start_handle = handle.clone();
+                                        let start_app = app_handle.clone();
+                                        if let Err(err) = run_tray_restart_sequence(
+                                            || commands::proxy_stop(stop_handle, stop_app),
+                                            || std::thread::sleep(std::time::Duration::from_millis(350)),
+                                            || {
+                                                commands::proxy_start(
+                                                    start_handle,
+                                                    start_app,
+                                                    Some(cfg.port),
+                                                    Some(cfg.desensitize),
+                                                )
+                                            },
+                                        ) {
+                                            eprintln!("[tray-restart-core] restart aborted: {err}");
+                                        }
                                         update_tray_status(&handle, &status_item, &toggle_item);
                                     }
                                 },
@@ -1249,5 +1271,40 @@ mod window_resize_tests {
             memory_port, final_disk_port,
             "并发写盘后内存必须与磁盘最后落盘记录严格一致"
         );
+    }
+
+    #[test]
+    fn tray_restart_aborts_before_start_if_stop_fails() {
+        let mut slept = false;
+        let mut started = false;
+        let res = run_tray_restart_sequence(
+            || Err("stop failed".to_string()),
+            || slept = true,
+            || {
+                started = true;
+                Ok("started(port 8787)".to_string())
+            },
+        );
+        assert!(res.is_err());
+        assert!(!slept, "proxy_stop 失败时不应继续休眠并执行后续启动");
+        assert!(!started, "proxy_stop 失败时绝不能继续调用 proxy_start");
+    }
+
+    #[test]
+    fn tray_restart_runs_stop_sleep_start_when_stop_succeeds() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let res = run_tray_restart_sequence(
+            || {
+                order.borrow_mut().push("stop");
+                Ok("stopped".to_string())
+            },
+            || order.borrow_mut().push("sleep"),
+            || {
+                order.borrow_mut().push("start");
+                Ok("started(port 8787)".to_string())
+            },
+        );
+        assert_eq!(res.unwrap(), "started(port 8787)");
+        assert_eq!(*order.borrow(), vec!["stop", "sleep", "start"]);
     }
 }

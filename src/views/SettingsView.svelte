@@ -26,6 +26,10 @@
   let apiKeyDirty = false;
   let snapshotsKeepDirty = false;
 
+  let portRev = 0;
+  let apiKeyRev = 0;
+  let snapshotsKeepRev = 0;
+
   $effect(() => {
     const next = settings.cfg.port;
     if (next !== lastSyncedPort) {
@@ -51,6 +55,8 @@
   });
 
   async function commitPort(e?: Event) {
+    const rev = portRev;
+    const inputEl = e?.currentTarget instanceof HTMLInputElement ? e.currentTarget : null;
     const rawStr = String(portDraft ?? '').trim();
     const val = rawStr ? Number(rawStr) : NaN;
     if (!Number.isInteger(val) || val < 1024 || val > 65535) {
@@ -58,28 +64,33 @@
       portDraft = settings.cfg.port;
       lastSyncedPort = settings.cfg.port;
       portDirty = false;
-      if (e?.currentTarget instanceof HTMLInputElement) {
-        e.currentTarget.value = String(settings.cfg.port);
+      portRev += 1;
+      if (inputEl) {
+        inputEl.value = String(settings.cfg.port);
       }
       return;
     }
     if (val === settings.cfg.port) {
-      portDirty = false;
+      if (portRev === rev) {
+        portDirty = false;
+      }
       lastSyncedPort = val;
       return;
     }
     settings.markPortTouched();
     const ok = await settings.persist({ port: val });
     if (ok) {
-      portDirty = false;
       lastSyncedPort = val;
+      if (portRev === rev) {
+        portDirty = false;
+      }
       toast.push(`监听端口已保存为 ${val}（重启反代服务后生效）`, 'success');
-    } else {
+    } else if (portRev === rev) {
       portDraft = settings.cfg.port;
       lastSyncedPort = settings.cfg.port;
       portDirty = false;
-      if (e?.currentTarget instanceof HTMLInputElement) {
-        e.currentTarget.value = String(settings.cfg.port);
+      if (inputEl) {
+        inputEl.value = String(settings.cfg.port);
       }
     }
   }
@@ -110,6 +121,7 @@
   }
 
   async function saveApiKey() {
+    const rev = apiKeyRev;
     const trimmed = apiKeyDraft.trim();
     const patch =
       !trimmed && settings.cfg.listen_host === '0.0.0.0'
@@ -117,9 +129,11 @@
         : { api_key: trimmed };
     const ok = await settings.persist(patch);
     if (ok) {
-      apiKeyDirty = false;
       lastSyncedApiKey = trimmed;
-      apiKeyDraft = trimmed;
+      if (apiKeyRev === rev) {
+        apiKeyDirty = false;
+        apiKeyDraft = trimmed;
+      }
       toast.push(trimmed ? '客户端 API Key 已保存' : 'API Key 已清空', 'success');
     }
   }
@@ -128,12 +142,15 @@
     const key = settings.generateApiKey();
     apiKeyDraft = key;
     apiKeyDirty = true;
+    const rev = (apiKeyRev += 1);
     const ok = await settings.persist({ api_key: key });
     if (ok) {
-      apiKeyDirty = false;
       lastSyncedApiKey = key;
+      if (apiKeyRev === rev) {
+        apiKeyDirty = false;
+      }
       toast.push('已通过加密随机数生成并保存 32 位 API Key', 'success');
-    } else {
+    } else if (apiKeyRev === rev) {
       apiKeyDirty = false;
       lastSyncedApiKey = settings.cfg.api_key;
       apiKeyDraft = settings.cfg.api_key;
@@ -143,19 +160,22 @@
   async function clearApiKey() {
     apiKeyDraft = '';
     apiKeyDirty = true;
+    const rev = (apiKeyRev += 1);
     const patch =
       settings.cfg.listen_host === '0.0.0.0'
         ? { api_key: '', listen_host: '127.0.0.1' }
         : { api_key: '' };
     const ok = await settings.persist(patch);
     if (ok) {
-      apiKeyDirty = false;
       lastSyncedApiKey = '';
+      if (apiKeyRev === rev) {
+        apiKeyDirty = false;
+      }
       toast.push(
         patch.listen_host ? '已清空 API Key 并自动关闭 0.0.0.0 全网卡监听' : '已清空 API Key',
         'info'
       );
-    } else {
+    } else if (apiKeyRev === rev) {
       apiKeyDirty = false;
       lastSyncedApiKey = settings.cfg.api_key;
       apiKeyDraft = settings.cfg.api_key;
@@ -209,6 +229,8 @@
   }
 
   async function commitSnapshotsKeep(e?: Event) {
+    const rev = snapshotsKeepRev;
+    const inputEl = e?.currentTarget instanceof HTMLInputElement ? e.currentTarget : null;
     const rawStr = String(snapshotsKeepDraft ?? '').trim();
     const val = rawStr ? Number(rawStr) : NaN;
     if (!Number.isInteger(val) || val < 10 || val > 2000) {
@@ -216,27 +238,32 @@
       snapshotsKeepDraft = settings.cfg.snapshots_keep;
       lastSyncedSnapshotsKeep = settings.cfg.snapshots_keep;
       snapshotsKeepDirty = false;
-      if (e?.currentTarget instanceof HTMLInputElement) {
-        e.currentTarget.value = String(settings.cfg.snapshots_keep);
+      snapshotsKeepRev += 1;
+      if (inputEl) {
+        inputEl.value = String(settings.cfg.snapshots_keep);
       }
       return;
     }
     if (val === settings.cfg.snapshots_keep) {
-      snapshotsKeepDirty = false;
+      if (snapshotsKeepRev === rev) {
+        snapshotsKeepDirty = false;
+      }
       lastSyncedSnapshotsKeep = val;
       return;
     }
     const ok = await settings.persist({ snapshots_keep: val });
     if (ok) {
-      snapshotsKeepDirty = false;
       lastSyncedSnapshotsKeep = val;
+      if (snapshotsKeepRev === rev) {
+        snapshotsKeepDirty = false;
+      }
       toast.push(`快照保留上限已保存为 ${val}`, 'success');
-    } else {
+    } else if (snapshotsKeepRev === rev) {
       snapshotsKeepDraft = settings.cfg.snapshots_keep;
       lastSyncedSnapshotsKeep = settings.cfg.snapshots_keep;
       snapshotsKeepDirty = false;
-      if (e?.currentTarget instanceof HTMLInputElement) {
-        e.currentTarget.value = String(settings.cfg.snapshots_keep);
+      if (inputEl) {
+        inputEl.value = String(settings.cfg.snapshots_keep);
       }
     }
   }
@@ -254,11 +281,30 @@
       toast.push(`打开目录失败: ${String(err)}`, 'error');
     }
   }
+  function handleSettingsTabKeydown(e: KeyboardEvent, idx: number) {
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % SETTINGS_TABS.length;
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = SETTINGS_TABS.length - 1;
+    }
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const nextTab = SETTINGS_TABS[nextIdx];
+    app.setWorkspace('settings', nextTab.id);
+    if (typeof document !== 'undefined') {
+      document.getElementById(`settings-tab-${nextTab.id}`)?.focus();
+    }
+  }
 </script>
 
 <div class="settings-layout">
   <div class="settings-anchors" role="tablist" aria-label="设置分组导航" aria-orientation="vertical">
-    {#each SETTINGS_TABS as tab}
+    {#each SETTINGS_TABS as tab, idx}
       <button
         type="button"
         role="tab"
@@ -266,8 +312,10 @@
         class="settings-anchor-btn"
         class:active={app.settingsSub === tab.id}
         aria-selected={app.settingsSub === tab.id}
+        tabindex={app.settingsSub === tab.id ? 0 : -1}
         aria-controls="settings-tabpanel"
         onclick={() => app.setWorkspace('settings', tab.id)}
+        onkeydown={(e) => handleSettingsTabKeydown(e, idx)}
       >
         {tab.label}
       </button>
@@ -302,6 +350,7 @@
           bind:value={portDraft}
           oninput={() => {
             portDirty = true;
+            portRev += 1;
           }}
           onchange={(e) => void commitPort(e)}
         />
@@ -368,6 +417,7 @@
             bind:value={apiKeyDraft}
             oninput={() => {
               apiKeyDirty = true;
+              apiKeyRev += 1;
             }}
           />
           <button type="button" class="btn btn-primary btn-sm" onclick={() => void saveApiKey()}>
@@ -553,6 +603,7 @@
           bind:value={snapshotsKeepDraft}
           oninput={() => {
             snapshotsKeepDirty = true;
+            snapshotsKeepRev += 1;
           }}
           onchange={(e) => void commitSnapshotsKeep(e)}
         />

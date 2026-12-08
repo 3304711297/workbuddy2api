@@ -23,6 +23,7 @@ let settingsSub = $state<SettingsSub>('network');
 let oauthDrawerOpen = $state(false);
 
 let running = $state(false);
+let activePort = $state<number | null>(null);
 let lifecyclePending = $state(false);
 let awaitingPostActionHealth = $state(false);
 let activeAccountName = $state('');
@@ -112,42 +113,67 @@ async function refreshActiveAccountName(): Promise<void> {
   }
 }
 
+function parseHealthyStatus(res: { status?: string } | null | undefined): boolean {
+  return Boolean(res) && (!res?.status || res.status === 'ok');
+}
+
+function applyHealthyResult(
+  res: { mode?: string; runtime_mode?: string },
+  listeningPort: number
+): true {
+  awaitingPostActionHealth = false;
+  activePort = listeningPort;
+  setRunningState(true);
+  runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
+  lastHealthTime = formatNowTime();
+  void refreshActiveAccountName();
+  return true;
+}
+
 async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolean> {
   const seq = healthSeq.next();
-  const port = settings.cfg.port || 8787;
+  const configuredPort = settings.cfg.port || 8787;
   try {
     const res = await invokeTauri<{
       status?: string;
       mode?: string;
       runtime_mode?: string;
-    }>('proxy_health', { port });
+    }>('proxy_health', { port: configuredPort });
     if (!healthSeq.isCurrent(seq)) return running;
 
-    const isOk = Boolean(res) && (!res.status || res.status === 'ok');
-    if (isOk) {
-      awaitingPostActionHealth = false;
-      setRunningState(true);
-      runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
-      lastHealthTime = formatNowTime();
-      void refreshActiveAccountName();
-      return true;
+    if (parseHealthyStatus(res)) {
+      return applyHealthyResult(res, configuredPort);
     }
-
-    if (!preserveAwaitingOnFailure) {
-      awaitingPostActionHealth = false;
-    }
-    setRunningState(false);
-    runtimeModeLabel = '—';
-    return false;
   } catch {
     if (!healthSeq.isCurrent(seq)) return running;
-    if (!preserveAwaitingOnFailure) {
-      awaitingPostActionHealth = false;
-    }
-    setRunningState(false);
-    runtimeModeLabel = '—';
-    return false;
   }
+
+  // 配置端口未就绪时，回查此前已确认在线的运行端口，避免改端口未重启期间误判离线而锁死停止/重启按钮
+  const fallbackPort = activePort;
+  if (fallbackPort !== null && fallbackPort !== configuredPort) {
+    try {
+      const fallbackRes = await invokeTauri<{
+        status?: string;
+        mode?: string;
+        runtime_mode?: string;
+      }>('proxy_health', { port: fallbackPort });
+      if (!healthSeq.isCurrent(seq)) return running;
+
+      if (parseHealthyStatus(fallbackRes)) {
+        return applyHealthyResult(fallbackRes, fallbackPort);
+      }
+    } catch {
+      if (!healthSeq.isCurrent(seq)) return running;
+    }
+  }
+
+  if (!preserveAwaitingOnFailure) {
+    awaitingPostActionHealth = false;
+  }
+  activePort = null;
+  setRunningState(false);
+  runtimeModeLabel = '—';
+  return false;
 }
 
 function schedulePostActionHealth(delayMs: number, retriesLeft: number): void {
@@ -226,6 +252,18 @@ export const app = {
 
   get canRestart(): boolean {
     return running && !lifecyclePending;
+  },
+
+  get activePort(): number | null {
+    return activePort;
+  },
+
+  get effectivePort(): number {
+    return activePort ?? (settings.cfg.port || 8787);
+  },
+
+  get portPendingRestart(): boolean {
+    return running && activePort !== null && activePort !== (settings.cfg.port || 8787);
   },
 
   onServiceStatusChange(fn: (nextRunning: boolean) => void): () => void {
@@ -329,11 +367,25 @@ export const app = {
         desensitize: settings.cfg.desensitize,
       });
       lifecyclePending = false;
-      const alreadyRunning = String(msg ?? '').includes('already-running');
-      toast.push(
-        alreadyRunning ? '反代服务已在运行' : `反代服务已启动 (:${settings.cfg.port})`,
-        alreadyRunning ? 'info' : 'success'
-      );
+      const raw = String(msg ?? '');
+      const alreadyRunning = raw.includes('already-running');
+      const portMatch = raw.match(/(?:already-running|started)\(port\s+(\d+)\)/);
+      const reportedPort = portMatch ? Number(portMatch[1]) : null;
+      if (reportedPort !== null && Number.isFinite(reportedPort)) {
+        activePort = reportedPort;
+      }
+      const configuredPort = settings.cfg.port || 8787;
+      if (alreadyRunning && reportedPort !== null && reportedPort !== configuredPort) {
+        toast.push(
+          `反代服务仍在旧端口 :${reportedPort} 运行，请点击「重启」或「停止」后再切换至 :${configuredPort}`,
+          'info'
+        );
+      } else {
+        toast.push(
+          alreadyRunning ? '反代服务已在运行' : `反代服务已启动 (:${settings.cfg.port})`,
+          alreadyRunning ? 'info' : 'success'
+        );
+      }
       schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
     } catch (err) {
       lifecyclePending = false;
@@ -355,6 +407,7 @@ export const app = {
       healthSeq.invalidate();
       accountNameSeq.invalidate();
       awaitingPostActionHealth = false;
+      activePort = null;
       setRunningState(false);
       runtimeModeLabel = '—';
       toast.push('反代服务已停止', 'info');
@@ -374,10 +427,23 @@ export const app = {
     awaitingPostActionHealth = true;
 
     try {
-      await invokeTauri('proxy_restart', {
+      const msg = await invokeTauri<string>('proxy_restart', {
         port: settings.cfg.port,
         desensitize: settings.cfg.desensitize,
       });
+      const raw = String(msg ?? '');
+      if (raw.includes('already-running')) {
+        const portMatch = raw.match(/already-running\(port\s+(\d+)\)/);
+        if (portMatch) {
+          activePort = Number(portMatch[1]);
+        }
+        lifecyclePending = false;
+        awaitingPostActionHealth = false;
+        postActionGen += 1;
+        toast.push('旧反代进程未能停止，重启未生效（可先点击「停止」后再启动）', 'error');
+        return;
+      }
+      activePort = null;
       lifecyclePending = false;
       toast.push('正在重启反代服务...', 'info');
       schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
@@ -466,6 +532,7 @@ export const app = {
                 clearPostActionTimer();
                 healthSeq.invalidate();
                 awaitingPostActionHealth = false;
+                activePort = null;
                 setRunningState(false);
                 runtimeModeLabel = '—';
               }
@@ -515,6 +582,7 @@ export const app = {
     settingsSub = 'network';
     oauthDrawerOpen = false;
     running = false;
+    activePort = null;
     lifecyclePending = false;
     awaitingPostActionHealth = false;
     activeAccountName = '';

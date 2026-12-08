@@ -12,6 +12,7 @@ vi.mock('../../src/lib/api/tauri', () => ({
 
 import { app } from '../../src/lib/stores/app.svelte.ts';
 import { settings } from '../../src/lib/stores/settings.svelte.ts';
+import { toast } from '../../src/lib/stores/toast.svelte.ts';
 import { updateStore } from '../../src/lib/stores/update.svelte.ts';
 
 describe('app store 生命周期、首次启动门控与并发守卫', () => {
@@ -261,4 +262,84 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.workspace).toBe('accounts');
     expect(app.oauthDrawerOpen).toBe(true);
   });
+
+  test('运行中修改端口保存配置后，健康探测回落到已激活端口并保持停止/重启按钮可用（防控制锁死）', async () => {
+    settings.cfg.port = 8787;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_start') return 'started(port 8787)';
+      if (cmd === 'proxy_health') {
+        // 仅旧端口 8787 在监听，新配置端口 9123 尚未重启生效
+        if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        throw new Error('connection refused');
+      }
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_stop') return 'stopped';
+      return {};
+    });
+
+    const ok = await app.checkHealth();
+    expect(ok).toBe(true);
+    expect(app.running).toBe(true);
+
+    // 用户在设置页将端口改为 9123（尚未重启内核）
+    settings.cfg.port = 9123;
+    const stillAlive = await app.checkHealth();
+    expect(stillAlive).toBe(true);
+    expect(app.running).toBe(true);
+    expect(app.canStop).toBe(true);
+    expect(app.canRestart).toBe(true);
+    expect(app.canStart).toBe(false);
+    expect(app.portPendingRestart).toBe(true);
+    expect(app.activePort).toBe(8787);
+
+    // 手动停止后解除 activePort 并在重探测离线后恢复启动
+    await app.stopProxy();
+    expect(app.running).toBe(false);
+    expect(app.activePort).toBeNull();
+    expect(app.canStart).toBe(true);
+  });
+
+  test('startProxy 遇到旧端口 already-running 时同步 activePort，避免健康检查切到新端口后误判离线', async () => {
+    settings.cfg.port = 9123;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_start') return 'already-running(port 8787)';
+      if (cmd === 'proxy_health') {
+        if (args?.port === 8787) return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        throw new Error('connection refused');
+      }
+      if (cmd === 'accounts_list') return [];
+      return {};
+    });
+
+    await app.startProxy();
+    await vi.advanceTimersByTimeAsync(600);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(app.running).toBe(true);
+    expect(app.activePort).toBe(8787);
+    expect(app.canStop).toBe(true);
+    expect(app.canRestart).toBe(true);
+  });
+
+  test('restartProxy 收到 already-running 时绝不误报「正在重启反代服务...」，应立即收口并报错', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_restart') return 'already-running(port 8787)';
+      return {};
+    });
+
+    await app.checkHealth();
+    expect(app.running).toBe(true);
+    mockInvoke.mockClear();
+
+    await app.restartProxy();
+    // stop 失败导致进程未重启时不得停留在 awaitingPostActionHealth 门控态，也不得触发「正在重启反代服务...」误报
+    expect(app.canRestart).toBe(true);
+    expect(app.canStop).toBe(true);
+    expect(mockInvoke).not.toHaveBeenCalledWith('proxy_health', expect.anything());
+    expect(toast.list.some((t) => t.type === 'error' && t.message.includes('重启未生效'))).toBe(true);
+  });
 });
+

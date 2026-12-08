@@ -126,4 +126,43 @@ describe('OverviewView', () => {
     expect(screen.queryByText('StaleProtocol')).not.toBeInTheDocument();
     expect(screen.queryByText('stale-pong')).not.toBeInTheDocument();
   });
+
+  test('P1-6 & P2-2: proxy_rate_limit 失败显示可操作错误；空文本 2xx 失败连通性测试不渲染空白输出框', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_rate_limit') throw new Error('401 invalid api key');
+      if (cmd === 'proxy_test_chat') {
+        return {
+          success: false,
+          model: 'glm-5.3-flash',
+          response: '',
+          error: null,
+          latency_ms: 88,
+          ttft_ms: null,
+          protocol: 'chat',
+        };
+      }
+      return null;
+    });
+
+    await app.checkHealth();
+    render(OverviewView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.queryByText('正在同步协议列表...')).not.toBeInTheDocument();
+    expect(screen.getByText(/协议同步失败/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: /测试连通性/ }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.getByText('探测失败')).toBeInTheDocument();
+    const pre = document.querySelector('pre.code-block');
+    expect(pre?.textContent?.trim().length).toBeGreaterThan(0);
+  });
 });
+

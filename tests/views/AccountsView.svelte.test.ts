@@ -242,4 +242,68 @@ describe('AccountsView', () => {
     await tick();
     expect(screen.queryByText(/StaleOverwriteProto/)).not.toBeInTheDocument();
   });
+
+  test('P1-5: 切换账号或跨天后刷新签到状态，today_checked_in=false / active=true 必须复位已签到/已结束锁存', async () => {
+    let checkedIn = true;
+    let active = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [{ uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 }];
+      }
+      if (cmd === 'usage_query') return { total: 100, remain: 80, used: 20, packages: [] };
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') {
+        return { ok: true, data: { today_checked_in: checkedIn, active } };
+      }
+      return {};
+    });
+
+    await app.checkHealth();
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const btn = document.getElementById('btn-daily-checkin') as HTMLButtonElement;
+    expect(btn).toBeDisabled();
+    expect(btn.textContent).toContain('今日已签到');
+
+    // 模拟切换活跃账号或跨天后刷新：新账号未签到且活动有效
+    checkedIn = false;
+    active = true;
+    await fireEvent.click(screen.getByRole('button', { name: '刷新全部' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(btn).toBeEnabled();
+    expect(btn.textContent).toContain('每日签到');
+  });
+
+  test('P1-6: 服务在线时 proxy_rate_limit 失败必须展示显式错误态，而非静默吞错显示空白', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [{ uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 }];
+      }
+      if (cmd === 'usage_query') return { total: 100, remain: 80, used: 20, packages: [] };
+      if (cmd === 'proxy_rate_limit') throw new Error('HTTP 401 Unauthorized');
+      if (cmd === 'proxy_checkin_status') return { ok: true, data: { today_checked_in: false, active: true } };
+      return {};
+    });
+
+    await app.checkHealth();
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.getByText(/流控信息读取失败/)).toBeInTheDocument();
+    expect(screen.getByText(/401 Unauthorized/)).toBeInTheDocument();
+  });
 });
+

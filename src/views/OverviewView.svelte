@@ -9,6 +9,7 @@
   import { toast } from '../lib/stores/toast.svelte.ts';
 
   let rateLimit = $state<RateLimitPayload | null>(null);
+  let rateLimitError = $state<string | null>(null);
   let testProtocol = $state<TestProtocol>('chat');
   let testModel = $state('glm-5.3-flash');
   let testRunning = $state(false);
@@ -44,16 +45,27 @@
 
   async function loadRateLimit() {
     const seq = rlSeq.next();
+    rateLimitError = null;
     try {
       const res = await invokeTauri<RateLimitPayload | null>('proxy_rate_limit', { port });
       if (rlSeq.isCurrent(seq)) {
         rateLimit = res ?? null;
+        rateLimitError = null;
       }
-    } catch {
+    } catch (err) {
       if (rlSeq.isCurrent(seq)) {
         rateLimit = null;
+        rateLimitError = app.running ? String(err) : null;
       }
     }
+  }
+
+  function formatTestResultOutput(res: TestChatResult): string {
+    if (res.error) return res.error;
+    if (res.response) return res.response;
+    return res.success
+      ? '（接口返回空文本内容）'
+      : '探测失败：上游未返回文本内容，也未提供详细错误信息（可能返回了空流或被鉴权/风控拦截）';
   }
 
   async function copyText(text: string, label: string) {
@@ -96,6 +108,7 @@
         testSeq.invalidate();
         testRunning = false;
         rateLimit = null;
+        rateLimitError = null;
       }
     });
   });
@@ -140,6 +153,8 @@
             {#each serverProtocols as proto}
               <span class="badge badge-accent">{proto}</span>
             {/each}
+          {:else if app.running && rateLimitError}
+            <span class="badge badge-danger" title={rateLimitError}>协议同步失败：{rateLimitError}</span>
           {:else}
             <span class="card-desc">{app.running ? '正在同步协议列表...' : '启动服务后获取'}</span>
           {/if}
@@ -262,7 +277,7 @@
             <span class="badge mono">总耗时 {testResult.latency_ms}ms</span>
           </div>
         </div>
-        <pre class="code-block" style="margin-top: 8px;">{testResult.error ? testResult.error : testResult.response}</pre>
+        <pre class="code-block" style="margin-top: 8px;">{formatTestResultOutput(testResult)}</pre>
       </div>
     {/if}
   </section>

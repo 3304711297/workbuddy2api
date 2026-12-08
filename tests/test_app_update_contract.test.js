@@ -1438,3 +1438,28 @@ test('Rust 侧 resolve_powershell 优先探测 pwsh7（含绝对路径）并在�
   );
 });
 
+test('stash 失败中止时 catch 绝不能执行 git reset --hard（防未暂存改动被硬重置抹掉）', () => {
+  const catchIdx = handoff.indexOf('\ncatch {');
+  const catchStart = catchIdx >= 0 ? catchIdx : handoff.search(/\r?\ncatch\s*\{/);
+  assert.ok(catchStart > 0, '未找到 catch 块');
+  const catchBody = handoff.slice(catchStart);
+  const resetGuardMatch = catchBody.match(/if\s*\(([^)]+)\)\s*\{[\s\S]{0,400}?Arguments\s+@\('reset',\s*'--hard'/);
+  assert.ok(resetGuardMatch, '未找到 catch 块中的 git reset --hard 守卫条件');
+  const guardExpr = resetGuardMatch[1];
+  assert.ok(
+    guardExpr.includes("stash-failed") || guardExpr.includes('$allowRollbackReset'),
+    `catch 中的回滚条件 '${guardExpr}' 未排除 stash-failed / 未检查安全回滚标志：stash 失败时会误执行 git reset --hard $previousSha，抹掉用户未提交改动`
+  );
+});
+
+test('回滚成功后的终态持久化必须写 rolled-back（不得硬编码 failed 覆盖掉已回滚语义）', () => {
+  const rolledIdx = handoff.indexOf('$failureStatus = if ($rolledBack)');
+  assert.ok(rolledIdx > 0, '未找到 $failureStatus 判定');
+  const tail = handoff.slice(rolledIdx, rolledIdx + 1200);
+  assert.ok(
+    /if\s*\(\s*\$rolledBack\s*\)\s*\{[\s\S]{0,200}?Write-State\s+-Phase\s+'rolled-back'/.test(tail) ||
+      /Write-State\s+-Phase\s+\$failureStatus\b/.test(tail),
+    '回滚成功时 Write-State 仍硬编码 -Phase \'failed\'，未写入 rolled-back 终态（前端与 resume 无法区分已回滚与彻底失败）'
+  );
+});
+

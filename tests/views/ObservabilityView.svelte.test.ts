@@ -285,4 +285,99 @@ describe('ObservabilityView', () => {
     confirmSpy.mockRestore();
     expect(screen.queryByText(/snap-stale/)).not.toBeInTheDocument();
   });
+
+  test('P1-7: 模型过滤输入遵循 350ms 防抖且不触发 $effect 重复拉取 usage_summary / usage_events；P2-1 标注全量延迟', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'usage_summary') {
+        return {
+          today: { requests: 1, ok: 1, failed: 0, input_tokens: 10, output_tokens: 5 },
+          overall: { requests: 1, ok: 1, failed: 0, input_tokens: 10, output_tokens: 5, avg_latency_ms: 150, tps: 25, tps_samples: 1 },
+          hourly: [{ ts: Date.now() - 1000, requests: 1, ok: 1, failed: 0, input_tokens: 10, output_tokens: 5 }],
+        };
+      }
+      if (cmd === 'usage_events') {
+        return { items: [], total: 0, page: 1, page_size: 50, total_pages: 1, analysis: { models: [] } };
+      }
+      return {};
+    });
+
+    app.setWorkspace('observability', 'usage');
+    render(ObservabilityView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 默认 range='24h' 下，延迟 KPI 应明确标识「全量」口径
+    expect(screen.getByText(/平均延迟 & TPS（全量）/)).toBeInTheDocument();
+
+    mockInvoke.mockClear();
+
+    // 在模型过滤框输入字符：350ms 内不应立即发起 usage_events / usage_summary
+    const modelInput = screen.getByLabelText('按模型过滤请求明细');
+    await fireEvent.input(modelInput, { target: { value: 'glm-5' } });
+    await tick();
+    expect(mockInvoke).not.toHaveBeenCalled();
+
+    // 到 350ms 后只发起 1 次 usage_events，绝不顺带重拉 usage_summary
+    await vi.advanceTimersByTimeAsync(350);
+    await Promise.resolve();
+    const callsAfterDebounce = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(callsAfterDebounce).toEqual(['usage_events']);
+
+    // 切换状态过滤：只应发 1 次 usage_events（不能因 $effect 追踪 filterStatus 再多发 1 次）
+    mockInvoke.mockClear();
+    const statusSelect = screen.getByLabelText('筛选请求状态');
+    await fireEvent.change(statusSelect, { target: { value: 'failed' } });
+    await Promise.resolve();
+    await tick();
+    const callsAfterStatus = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(callsAfterStatus).toEqual(['usage_events']);
+  });
+
+  test('P1-4: 重放在途切换选中快照时必须作废陈旧结果并恢复重放按钮，绝不张冠李戴', async () => {
+    let resolveReplay!: (v: unknown) => void;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'snapshots_list') {
+        return {
+          snapshots: [
+            { id: 'snap-1', ts: Date.now(), endpoint: '/v1/chat/completions', model: 'model-a', ok: true, latency_ms: 100, req: {}, resp: {} },
+            { id: 'snap-2', ts: Date.now(), endpoint: '/v1/responses', model: 'model-b', ok: true, latency_ms: 200, req: {}, resp: {} },
+          ],
+          total: 2,
+        };
+      }
+      if (cmd === 'snapshot_replay') {
+        return new Promise((r) => {
+          resolveReplay = r;
+        });
+      }
+      return {};
+    });
+
+    app.setWorkspace('observability', 'debug');
+    render(ObservabilityView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const confirmSpy = vi.spyOn(confirm, 'ask').mockResolvedValue(true);
+    await fireEvent.click(screen.getByRole('button', { name: /基于快照重放/ }));
+    await Promise.resolve();
+    await tick();
+
+    // 重放在途，切换到 snap-2
+    await fireEvent.click(screen.getByRole('button', { name: /\/v1\/responses/ }));
+    await tick();
+    expect(screen.getByRole('button', { name: /基于快照重放/ })).toBeEnabled();
+
+    // 旧 snap-1 的重放结果姗姗来迟：不得显示在 snap-2 详情中
+    resolveReplay({ status: 200, excerpt: 'stale-snap-1-excerpt', latency_ms: 88 });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+    confirmSpy.mockRestore();
+
+    expect(screen.queryByText(/stale-snap-1-excerpt/)).not.toBeInTheDocument();
+  });
 });
+
