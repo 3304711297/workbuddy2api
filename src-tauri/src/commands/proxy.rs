@@ -319,6 +319,7 @@ pub fn proxy_start(
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("启动反代失败: {e}"))?;
+    write_runtime_port_hint(port);
     *guard = Some(crate::ProxyChild { child, port });
 
     // 广播服务状态变更事件
@@ -546,15 +547,73 @@ pub(crate) fn wait_timeout(child: &mut std::process::Child, timeout: std::time::
     child.try_wait().map(|s| s.is_some()).unwrap_or(false)
 }
 
-fn orphan_candidate_ports(explicit: Option<u16>, cfg_port: u16) -> Vec<u16> {
-    let mut ports = Vec::with_capacity(2);
-    if let Some(p) = explicit.filter(|p| *p > 0) {
-        ports.push(p);
+fn runtime_port_hint_path() -> PathBuf {
+    local_app_dir().join("proxy.port")
+}
+
+fn write_runtime_port_hint_to(path: &Path, port: u16) {
+    if port == 0 {
+        return;
     }
-    if cfg_port > 0 && !ports.contains(&cfg_port) {
-        ports.push(cfg_port);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, port.to_string());
+}
+
+fn read_runtime_port_hint_from(path: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let port = raw.trim().parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn clear_runtime_port_hint_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn write_runtime_port_hint(port: u16) {
+    write_runtime_port_hint_to(&runtime_port_hint_path(), port);
+}
+
+fn read_runtime_port_hint() -> Option<u16> {
+    read_runtime_port_hint_from(&runtime_port_hint_path())
+}
+
+fn clear_runtime_port_hint() {
+    clear_runtime_port_hint_at(&runtime_port_hint_path());
+}
+
+fn dedup_candidate_ports(candidates: &[Option<u16>]) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(p) = candidate.filter(|p| *p > 0) {
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
     }
     ports
+}
+
+fn reap_exited_child_and_collect_ports(
+    guard: &mut Option<crate::ProxyChild>,
+    explicit: Option<u16>,
+    hint: Option<u16>,
+    cfg_port: u16,
+) -> Result<(bool, Vec<u16>), String> {
+    let mut had_exited_child = false;
+    let mut exited_port = None;
+    if let Some(entry) = guard.as_mut() {
+        if let Ok(Some(_)) = entry.child.try_wait() {
+            had_exited_child = true;
+            exited_port = Some(entry.port);
+            let _ = guard.take();
+        } else {
+            return Ok((false, Vec::new()));
+        }
+    }
+    let ports = dedup_candidate_ports(&[explicit, exited_port, hint, Some(cfg_port)]);
+    Ok((had_exited_child, ports))
 }
 
 #[tauri::command]
@@ -564,27 +623,25 @@ pub fn proxy_stop(
     port: Option<u16>,
 ) -> Result<String, String> {
     let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
+    let cfg_port = crate::load_app_config().port;
+    let (had_exited_child, candidate_ports) = reap_exited_child_and_collect_ports(
+        &mut guard,
+        port,
+        read_runtime_port_hint(),
+        cfg_port,
+    )?;
 
     if let Some(entry) = guard.as_mut() {
         let child = &mut entry.child;
         let pid = child.id();
 
-        // 1. 检查是否早已自行退出：若已退出，直接回收句柄
-        if let Ok(Some(_)) = child.try_wait() {
-            let _ = guard.take();
-            rotate_proxy_log_if_oversized();
-            use tauri::Emitter;
-            let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
-            return Ok("stopped".into());
-        }
-
-        // 2. 进程仍在运行，执行精确进程树查杀
+        // 进程仍在运行，执行精确进程树查杀
         let kill_result = kill_process_tree_by_pid(pid);
 
-        // 3. 有界等待确认退出（最多 600ms），绝不无限阻塞 child.wait()
+        // 有界等待确认退出（最多 600ms），绝不无限阻塞 child.wait()
         let mut exited = wait_timeout(child, std::time::Duration::from_millis(600));
 
-        // 4. 安全 Fallback：若 taskkill 失败或未在时限内退出，触发原生 child.kill() 二次确认
+        // 安全 Fallback：若 taskkill 失败或未在时限内退出，触发原生 child.kill() 二次确认
         if !exited {
             eprintln!("[proxy_stop] taskkill 未能确认退出 (PID {pid})，触发 fallback child.kill()");
             let _ = child.kill();
@@ -592,8 +649,9 @@ pub fn proxy_stop(
         }
 
         if exited {
-            // 确认已终止，安全回收句柄
+            // 确认已终止，安全回收句柄与端口提示
             let _ = guard.take();
+            clear_runtime_port_hint();
             rotate_proxy_log_if_oversized();
             use tauri::Emitter;
             let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
@@ -608,14 +666,12 @@ pub fn proxy_stop(
             Err(err)
         }
     } else {
-        // handle 为空 = 本 GUI 从未启动过内核。但端口上可能仍有**孤儿内核**在监听
-        // （上一个 GUI 退出后 converter.py 无父进程退出检测，变孤儿继续占端口，
-        // 实测：GUI 9284 已死而其 converter 链 9180→4344 仍监听 8787）。
-        // 优先探测调用方传入的候选端口（如修改配置前已知的运行端口），再回退到磁盘配置端口。
-        let cfg_port = crate::load_app_config().port;
-        for candidate_port in orphan_candidate_ports(port, cfg_port) {
+        // 无活跃直接子进程（ProxyHandle 为空，或直接子进程已提前退出但可能遗留脱离后代进程）：
+        // 按「显式候选 → 已退出子进程端口 → proxy.port 运行提示 → 配置端口」顺序探测并清理孤儿监听者。
+        for candidate_port in candidate_ports {
             match orphan_killer::find_and_kill_orphan(candidate_port) {
                 Ok(Some(pid)) => {
+                    clear_runtime_port_hint();
                     rotate_proxy_log_if_oversized();
                     use tauri::Emitter;
                     let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
@@ -625,9 +681,13 @@ pub fn proxy_stop(
                 Err(e) => return Err(e),
             }
         }
+        clear_runtime_port_hint();
+        if had_exited_child {
+            rotate_proxy_log_if_oversized();
+        }
         use tauri::Emitter;
         let _ = app.emit("proxy-status-changed", serde_json::json!({ "running": false }));
-        Ok("not-running".into())
+        Ok(if had_exited_child { "stopped" } else { "not-running" }.into())
     }
 }
 
@@ -989,6 +1049,18 @@ pub async fn proxy_restart(
     proxy_start(handle, app, port, desensitize)
 }
 
+fn validate_health_response(status: u16, body_text: &str) -> Result<serde_json::Value, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("健康检查返回异常 HTTP 状态: {status}"));
+    }
+    let payload: serde_json::Value =
+        serde_json::from_str(body_text).map_err(|e| format!("健康检查响应非合法 JSON: {e}"))?;
+    if payload.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return Err("目标端口响应缺少 status=\"ok\"，非本反代服务".to_string());
+    }
+    Ok(payload)
+}
+
 #[tauri::command]
 pub async fn proxy_health(port: u16) -> Result<serde_json::Value, String> {
     let url = format!("http://127.0.0.1:{port}/health");
@@ -999,7 +1071,9 @@ pub async fn proxy_health(port: u16) -> Result<serde_json::Value, String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    resp.json().await.map_err(|e| e.to_string())
+    let status = resp.status().as_u16();
+    let body_text = resp.text().await.map_err(|e| e.to_string())?;
+    validate_health_response(status, &body_text)
 }
 
 // ---------------------------------------------------------------------------
@@ -2420,10 +2494,68 @@ mod usage_tests {
 
     #[test]
     fn test_orphan_candidate_ports_dedups_and_orders_explicit_before_cfg() {
-        assert_eq!(orphan_candidate_ports(Some(8787), 9123), vec![8787, 9123]);
-        assert_eq!(orphan_candidate_ports(Some(8787), 8787), vec![8787]);
-        assert_eq!(orphan_candidate_ports(None, 9123), vec![9123]);
-        assert_eq!(orphan_candidate_ports(Some(0), 8787), vec![8787]);
+        assert_eq!(
+            dedup_candidate_ports(&[Some(8787), Some(9123)]),
+            vec![8787, 9123]
+        );
+        assert_eq!(
+            dedup_candidate_ports(&[Some(8787), Some(8787)]),
+            vec![8787]
+        );
+        assert_eq!(dedup_candidate_ports(&[None, Some(9123)]), vec![9123]);
+        assert_eq!(
+            dedup_candidate_ports(&[Some(0), Some(8787), Some(9123), Some(8787)]),
+            vec![8787, 9123]
+        );
+    }
+
+    #[test]
+    fn test_runtime_port_hint_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("wb2api_port_hint_test_{}", std::process::id()));
+        let hint_file = dir.join("proxy.port");
+        clear_runtime_port_hint_at(&hint_file);
+        assert_eq!(read_runtime_port_hint_from(&hint_file), None);
+
+        write_runtime_port_hint_to(&hint_file, 8787);
+        assert_eq!(read_runtime_port_hint_from(&hint_file), Some(8787));
+
+        clear_runtime_port_hint_at(&hint_file);
+        assert_eq!(read_runtime_port_hint_from(&hint_file), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reap_exited_child_collects_dead_entry_port_and_hint_for_orphan_scan() {
+        let mut child = Command::new("python")
+            .args(["-c", "import sys; sys.exit(0)"])
+            .spawn()
+            .expect("failed to spawn test python process");
+        let _ = child.wait();
+
+        let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
+            child,
+            port: 8787,
+        })));
+        let mut guard = handle.0.lock().unwrap();
+        let (had_exited, candidates) =
+            reap_exited_child_and_collect_ports(&mut guard, None, Some(8799), 9123).unwrap();
+        assert!(had_exited, "已退出的直接子进程应触发回收标记");
+        assert!(guard.is_none(), "退出句柄应被取走释放");
+        assert_eq!(
+            candidates,
+            vec![8787, 8799, 9123],
+            "即使 direct child 提前退出，仍必须对原端口 8787 与配置端口保留孤儿扫尾清单"
+        );
+    }
+
+    #[test]
+    fn test_validate_health_response_rejects_non_2xx_and_foreign_json() {
+        assert!(validate_health_response(404, r#"{"detail":"Not Found"}"#).is_err());
+        assert!(validate_health_response(200, r#"{"detail":"Not Found"}"#).is_err());
+        assert!(validate_health_response(200, r#"{"status":"starting"}"#).is_err());
+        assert!(validate_health_response(503, r#"{"status":"ok"}"#).is_err());
+        let ok = validate_health_response(200, r#"{"status":"ok","authenticated":true}"#).unwrap();
+        assert_eq!(ok["status"], "ok");
     }
 }
 

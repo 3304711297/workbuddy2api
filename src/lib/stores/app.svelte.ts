@@ -140,7 +140,7 @@ function writeStoredActivePort(port: number | null): void {
 }
 
 function parseHealthyStatus(res: { status?: string } | null | undefined): boolean {
-  return Boolean(res) && (!res?.status || res.status === 'ok');
+  return Boolean(res) && res?.status === 'ok';
 }
 
 function applyHealthyResult(

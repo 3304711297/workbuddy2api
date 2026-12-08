@@ -440,6 +440,32 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     });
   });
 
+  test('P2-1: 配置端口返回非反代 JSON（如 FastAPI 404 {detail} 缺 status==="ok"）时不得误判在线或覆盖 activePort', async () => {
+    settings.cfg.port = 8787;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_health') {
+        if (args?.port === 9123) {
+          // 模拟其他 HTTP 服务在 9123 返回的 JSON，没有 status: "ok"
+          return { detail: 'Not Found' };
+        }
+        if (args?.port === 8787) {
+          return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        }
+      }
+      if (cmd === 'accounts_list') return [];
+      return {};
+    });
+
+    await app.checkHealth();
+    expect(app.activePort).toBe(8787);
+
+    // 改配 9123，9123 恰好被第三方 FastAPI 占着返回 {"detail":"Not Found"}
+    settings.cfg.port = 9123;
+    expect(await app.checkHealth()).toBe(true);
+    expect(app.activePort).toBe(8787);
+    expect(app.portPendingRestart).toBe(true);
+  });
+
   test('restartProxy 收到 already-running 时绝不误报「正在重启反代服务...」，应立即收口并报错', async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
