@@ -196,7 +196,6 @@ async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolea
 
   if (!preserveAwaitingOnFailure) {
     awaitingPostActionHealth = false;
-    writeStoredActivePort(null);
   }
   activePort = null;
   setRunningState(false);

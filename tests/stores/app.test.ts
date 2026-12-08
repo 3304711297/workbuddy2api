@@ -362,6 +362,39 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canRestart).toBe(true);
   });
 
+  test('运行在旧端口期间普通健康探测短暂失败时不得抹除持久化监听端口，后续探测恢复仍可找回', async () => {
+    settings.cfg.port = 8787;
+    let transientOutage = false;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { port?: number }) => {
+      if (cmd === 'proxy_health') {
+        if (!transientOutage && args?.port === 8787) {
+          return { status: 'ok', runtime_mode: 'Direct Proxy' };
+        }
+        throw new Error('timeout');
+      }
+      if (cmd === 'accounts_list') return [];
+      return {};
+    });
+
+    await app.checkHealth();
+    expect(app.running).toBe(true);
+    expect(app.activePort).toBe(8787);
+
+    // 改配置端口至 9123，同时 8787 遭遇一次短暂超时
+    settings.cfg.port = 9123;
+    transientOutage = true;
+    expect(await app.checkHealth()).toBe(false);
+    expect(app.running).toBe(false);
+
+    // 短暂故障恢复后，下一次普通 checkHealth 仍应凭借持久化候选端口重新找回 8787
+    transientOutage = false;
+    expect(await app.checkHealth()).toBe(true);
+    expect(app.running).toBe(true);
+    expect(app.activePort).toBe(8787);
+    expect(app.canStop).toBe(true);
+    expect(app.canRestart).toBe(true);
+  });
+
   test('restartProxy 收到 already-running 时绝不误报「正在重启反代服务...」，应立即收口并报错', async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
