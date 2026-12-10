@@ -36,7 +36,7 @@
     },
   ];
 
-  const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.3.3';
+  const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.4.0';
   const gitHash = typeof __GIT_HASH__ !== 'undefined' ? __GIT_HASH__ : '';
   const buildFingerprint =
     typeof __BUILD_FINGERPRINT__ !== 'undefined'
