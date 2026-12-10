@@ -90,6 +90,7 @@ class AnthropicStreamTranslator:
 
         self.input_tokens: int = input_tokens
         self.output_tokens: int = 0
+        self._last_raw_usage: Optional[dict] = None
         self._estimated_tokens: int = 0
 
         self.current_block_index: int = 0
@@ -145,6 +146,28 @@ class AnthropicStreamTranslator:
         if r in ("content_filter", "sensitive", "safety"):
             return "stop_sequence"
         return "end_turn"
+
+    def _update_usage(self, raw_usage: dict) -> None:
+        if isinstance(raw_usage, dict):
+            self._last_raw_usage = raw_usage
+            if "completion_tokens" in raw_usage and raw_usage["completion_tokens"] is not None:
+                self.output_tokens = int(raw_usage["completion_tokens"])
+            elif "output_tokens" in raw_usage and raw_usage["output_tokens"] is not None:
+                self.output_tokens = int(raw_usage["output_tokens"])
+            if "prompt_tokens" in raw_usage and raw_usage["prompt_tokens"] is not None:
+                self.input_tokens = int(raw_usage["prompt_tokens"])
+            elif "input_tokens" in raw_usage and raw_usage["input_tokens"] is not None:
+                self.input_tokens = int(raw_usage["input_tokens"])
+
+    def _build_delta_usage(self, tokens_out: int) -> dict:
+        from anthropic_compat import translate_usage_to_anthropic
+        raw = getattr(self, "_last_raw_usage", None)
+        if isinstance(raw, dict) and raw:
+            return translate_usage_to_anthropic(raw, output_tokens_override=tokens_out)
+        return {
+            "input_tokens": int(self.input_tokens or 0),
+            "output_tokens": tokens_out,
+        }
 
     def _close_all_tool_blocks(self) -> List[str]:
         events: List[str] = []
@@ -236,12 +259,8 @@ class AnthropicStreamTranslator:
                 self.message_id = raw_id
 
         # Update usage if available
-        if "usage" in chunk and chunk["usage"]:
-            raw_usage = chunk["usage"]
-            if "completion_tokens" in raw_usage:
-                self.output_tokens = raw_usage["completion_tokens"]
-            if "prompt_tokens" in raw_usage:
-                self.input_tokens = raw_usage["prompt_tokens"]
+        if "usage" in chunk and isinstance(chunk["usage"], dict) and chunk["usage"]:
+            self._update_usage(chunk["usage"])
 
         choices = chunk.get("choices", [])
         if not choices:
@@ -335,14 +354,15 @@ class AnthropicStreamTranslator:
                 events.extend(self._close_active_block())
             self.active_block_type = "tool_use"
 
+            from converter import _resolve_tool_slot_key
             for tc in tool_calls:
-                tc_idx = _tool_index(tc.get("index", 0))
-                fn = tc.get("function", {})
+                tc_idx = _resolve_tool_slot_key(self._known_tools, tc)
+                fn = tc.get("function") or {}
 
                 meta = self._known_tools.setdefault(tc_idx, {})
-                if tc.get("id"):
+                if tc.get("id") and not meta.get("id"):
                     meta["id"] = tc["id"]
-                if fn.get("name"):
+                if fn.get("name") and not meta.get("name"):
                     meta["name"] = fn["name"]
 
                 block = self._tool_blocks.get(tc_idx)
@@ -418,9 +438,7 @@ class AnthropicStreamTranslator:
                                 "stop_reason": stop_reason,
                                 "stop_sequence": None,
                             },
-                            "usage": {
-                                "output_tokens": tokens_out,
-                            },
+                            "usage": self._build_delta_usage(tokens_out),
                         },
                     )
                 )
@@ -484,9 +502,7 @@ class AnthropicStreamTranslator:
                             "stop_reason": stop_reason,
                             "stop_sequence": None,
                         },
-                        "usage": {
-                            "output_tokens": tokens_out,
-                        },
+                        "usage": self._build_delta_usage(tokens_out),
                     },
                 )
             )

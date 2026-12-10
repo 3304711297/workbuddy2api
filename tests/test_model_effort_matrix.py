@@ -229,11 +229,14 @@ def test_converter_only_overrides_when_user_sets_custom_effort():
     """converter 仅在用户显式配置 custom_effort 时改写，否则原样透传客户端值。
 
     用户诉求：思考强度只由 Hermes 侧 agent.reasoning_effort=ultra 控制，
-    控制台保持「默认」时反代不得拦截/改写。
+    控制台保持「默认」时反代不得拦截/改写。三条协议入口统一经共享辅助函数执行。
     """
     py = _read(CONVERTER_PY)
-    assert py.count("custom_effort = custom_cfg.get(\"reasoning_effort\")") == 2
-    assert py.count("custom_effort = custom_cfg.get(\"reasoning_effort\")\n    if custom_effort:") == 2
+    assert py.count("_apply_custom_model_settings(body, model_name, mapped_model)") == 3
+    helper = py[py.index("def _apply_custom_model_settings"):]
+    helper = helper[:helper.index("\ndef ")]
+    assert 'custom_effort = custom_cfg.get("reasoning_effort")' in helper
+    assert "if custom_effort:" in helper
 
 
 def test_converter_passes_through_arbitrary_effort_values():

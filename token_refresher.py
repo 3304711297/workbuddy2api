@@ -197,11 +197,15 @@ class BackgroundTokenRefresher:
             return False
 
         if not self.is_near_expiry():
+            if self.get_session() is not None:
+                self._fail_count = 0
             return False
 
         async with self._refresh_lock:
             # 获取锁后二次校验，避免并发竞争导致的重复刷新
             if not self.is_near_expiry():
+                if self.get_session() is not None:
+                    self._fail_count = 0
                 return False
 
             try:
@@ -286,6 +290,8 @@ class BackgroundTokenRefresher:
                                         self._fail_count,
                                         e,
                                     )
+                elif self.get_session() is not None:
+                    self._fail_count = 0
 
                 # 计算下一次检查的休眠等待时长
                 if error_occurred:

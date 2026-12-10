@@ -233,12 +233,44 @@ def scan_messages(messages, roles: tuple[str, ...] = ("system", "assistant")) ->
     return out
 
 
+def _desensitize_tools(tools: list) -> list:
+    """对 tools[].function.description 做脱敏，不动 parameters schema 与原对象。"""
+    out: list = []
+    for item in tools:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            out.append(item)
+            continue
+        desc = fn.get("description")
+        if not isinstance(desc, str) or not desc:
+            out.append(item)
+            continue
+        cleaned = desensitize_text(desc)
+        if cleaned == desc:
+            out.append(item)
+            continue
+        new_fn = dict(fn)
+        new_fn["description"] = cleaned
+        new_item = dict(item)
+        new_item["function"] = new_fn
+        out.append(new_item)
+    return out
+
+
 def desensitize_body(body: dict, roles: tuple[str, ...] = ("system",)) -> dict:
-    """对请求体里的 messages 做脱敏，返回新的 body（浅拷贝）。"""
-    if not body.get("messages"):
+    """对请求体里的 messages 与 tools[].function.description 做脱敏，返回新的 body（浅拷贝）。"""
+    has_messages = bool(body.get("messages"))
+    has_tools = isinstance(body.get("tools"), list) and bool(body.get("tools"))
+    if not has_messages and not has_tools:
         return body
     nb = dict(body)
-    nb["messages"] = desensitize_messages(body["messages"], roles=roles)
+    if has_messages:
+        nb["messages"] = desensitize_messages(body["messages"], roles=roles)
+    if has_tools:
+        nb["tools"] = _desensitize_tools(body["tools"])
     return nb
 
 

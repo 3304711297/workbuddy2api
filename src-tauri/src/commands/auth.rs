@@ -265,6 +265,47 @@ pub fn accounts_delete(uid: String) -> Result<String, String> {
     Ok(format!("已删除账号 {uid}"))
 }
 
+fn refresh_dead_kind(raw_text: &str) -> &'static str {
+    let lower = raw_text.to_lowercase();
+    for (needle, kind) in [
+        ("revoked", "revoked"),
+        ("expired", "expired"),
+        ("invalid_grant", "invalid_grant"),
+        ("12153", "12153"),
+        ("<html", "gateway_html"),
+    ] {
+        if lower.contains(needle) {
+            return kind;
+        }
+    }
+    if serde_json::from_str::<serde_json::Value>(raw_text).is_ok() {
+        "unknown"
+    } else {
+        "non_json"
+    }
+}
+
+pub(crate) fn format_refresh_failure_detail(status: u16, raw_body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_body) {
+        if let Some(obj) = val.as_object() {
+            let code_disp = obj
+                .get("code")
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "None".to_string());
+            let kind = refresh_dead_kind(raw_body);
+            let msg_disp = obj
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| val.to_string());
+            return format!("刷新失败（HTTP {status}，code={code_disp}，kind={kind}）：{msg_disp}");
+        }
+    }
+    let kind = refresh_dead_kind(raw_body);
+    let snippet: String = raw_body.trim().chars().take(120).collect();
+    format!("刷新失败（HTTP {status}，kind={kind}，非 JSON 响应）：{snippet}")
+}
+
 #[tauri::command]
 pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, String> {
     let (target_uid, access_token, refresh_token, uid_str, upstream_base) = {
@@ -311,9 +352,17 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
         .await
         .map_err(|e| format!("刷新网络错误: {e}"))?;
 
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取刷新响应失败: {e}"))?;
+    let body: serde_json::Value = match serde_json::from_str(&raw_text) {
+        Ok(v) => v,
+        Err(_) => return Err(format_refresh_failure_detail(status, &raw_text)),
+    };
     if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        return Err(format!("刷新失败: {}", body.get("msg").unwrap_or(&body)));
+        return Err(format_refresh_failure_detail(status, &raw_text));
     }
 
     if let Some(new_data) = body.get("data") {
@@ -440,5 +489,30 @@ mod tests {
         );
         let (_, expired) = auth_token_expiry(session.get("auth").unwrap(), refreshed_at_ms + 1_000);
         assert!(!expired);
+    }
+
+    #[test]
+    fn refresh_failure_detail_formats_html_and_json_safely() {
+        let html_err = format_refresh_failure_detail(
+            502,
+            "<html><body>502 Bad Gateway 网关异常</body></html>",
+        );
+        assert!(html_err.contains("HTTP 502"));
+        assert!(html_err.contains("kind=gateway_html"));
+        assert!(html_err.contains("非 JSON 响应"));
+
+        let json_err = format_refresh_failure_detail(
+            401,
+            r#"{"code":12153,"msg":"refresh token invalid"}"#,
+        );
+        assert!(json_err.contains("HTTP 401"));
+        assert!(json_err.contains("code=12153"));
+        assert!(json_err.contains("kind=12153"));
+        assert!(json_err.contains("refresh token invalid"));
+
+        let utf8_long = "啊".repeat(150);
+        let non_json = format_refresh_failure_detail(500, &utf8_long);
+        assert!(non_json.contains("kind=non_json"));
+        assert_eq!(non_json.split("：").nth(1).unwrap().chars().count(), 120);
     }
 }

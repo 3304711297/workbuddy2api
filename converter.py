@@ -32,10 +32,12 @@ import json
 import os
 import random
 import re
+import struct
 import sys
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
@@ -185,10 +187,30 @@ def _resolve_upstream_url(url: str, headers: dict | None = None) -> str:
     return _upstream_url(path, headers)
 
 
-def _ensure_intl_system(body: dict, headers: dict | None) -> None:
-    """国际版要求首条消息是 system，否则上游以 `11-128 first message is not system prompt` 拒绝。
+def _message_content_has_nonempty(content: Any) -> bool:
+    """判断消息 content 是否包含非空文本或有效多模态部件（纯空白字符串/空块列表视为无效）。"""
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, str):
+                if blk.strip():
+                    return True
+            elif isinstance(blk, dict):
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype in ("text", "input_text", "output_text", ""):
+                    if str(blk.get("text") or "").strip():
+                        return True
+                else:
+                    return True
+        return False
+    return bool(content)
 
-    仅在首条不是 system 时前置一条最小兜底 system，绝不覆盖客户端已有的 system。
+
+def _ensure_intl_system(body: dict, headers: dict | None) -> None:
+    """国际版要求首条消息是非空 system，否则上游以 `11-128 first message is not system prompt` 拒绝。
+
+    首条不是 system，或虽为 system 但 content 为空/纯空白时，前置或回填最小兜底 system，绝不覆盖有效 system。
     幂等，可重复调用（换号后按新账号区域再判一次是安全的）；国内版不做任何改写。
     """
     if _backend_for_domain((headers or {}).get("X-Domain")) != BACKEND_INTL:
@@ -198,6 +220,9 @@ def _ensure_intl_system(body: dict, headers: dict | None) -> None:
         return
     first = messages[0]
     if isinstance(first, dict) and str(first.get("role") or "").strip().lower() == "system":
+        if _message_content_has_nonempty(first.get("content")):
+            return
+        body["messages"] = [{**first, "content": INTL_FALLBACK_SYSTEM}, *messages[1:]]
         return
     body["messages"] = [{"role": "system", "content": INTL_FALLBACK_SYSTEM}, *messages]
 
@@ -472,6 +497,19 @@ def _auth_is_expired(auth: dict) -> bool:
     return time.time() * 1000 >= (expires_at - 60_000)
 
 
+def _auth_still_valid_now(auth: dict) -> bool:
+    """判断 accessToken 真实是否尚未到期（不含 60s 提前刷新缓冲），供瞬态刷新失败时宽限沿用。"""
+    if not isinstance(auth, dict):
+        return False
+    if not (auth.get("token") or auth.get("accessToken")):
+        return False
+    try:
+        exp_ms = float(auth.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        return False
+    return exp_ms > time.time() * 1000
+
+
 def _get_credential_readiness(session: dict) -> int:
     """评估会话的凭据可用性等级（数字越小越优先）：
     0: READY_INSTANT: access token 有效且未过期（无需即时网络调用）
@@ -506,9 +544,34 @@ def _get_credential_readiness(session: dict) -> int:
 
 _accounts_cache: tuple[str, dict[str, dict]] = ("", {})
 _accounts_sig: tuple[float, int] = (0.0, 0)
+_accounts_token_fp: dict[str, tuple[str, str]] = {}
 
 
 _ACCOUNTS_FILE_LOCK = threading.RLock()
+
+
+def _session_token_fp(sess: dict) -> tuple[str, str]:
+    auth = sess.get("auth") if isinstance(sess, dict) else None
+    if not isinstance(auth, dict):
+        return ("", "")
+    at = auth.get("accessToken") if auth.get("accessToken") is not None else auth.get("token")
+    rt = auth.get("refreshToken")
+    return (
+        at if isinstance(at, str) else json.dumps(at, sort_keys=True, ensure_ascii=False),
+        rt if isinstance(rt, str) else json.dumps(rt, sort_keys=True, ensure_ascii=False),
+    )
+
+
+def _accounts_file_is_managed() -> bool:
+    """判断 accounts.json 是否已存在且为合法的多账号清单结构（哪怕账号列表已被删空）。"""
+    acc_path = _accounts_file()
+    if not acc_path.is_file():
+        return False
+    try:
+        cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+        return isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict)
+    except Exception:
+        return False
 
 
 def _atomic_write_json(target: Path, data: dict) -> None:
@@ -536,6 +599,7 @@ def _read_all_accounts(force: bool = False) -> tuple[str, dict[str, dict]]:
         except OSError:
             _accounts_sig = (0.0, 0)
             _accounts_cache = ("", {})
+            _accounts_token_fp.clear()
             return "", {}
         sig = (st.st_mtime, st.st_size)
         if not force and sig == _accounts_sig and _accounts_cache[1]:
@@ -545,6 +609,25 @@ def _read_all_accounts(force: bool = False) -> tuple[str, dict[str, dict]]:
             active_uid = cfg.get("active_uid") or ""
             accounts = cfg.get("accounts") or {}
             if isinstance(accounts, dict):
+                # 若同 uid 的 accessToken 或 refreshToken 发生更换（重登或刷新成功），清除其 14015 account_fault 冷却
+                relogged_uids: set[str] = set()
+                next_fp: dict[str, tuple[str, str]] = {}
+                for u, sess in accounts.items():
+                    fp = _session_token_fp(sess)
+                    next_fp[u] = fp
+                    prev_fp = _accounts_token_fp.get(u)
+                    if prev_fp is not None and prev_fp != fp and (fp[0] or fp[1]):
+                        relogged_uids.add(u)
+                _accounts_token_fp.clear()
+                _accounts_token_fp.update(next_fp)
+                if relogged_uids:
+                    with _RATE_LIMIT_LOCK:
+                        stale = [
+                            k for k, entry in _ACCOUNT_COOLDOWNS.items()
+                            if k[0] in relogged_uids and isinstance(entry, dict) and entry.get("kind") == "account_fault"
+                        ]
+                        for k in stale:
+                            _ACCOUNT_COOLDOWNS.pop(k, None)
                 _accounts_cache = (active_uid, accounts)
                 _accounts_sig = sig
         except Exception:
@@ -757,16 +840,22 @@ class CredentialManager:
 
     def _read_raw(self) -> dict:
         # 优先从 accounts.json 读取当前活跃会话（与桌面端多账号状态无缝对齐）
-        try:
-            acc_path = _accounts_file()
-            if acc_path.is_file():
+        acc_path = _accounts_file()
+        if acc_path.is_file():
+            cfg = None
+            try:
                 cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
-                _, session = _load_active_session(cfg)
+            except Exception:
+                cfg = None
+            if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict):
+                try:
+                    _, session = _load_active_session(cfg)
+                except ValueError as exc:
+                    raise RuntimeError(f"无可用凭据：{exc}（已阻止回退读取遗留 .info）") from exc
                 if session and isinstance(session, dict):
                     return session
-        except Exception:
-            pass
-        # 回退：从 .info 凭据文件读取
+                raise RuntimeError("无可用凭据：accounts.json 中暂无可用活跃会话")
+        # 回退：仅当 accounts.json 不存在或非多账号清单结构时从 .info 凭据文件读取
         if not self.path:
             raise RuntimeError(
                 "无可用凭据：accounts.json 缺少有效活跃会话，且未找到 legacy .info 文件"
@@ -804,7 +893,7 @@ class CredentialManager:
         if self._is_expired():
             with self._lock:
                 if self._is_expired():  # 二次确认：等待锁期间可能已被刷新
-                    self._refresh()
+                    self._refresh_or_grace()
         with self._lock:
             return self._session()
 
@@ -876,6 +965,18 @@ class CredentialManager:
             pass
         self._mtime = max(mtimes) if mtimes else 0.0
 
+    def _refresh_or_grace(self) -> None:
+        """请求服务路径调用：提前刷新窗口内遇瞬态故障时，若旧 accessToken 仍未真过期则宽限放行。"""
+        try:
+            self._refresh()
+        except Exception as exc:
+            s = self._session()
+            auth = s.get("auth") or {}
+            if not getattr(exc, "_fatal_auth_rejection", False) and _auth_still_valid_now(auth):
+                _log(f"⚠️ 提前刷新失败但旧 token 尚未真实过期，本轮暂沿用旧凭据：{exc}", level="warning")
+                return
+            raise
+
     def _refresh(self):
         """调后端刷新 token，写回 auth 文件与缓存。"""
         s = self._session()
@@ -895,7 +996,15 @@ class CredentialManager:
             # 网关/边缘层直接回 HTML 页不是「网络失败」：分开报，否则运维会去查网络而不是查账号
             data = r.text or ""
         if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
-            raise RuntimeError(f"刷新 token 失败（{_refresh_failure_detail(r.status_code, data)}）")
+            kind = _refresh_dead_kind(data)
+            err = RuntimeError(f"刷新 token 失败（{_refresh_failure_detail(r.status_code, data)}）")
+            is_fatal = (
+                r.status_code in (400, 401, 403)
+                or kind in ("revoked", "expired", "invalid_grant", "12153")
+            )
+            if is_fatal:
+                setattr(err, "_fatal_auth_rejection", True)
+            raise err
         new_auth = data["data"]
         # 继承部分字段
         new_auth["domain"] = new_auth.get("domain") or auth.get("domain")
@@ -940,7 +1049,7 @@ class CredentialManager:
         if self._is_expired():
             with self._lock:
                 if self._is_expired():
-                    self._refresh()
+                    self._refresh_or_grace()
         with self._lock:
             s = self._session()
         # 建头移出锁：turing fork 不再阻塞其他线程的请求
@@ -953,7 +1062,7 @@ class CredentialManager:
 
     def list_all_accounts(self) -> list[tuple[str, dict]]:
         active_uid, accounts = _read_all_accounts()
-        if not accounts and self.path:
+        if not accounts and self.path and not _accounts_file_is_managed():
             s = self._session()
             uid = (s.get("account") or {}).get("uid") or "default"
             return [(str(uid), s)]
@@ -1662,6 +1771,95 @@ def _url_is_safe_for_fetch(url: str) -> tuple[bool, str]:
     return (False, reason) if reason else (True, "")
 
 
+_MAX_BMP_PIXELS = 40_000_000
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(payload))
+        + tag
+        + payload
+        + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+    )
+
+
+def _bmp_to_png(data: bytes) -> bytes:
+    """纯标准库将 24/32-bit BMP（含 top-down/bottom-up DIB）无损编码为 PNG 字节。"""
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("not a BMP image")
+    offset = struct.unpack_from("<I", data, 10)[0]
+    header_size = struct.unpack_from("<I", data, 14)[0]
+    width = struct.unpack_from("<i", data, 18)[0]
+    height = struct.unpack_from("<i", data, 22)[0]
+    planes = struct.unpack_from("<H", data, 26)[0]
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    compression = struct.unpack_from("<I", data, 30)[0] if header_size >= 40 else 0
+    if planes != 1 or width <= 0 or height == 0 or compression not in (0, 3) or bpp not in (24, 32):
+        raise ValueError("unsupported BMP variant")
+    topdown = height < 0
+    height = abs(height)
+    if width * height > _MAX_BMP_PIXELS:
+        raise ValueError("BMP dimensions exceed safety pixel limit")
+    row_size = ((bpp * width + 31) // 32) * 4
+    if offset + row_size * height > len(data):
+        raise ValueError("truncated BMP payload")
+    px_bytes = bpp // 8
+    rows: list[bytes] = []
+    alpha_used = False
+    for y in range(height):
+        src_y = y if topdown else height - 1 - y
+        base = offset + src_y * row_size
+        row = bytearray()
+        for x in range(width):
+            pos = base + x * px_bytes
+            b, g, r = data[pos], data[pos + 1], data[pos + 2]
+            if bpp == 32:
+                a = data[pos + 3]
+                alpha_used = alpha_used or bool(a)
+                row.extend((r, g, b, a))
+            else:
+                row.extend((r, g, b))
+        rows.append(bytes(row))
+    has_alpha = bpp == 32
+    if has_alpha and not alpha_used:
+        rows = [bytes(v for i, v in enumerate(row) if i % 4 != 3) for row in rows]
+        has_alpha = False
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        raw.extend(row)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6 if has_alpha else 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _normalize_image_data_uri(uri: str) -> str:
+    """将客户端直传的 data:image/bmp（或 BM 魔数图）转为兼容的 data:image/png;base64。"""
+    if not isinstance(uri, str) or not uri.startswith("data:") or ";base64," not in uri:
+        return uri
+    meta, payload = uri.split(",", 1)
+    mime = meta[5:].split(";", 1)[0].strip().lower()
+    is_bmp_mime = mime in ("image/bmp", "image/x-ms-bmp", "image/x-bmp")
+    if not is_bmp_mime and mime not in ("application/octet-stream", "image/png", "image/jpeg"):
+        return uri
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except Exception:
+        return uri
+    if not (is_bmp_mime or raw.startswith(b"BM")):
+        return uri
+    try:
+        png_bytes = _bmp_to_png(raw)
+        return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    except Exception as exc:
+        _log(f"⚠️ BMP 图片转码 PNG 失败，保留原始 URI：{exc}", level="debug")
+        return uri
+
+
 async def _url_to_data_uri(url: str, timeout: float = 15.0) -> str:
     """下载远程图片并转为 data:image/...;base64,... URI（借鉴 neipor/codebuddy-cli2api）。
 
@@ -1758,13 +1956,20 @@ async def _url_to_data_uri(url: str, timeout: float = 15.0) -> str:
                             )
                             return url
 
-                    if not bytes(buf):
+                    raw_img = bytes(buf)
+                    if not raw_img:
                         return url
                     if not ct.startswith("image/"):
                         _log(f"⚠️ 远程资源非图片类型 ({ct or 'unknown'})，拒绝内联: {current[:60]}", level="warning")
                         return url
 
-                    b64 = base64.b64encode(bytes(buf)).decode("ascii")
+                    if mime in ("image/bmp", "image/x-ms-bmp", "image/x-bmp") or raw_img.startswith(b"BM"):
+                        try:
+                            raw_img = _bmp_to_png(raw_img)
+                            mime = "image/png"
+                        except Exception as exc:
+                            _log(f"⚠️ 远程 BMP 转码 PNG 失败 ({current[:60]}): {exc}", level="debug")
+                    b64 = base64.b64encode(raw_img).decode("ascii")
                     return f"data:{mime};base64,{b64}"
     except Exception as e:
         _log(f"⚠️ 下载远程多模态图片失败 ({url[:60]}...): {e}", level="warning")
@@ -1772,7 +1977,7 @@ async def _url_to_data_uri(url: str, timeout: float = 15.0) -> str:
 
 
 async def _inline_remote_images(messages: list) -> list:
-    """遍历 messages 中的多模态部件，将远程 http(s) 图片自动下载转为 data-URI 规避上游 400。"""
+    """遍历 messages 中的多模态部件，将远程 http(s) 图片自动下载转为 data-URI，并把 BMP data-URI 转为 PNG。"""
     if not isinstance(messages, list):
         return messages
     for msg in messages:
@@ -1786,19 +1991,18 @@ async def _inline_remote_images(messages: list) -> list:
                     if isinstance(iu, dict) and isinstance(iu.get("url"), str):
                         u = iu["url"]
                         if u.startswith(("http://", "https://")):
-                            iu["url"] = await _url_to_data_uri(u)
+                            u = await _url_to_data_uri(u)
+                        iu["url"] = _normalize_image_data_uri(u)
                     elif isinstance(iu, str):
-                        if iu.startswith(("http://", "https://")):
-                            part["image_url"] = {"url": await _url_to_data_uri(iu)}
-                        else:
-                            part["image_url"] = {"url": iu}
+                        u = await _url_to_data_uri(iu) if iu.startswith(("http://", "https://")) else iu
+                        part["image_url"] = {"url": _normalize_image_data_uri(u)}
     return messages
 
 
-# 后端请求体里出现过的额外字段（透传时若客户端给了就保留）
+# 后端请求体里出现过的额外字段（透传时若客户端给了就保留；max_completion_tokens 由入口收敛到 max_tokens）
 PASSTHROUGH_BODY_KEYS = {
     "model", "messages", "tools", "tool_choice", "temperature",
-    "max_tokens", "max_completion_tokens", "top_p", "stream",
+    "max_tokens", "top_p", "stream",
     "stream_options", "stop", "presence_penalty", "frequency_penalty",
     "n", "response_format", "seed", "user", "reasoning_effort",
     "verbosity", "reasoning_summary", "chat_template_kwargs",
@@ -2541,29 +2745,57 @@ def _usage_cache_counts(usage) -> tuple[int | None, int | None]:
     """从上游 usage 提取提示词缓存读数，返回 (read, write)。
 
     上游（CodeBuddy 后端）实测**同义多命名**下发，按「精确优先、名称兜底」取值：
-      · read  = `prompt_cache_hit_tokens` | `prompt_tokens_details.cached_tokens` | `cached_tokens`
-      · write = `prompt_cache_write_tokens` | `cache_creation_input_tokens`
+      · read  = `prompt_cache_hit_tokens` | `prompt_tokens_details.cached_tokens` |
+                `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
+                `cache_read_tokens` | `cached_tokens` | `cache`
+      · write = `prompt_cache_write_tokens` | `cache_creation_input_tokens` |
+                `cache_write_tokens` | `cache_creation_tokens` |
+                `prompt_tokens_details.cache_write_tokens` | `input_tokens_details.cache_write_tokens`
 
-    ⚠️ 两者缺失一律返回 None，**绝不合成 0**：`0` 是「确实一次未命中」的有效观测，
-    与「上游根本没告诉我们」是两回事——混为一谈会让缓存命中率统计出现假分母
-    （把不报 cache 的模型算成 0 命中）。落盘侧同样只在有值时写字段。
+    兼容防遮蔽与零值保留语义：
+      · 若某个同义字段误发 0 而另一权威/详细字段带有正整数（如顶层 `prompt_cache_hit_tokens: 0`
+        并发 `prompt_tokens_details.cached_tokens: 60`），取首个正整数（同时保留同为正数时的专用字段优先）；
+      · 若候选全为 0，明确返回 0（确实一次未命中）；
+      · ⚠️ 两者全缺失一律返回 None，**绝不合成 0**，避免缓存命中率出现假分母。
     """
     if not isinstance(usage, dict):
         return None, None
     details = usage.get("prompt_tokens_details")
     details = details if isinstance(details, dict) else {}
+    in_details = usage.get("input_tokens_details")
+    in_details = in_details if isinstance(in_details, dict) else {}
 
-    read = usage.get("prompt_cache_hit_tokens")
-    if read is None:
-        read = details.get("cached_tokens")
-    if read is None:
-        read = usage.get("cached_tokens")
+    def _pick(candidates) -> int | None:
+        zero_seen = False
+        for raw in candidates:
+            if isinstance(raw, bool):
+                continue
+            val = _usage_int(raw)
+            if val is None or val < 0:
+                continue
+            if val > 0:
+                return val
+            zero_seen = True
+        return 0 if zero_seen else None
 
-    write = usage.get("prompt_cache_write_tokens")
-    if write is None:
-        write = usage.get("cache_creation_input_tokens")
-
-    return _usage_int(read), _usage_int(write)
+    read = _pick((
+        usage.get("prompt_cache_hit_tokens"),
+        details.get("cached_tokens"),
+        in_details.get("cached_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("cache_read_tokens"),
+        usage.get("cached_tokens"),
+        usage.get("cache"),
+    ))
+    write = _pick((
+        usage.get("prompt_cache_write_tokens"),
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_write_tokens"),
+        usage.get("cache_creation_tokens"),
+        details.get("cache_write_tokens"),
+        in_details.get("cache_write_tokens"),
+    ))
+    return read, write
 
 
 def _record_usage(model: str, ok: bool, t0: float, *,
@@ -4794,6 +5026,75 @@ async def list_models(authorization: Optional[str] = Header(default=None),
     return {"object": "list", "data": data}
 
 
+_MAX_CHAT_OUTPUT_LIMIT = (1 << 53) - 1
+
+
+def _resolve_chat_output_limit(payload: dict) -> tuple[int | None, Optional[JSONResponse]]:
+    """校验 max_tokens 与 max_completion_tokens 并归一化为上游认可的 max_tokens。"""
+    limit: int | None = None
+    for param in ("max_tokens", "max_completion_tokens"):
+        val = payload.get(param)
+        if val is None:
+            continue
+        if type(val) is not int or val < 1 or val > _MAX_CHAT_OUTPUT_LIMIT:
+            return None, JSONResponse(
+                status_code=400,
+                content={"error": {
+                    "message": f"{param} must be an integer between 1 and {_MAX_CHAT_OUTPUT_LIMIT}",
+                    "type": "invalid_request_error",
+                    "param": param,
+                }},
+            )
+        if limit is not None and val != limit:
+            return None, JSONResponse(
+                status_code=400,
+                content={"error": {
+                    "message": "max_tokens and max_completion_tokens must match when both are provided",
+                    "type": "invalid_request_error",
+                    "param": param,
+                }},
+            )
+        limit = val
+    return limit, None
+
+
+def _apply_custom_model_settings(body: dict, model_name: str, mapped_model: str) -> None:
+    """将控制台 model_settings.json 显式配置（思考强度/上下文限制）应用到三条路由请求体。"""
+    user_settings = _load_model_settings()
+    custom_cfg = user_settings.get(model_name) or user_settings.get(mapped_model) or {}
+
+    custom_effort = custom_cfg.get("reasoning_effort")
+    if custom_effort:
+        if custom_effort == "disable":
+            body.pop("reasoning_effort", None)
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        else:
+            body["reasoning_effort"] = custom_effort
+            if "chat_template_kwargs" not in body:
+                body["chat_template_kwargs"] = {"enable_thinking": True}
+
+    custom_ctx = custom_cfg.get("context_window")
+    if custom_ctx and isinstance(custom_ctx, int) and custom_ctx > 0:
+        if "max_tokens" not in body:
+            body["max_tokens"] = min(custom_ctx, 64000)
+
+
+def _should_retry_nonstream_tool_calls(collected: dict, attempt: int, max_attempts: int, rid: str) -> bool:
+    """非流式聚合若检测到 tool_calls 损坏且仍有重试预算，记录告警并返回 True 触发重试。"""
+    if attempt >= max_attempts - 1:
+        return False
+    choice = (collected.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    tcs = msg.get("tool_calls") or []
+    if not tcs:
+        return False
+    valid, reason = _validate_tool_calls(tcs)
+    if valid:
+        return False
+    _log(f"[{rid}] ⚠️ 非流式聚合检测到 tool_calls 损坏 ({reason})，自动重试 ({attempt + 1}/{max_attempts})...")
+    return True
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request,
                            authorization: Optional[str] = Header(default=None),
@@ -4827,7 +5128,12 @@ async def chat_completions(request: Request,
 
     # 构造后端 body：只透传已知的合法字段
     client_wants_stream = bool(payload.get("stream"))
+    out_limit, limit_err = _resolve_chat_output_limit(payload)
+    if limit_err is not None:
+        return limit_err
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
+    if out_limit is not None:
+        body["max_tokens"] = out_limit
     if body.get("tools"):
         body["tools"] = _harden_tools_schema(body["tools"])
     body["model"] = _normalize_model_name(body.get("model"))
@@ -4864,25 +5170,7 @@ async def chat_completions(request: Request,
         body["model"] = mapped_model
 
     # 应用用户在控制台配置的自定义参数（上下文限制/思考强度等）
-    user_settings = _load_model_settings()
-    custom_cfg = user_settings.get(model_name) or user_settings.get(mapped_model) or {}
-
-    # 1. 思考模式与思考强度
-    custom_effort = custom_cfg.get("reasoning_effort")
-    if custom_effort:
-        if custom_effort == "disable":
-            body.pop("reasoning_effort", None)
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        else:
-            body["reasoning_effort"] = custom_effort
-            if "chat_template_kwargs" not in body:
-                body["chat_template_kwargs"] = {"enable_thinking": True}
-
-    # 2. 上下文截断保护 / max_tokens
-    custom_ctx = custom_cfg.get("context_window")
-    if custom_ctx and isinstance(custom_ctx, int) and custom_ctx > 0:
-        if "max_tokens" not in body:
-            body["max_tokens"] = min(custom_ctx, 64000)
+    _apply_custom_model_settings(body, model_name, mapped_model)
 
     tool_names = [t.get("function", {}).get("name") for t in (payload.get("tools") or [])
                   if isinstance(t, dict)]
@@ -5034,6 +5322,11 @@ async def chat_completions(request: Request,
                                               requested_model=model_name, fallback_reason=fallback_reason)
                                 return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
                             collected, ttft_ms = await _collect_stream(r, t0)
+                            if _should_retry_nonstream_tool_calls(collected, attempt, max_attempts, rid):
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
                             # 空拒答（上游抽样误伤）：同账号重试，绝不切号（切号只会白烧另一账号额度）
                             if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
                                 blank_retries += 1
@@ -5192,23 +5485,7 @@ async def anthropic_messages(
         mapped_model = "fast-model"
         body["model"] = mapped_model
 
-    user_settings = _load_model_settings()
-    custom_cfg = user_settings.get(model_name) or user_settings.get(mapped_model) or {}
-
-    custom_effort = custom_cfg.get("reasoning_effort")
-    if custom_effort:
-        if custom_effort == "disable":
-            body.pop("reasoning_effort", None)
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        else:
-            body["reasoning_effort"] = custom_effort
-            if "chat_template_kwargs" not in body:
-                body["chat_template_kwargs"] = {"enable_thinking": True}
-
-    custom_ctx = custom_cfg.get("context_window")
-    if custom_ctx and isinstance(custom_ctx, int) and custom_ctx > 0:
-        if "max_tokens" not in body:
-            body["max_tokens"] = min(custom_ctx, 64000)
+    _apply_custom_model_settings(body, model_name, mapped_model)
 
     rid = os.urandom(4).hex()
     fast_tag = " | ⚡fast_mode" if is_fast_mode else ""
@@ -5352,6 +5629,11 @@ async def anthropic_messages(
                                               requested_model=model_name, fallback_reason=fallback_reason)
                                 return JSONResponse(status_code=r.status_code, content=_anthropic_error_body(raw, r.status_code))
                             collected, ttft_ms = await _collect_stream(r, t0)
+                            if _should_retry_nonstream_tool_calls(collected, attempt, max_attempts, rid):
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
                             # 空拒答（上游抽样误伤）：同账号重试，绝不切号
                             if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
                                 blank_retries += 1
@@ -5501,6 +5783,7 @@ async def openai_responses(
     # DeepSeek 思维链开关注入与多轮 reasoning_content 一致性回填（防 11133 与思维链丢失）
     body = inject_thinking(body)
     body = backfill_reasoning_content(body)
+    _apply_custom_model_settings(body, model_name, mapped_model)
 
     rid = os.urandom(4).hex()
     _log(f"[{rid}] ▶ RESPONSES /v1/responses {model_name} | stream={client_wants_stream}")
@@ -5661,6 +5944,11 @@ async def openai_responses(
                                 _record_usage(actual_model, False, t0, error=f"HTTP {r.status_code}", requested_model=model_name, fallback_reason=fallback_reason)
                                 return JSONResponse(status_code=r.status_code, content=_openai_error_body(raw, r.status_code))
                             collected, ttft_ms = await _collect_stream(r, t0)
+                            if _should_retry_nonstream_tool_calls(collected, attempt, max_attempts, rid):
+                                collected = None
+                                ttft_ms = None
+                                await _failover_jitter(rid)
+                                continue
                             # 空拒答（上游抽样误伤）：同账号重试，绝不切号
                             if _is_blank_refusal(collected) and blank_retries < _BLANK_REFUSAL_MAX_RETRIES and attempt + 1 < max_attempts:
                                 blank_retries += 1
@@ -5751,6 +6039,19 @@ def _log_finish(model_name: str, t0: float, result: dict, rid: str = "", *,
     _log_payload(f"{prefix}── RESPONSE BODY ──\n{json.dumps(result, ensure_ascii=False, indent=2)}")
 
 
+def _resolve_tool_slot_key(slots: dict[int, Any], tc: dict) -> int:
+    """为流式 tool_call 分片解析槽位 index：显式 index 优先；缺失 index 时按 call id 归并或新开槽位。"""
+    if isinstance(tc, dict) and tc.get("index") is not None:
+        return _tool_call_index(tc.get("index"))
+    tc_id = tc.get("id") if isinstance(tc, dict) else None
+    if tc_id:
+        for k, slot in slots.items():
+            if isinstance(slot, dict) and slot.get("id") == tc_id:
+                return int(k)
+        return (max(int(k) for k in slots) + 1) if slots else 0
+    return max(int(k) for k in slots) if slots else 0
+
+
 def _tool_call_index(value: Any) -> int:
     """把流式 tool_call 的 `index` 归一为 int。
 
@@ -5834,12 +6135,12 @@ async def _collect_stream(response: httpx.Response, t0: float = 0.0) -> tuple[di
                     ttft_ms = int((time.time() - t0) * 1000)  # 首个含内容 chunk 即 TTFT
                 content_parts.append(delta["content"])
             for tc in delta.get("tool_calls") or []:
-                idx = _tool_call_index(tc.get("index", 0))
+                idx = _resolve_tool_slot_key(tool_calls, tc)
                 slot = tool_calls.setdefault(idx, {"id": None, "name": None, "arguments": ""})
-                if tc.get("id"):
+                if tc.get("id") and not slot.get("id"):
                     slot["id"] = tc["id"]
                 fn = tc.get("function") or {}
-                if fn.get("name"):
+                if fn.get("name") and not slot.get("name"):
                     slot["name"] = fn["name"]
                 if fn.get("arguments"):
                     slot["arguments"] += fn["arguments"]
@@ -5978,12 +6279,14 @@ def _validate_tool_calls(tool_calls: list[dict] | None) -> tuple[bool, str]:
         if not name or not str(name).strip():
             return False, f"tool_calls[{i}].name 为空或缺失"
         args = fn.get("arguments", "")
-        # 腾讯后端流式损坏典型表现：空字符串或乱码分片导致的残缺 JSON
+        # 腾讯后端流式损坏典型表现：乱码分片导致的残缺 JSON 或非 object JSON
         if args is not None and str(args).strip():
             try:
-                json.loads(args)
+                parsed_args = json.loads(args)
             except Exception as exc:
                 return False, f"tool_calls[{i}].arguments 不是有效 JSON ({exc}): {args[:100]!r}"
+            if not isinstance(parsed_args, dict):
+                return False, f"tool_calls[{i}].arguments 必须为 JSON object ({type(parsed_args).__name__}): {str(args)[:100]!r}"
     return True, ""
 
 
@@ -6736,16 +7039,28 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
     coal = _ReasoningCoalescer()
     line_buf = _SseLineBuffer()
 
-    def _feed_and_coalesce(chunk: bytes):
+    def _feed_and_coalesce(chunk: bytes, *, flush: bool = False):
         """字节 chunk → 行缓冲 → 单趟事件解析/统计/清洗 → reasoning 合并 → (转发事件列表)。"""
         nonlocal buf, finish_reason, saw_filter, ttft_ms, attempt_saw_progress, saw_done, saw_tool_calls
         for line in line_buf.feed(chunk):
             buf += line + b"\n"
+        if flush:
+            for line in line_buf.flush():
+                buf += line + b"\n"
         # buf 现在累积了完整行；按空行切完整 SSE 事件
         events = []
         while b"\n\n" in buf:
             evt, buf = buf.split(b"\n\n", 1)
             events.append(evt)
+        if flush and buf.strip():
+            # EOF 残余未带空行收尾时，若是多条 data: 行粘在一起且不含控制头，按行拆出以免 JSON 与 [DONE] 粘连
+            lines_rem = [ln for ln in buf.split(b"\n") if ln.strip()]
+            has_ctrl = any(ln.lstrip().startswith((b"event:", b"id:", b"retry:")) for ln in lines_rem)
+            if has_ctrl:
+                events.append(buf.strip(b"\n"))
+            else:
+                events.extend(lines_rem)
+            buf = b""
         out: list[bytes] = []
         strip_empty = CONFIG.get("strip_empty_delta")
         coalesce_rc = CONFIG.get("coalesce_reasoning")
@@ -6811,14 +7126,22 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                     if not attempt_saw_progress and _progress_reached():
                         attempt_saw_progress = True
 
-                # 空 delta 清洗（若未改变则保留原行 bytes，避免 dumps 序列化）
+                # 空 delta 清洗 + 严格客户端兼容（含 usage 尾帧不得输出 "choices": []）
+                cur_changed = False
+                cur_obj = obj
                 if strip_empty:
-                    changed, new_obj = _sanitize_delta_obj(obj)
-                    if changed:
-                        any_changed = True
-                        cleaned_lines.append(b"data: " + json.dumps(new_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                    else:
-                        cleaned_lines.append(ln)
+                    cur_changed, cur_obj = _sanitize_delta_obj(obj)
+                if (
+                    isinstance(cur_obj, dict)
+                    and isinstance(cur_obj.get("usage"), dict)
+                    and cur_obj["usage"]
+                    and cur_obj.get("choices") == []
+                ):
+                    cur_obj = {**cur_obj, "choices": [{"index": 0, "delta": {}}]}
+                    cur_changed = True
+                if cur_changed:
+                    any_changed = True
+                    cleaned_lines.append(b"data: " + json.dumps(cur_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
                 else:
                     cleaned_lines.append(ln)
 
@@ -6997,7 +7320,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                                 while pending_events:
                                     yield pending_events.popleft()
                                 yield evt
-                        for evt in coal.flush():
+                        for evt in (*_feed_and_coalesce(b"", flush=True), *coal.flush()):
                             total_events += 1
                             if not attempt_saw_progress:
                                 pending_events.append(evt)

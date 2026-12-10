@@ -86,10 +86,13 @@ def responses_request_to_chat(body: dict) -> dict:
         chat["model"] = body["model"]
 
     tools = body.get("tools")
-    if tools and isinstance(tools, list):
+    has_tools = isinstance(tools, list) and bool(tools)
+    if has_tools:
         chat["tools"] = _convert_tools_for_chat(tools)
     if "tool_choice" in body:
-        chat["tool_choice"] = body["tool_choice"]
+        mapped_tc = _convert_tool_choice_for_chat(body["tool_choice"], has_tools=has_tools)
+        if mapped_tc is not None:
+            chat["tool_choice"] = mapped_tc
 
     # 透传常见控制参数
     for key in (
@@ -341,6 +344,30 @@ def _extract_content(content: Any) -> str | list[dict]:
     return result
 
 
+def _convert_tool_choice_for_chat(tc: Any, *, has_tools: bool) -> Any:
+    """将 Responses API 形状的 tool_choice 转为 Chat Completions 标准结构。"""
+    if not has_tools or tc is None:
+        return None
+    if isinstance(tc, str):
+        val = tc.strip()
+        if not val:
+            return None
+        low = val.lower()
+        return low if low in ("auto", "none", "required") else val
+    if isinstance(tc, dict):
+        typ = str(tc.get("type") or "").strip().lower()
+        if typ in ("auto", "none", "required"):
+            return typ
+        if typ == "function":
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "").strip()
+            if name:
+                return {"type": "function", "function": {"name": name}}
+            return None
+        return tc
+    return None
+
+
 def _convert_tools_for_chat(tools: list) -> list:
     """将 Responses 格式的 tools 转为 Chat Completions 嵌套格式。"""
     result = []
@@ -496,13 +523,14 @@ class ResponsesStreamConverter:
                 }))
 
             # 工具调用增量（P0-2：上游可能下发 "tool_calls": null，必须 None 安全）
+            from converter import _resolve_tool_slot_key
             for tc in delta.get("tool_calls") or []:
-                idx = _tool_index(tc.get("index", 0))
+                idx = _resolve_tool_slot_key(self._tool_calls, tc)
                 if idx not in self._tool_calls:
                     # P0-3：从单调计数器分配，message 与 function_call 永不共享 index
                     oi = self._alloc_output_index()
                     self._tool_calls[idx] = {
-                        "id": tc.get("id", ""),
+                        "id": tc.get("id") or "",
                         "name": "",
                         "args": "",
                         "fc_id": _rand_id("fc_"),
@@ -510,10 +538,10 @@ class ResponsesStreamConverter:
                         "emitted": False,
                     }
                 slot = self._tool_calls[idx]
-                if tc.get("id"):
+                if tc.get("id") and not slot.get("id"):
                     slot["id"] = tc["id"]
-                fn = tc.get("function", {})
-                if fn.get("name"):
+                fn = tc.get("function") or {}
+                if fn.get("name") and not slot.get("name"):
                     slot["name"] = fn["name"]
 
                 if not slot["emitted"]:
@@ -669,14 +697,7 @@ class ResponsesStreamConverter:
             if tc.get("emitted"):
                 output.append(self._build_fc_item(tc, status))
 
-        usage = None
-        if self._usage:
-            u = self._usage
-            usage = {
-                "input_tokens": u.get("prompt_tokens", u.get("input_tokens", 0)),
-                "output_tokens": u.get("completion_tokens", u.get("output_tokens", 0)),
-                "total_tokens": u.get("total_tokens", 0),
-            }
+        usage = _build_responses_usage(self._usage)
 
         return {
             "id": self.resp_id,
@@ -687,6 +708,30 @@ class ResponsesStreamConverter:
             "output": output,
             "usage": usage,
         }
+
+
+def _build_responses_usage(raw_usage: dict | None) -> dict | None:
+    """将 Chat usage 转为 Responses usage，并按实际观测附加 input_tokens_details / output_tokens_details。"""
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return None
+    u = raw_usage
+    usage: dict[str, Any] = {
+        "input_tokens": u.get("prompt_tokens", u.get("input_tokens", 0)),
+        "output_tokens": u.get("completion_tokens", u.get("output_tokens", 0)),
+        "total_tokens": u.get("total_tokens", 0),
+    }
+    from converter import _usage_cache_counts
+    cache_read, _ = _usage_cache_counts(u)
+    if cache_read is not None:
+        usage["input_tokens_details"] = {"cached_tokens": cache_read}
+    reasoning_val = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if reasoning_val is None:
+        reasoning_val = (u.get("output_tokens_details") or {}).get("reasoning_tokens")
+    if reasoning_val is None:
+        reasoning_val = u.get("reasoning_tokens")
+    if isinstance(reasoning_val, int) and not isinstance(reasoning_val, bool) and reasoning_val >= 0:
+        usage["output_tokens_details"] = {"reasoning_tokens": reasoning_val}
+    return usage
 
 
 def chat_response_to_responses(chat_resp: dict, model: str = "") -> dict:
@@ -716,14 +761,7 @@ def chat_response_to_responses(chat_resp: dict, model: str = "") -> dict:
             "status": "completed",
         })
 
-    usage = None
-    if "usage" in chat_resp:
-        u = chat_resp["usage"]
-        usage = {
-            "input_tokens": u.get("prompt_tokens", 0),
-            "output_tokens": u.get("completion_tokens", 0),
-            "total_tokens": u.get("total_tokens", 0),
-        }
+    usage = _build_responses_usage(chat_resp.get("usage"))
 
     return {
         "id": chat_resp.get("id") or _rand_id("resp_"),

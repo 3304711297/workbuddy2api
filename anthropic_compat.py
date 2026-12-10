@@ -525,6 +525,35 @@ def strip_anthropic_sidecar(target: Any) -> Any:
     return target
 
 
+def translate_usage_to_anthropic(
+    raw_usage: dict | None,
+    *,
+    output_tokens_override: int | None = None,
+) -> Dict[str, Any]:
+    """将 Chat usage 转为 Anthropic 口径：input_tokens 扣除缓存读写，仅在存在观测值时写缓存键。"""
+    u = raw_usage if isinstance(raw_usage, dict) else {}
+    from converter import _usage_cache_counts
+    cache_read, cache_write = _usage_cache_counts(u)
+    raw_in = u.get("prompt_tokens")
+    if raw_in is None:
+        raw_in = u.get("input_tokens", 0)
+    raw_out = output_tokens_override
+    if raw_out is None:
+        raw_out = u.get("completion_tokens")
+        if raw_out is None:
+            raw_out = u.get("output_tokens", 0)
+    plain_in = max(int(raw_in or 0) - (cache_read or 0) - (cache_write or 0), 0)
+    out: Dict[str, Any] = {
+        "input_tokens": plain_in,
+        "output_tokens": int(raw_out or 0),
+    }
+    if cache_read is not None:
+        out["cache_read_input_tokens"] = cache_read
+    if cache_write is not None:
+        out["cache_creation_input_tokens"] = cache_write
+    return out
+
+
 def translate_openai_response_to_anthropic(openai_resp: dict) -> dict:
     """Translate an OpenAI /v1/chat/completions response to Anthropic /v1/messages format.
 
@@ -607,15 +636,8 @@ def translate_openai_response_to_anthropic(openai_resp: dict) -> dict:
     else:
         stop_reason = "end_turn"
 
-    # Usage
-    raw_usage = openai_resp.get("usage", {})
-    usage = {
-        "input_tokens": raw_usage.get("prompt_tokens", 0),
-        "output_tokens": raw_usage.get("completion_tokens", 0),
-    }
-    details = raw_usage.get("prompt_tokens_details") or {}
-    if "cached_tokens" in details:
-        usage["cache_read_input_tokens"] = details["cached_tokens"]
+    # Usage（Anthropic 规范：input_tokens 不含缓存读写部分，仅在有观测值时附带缓存字段）
+    usage = translate_usage_to_anthropic(openai_resp.get("usage"))
 
     return {
         "id": msg_id,
