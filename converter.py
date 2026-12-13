@@ -4998,7 +4998,8 @@ async def api_snapshots(limit: int = 100,
 
 @app.get("/v1/models")
 async def list_models(authorization: Optional[str] = Header(default=None),
-                     x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
+                     x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key"),
+                     request: Request = None):  # type: ignore
     _check_auth(authorization, x_api_key)
     dynamic_models = await _fetch_remote_models()
     settings = _load_model_settings()
@@ -5023,6 +5024,22 @@ async def list_models(authorization: Optional[str] = Header(default=None),
         if ctx is not None:
             item["context_length"] = ctx
         data.append(item)
+    if request is not None and (bool(request.headers.get("anthropic-version")) or "beta" in request.query_params):
+        anthropic_data = [
+            {
+                "type": "model",
+                "id": item["id"],
+                "display_name": item["id"],
+                "created_at": "2025-01-01T00:00:00Z",
+            }
+            for item in data
+        ]
+        return {
+            "data": anthropic_data,
+            "has_more": False,
+            "first_id": anthropic_data[0]["id"] if anthropic_data else None,
+            "last_id": anthropic_data[-1]["id"] if anthropic_data else None,
+        }
     return {"object": "list", "data": data}
 
 
@@ -5349,12 +5366,21 @@ async def chat_completions(request: Request,
                 raise
             except httpx.HTTPError as e:
                 err_payload = getattr(e, "raw", None) or str(e)
-                if attempt < max_attempts - 1:
-                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                if isinstance(e, UpstreamInBandError) and _is_content_policy_violation(200, err_payload):
+                    _log(f"[{rid}] ⚠️ 上游带内内容安全审核拦截 (11140)，不切号直接返回客户端")
+                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                  requested_model=model_name, fallback_reason=fallback_reason)
+                    return JSONResponse(status_code=400, content=_safe_err_raw(err_payload.encode("utf-8", "replace"), 400))
+                err_status = 200 if isinstance(e, UpstreamInBandError) else 502
+                failover_attempted = bool(rotator and attempt < max_attempts - 1)
+                if failover_attempted:
+                    failover = _call_failover(rotator, uid, model_name, err_status, err_payload, attempt=attempt)
                     if failover:
                         uid, headers = failover
                         await _failover_jitter(rid)
                         continue
+                if isinstance(e, UpstreamInBandError):
+                    _record_inband_penalty(rotator, uid, model_name, err_payload, failover_attempted)
                 _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
                 _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
                               requested_model=model_name, fallback_reason=fallback_reason)
@@ -5649,12 +5675,24 @@ async def anthropic_messages(
                 raise
             except httpx.HTTPError as e:
                 err_payload = getattr(e, "raw", None) or str(e)
-                if attempt < max_attempts - 1:
-                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                if isinstance(e, UpstreamInBandError) and _is_content_policy_violation(200, err_payload):
+                    _log(f"[{rid}] ⚠️ 上游带内内容安全审核拦截 (11140)，不切号直接返回客户端")
+                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                  requested_model=model_name, fallback_reason=fallback_reason)
+                    return JSONResponse(
+                        status_code=400,
+                        content={"type": "error", "error": {"type": "invalid_request_error", "message": "上游内容安全审核未通过 (11140)，请调整提示词后重试"}},
+                    )
+                err_status = 200 if isinstance(e, UpstreamInBandError) else 502
+                failover_attempted = bool(rotator and attempt < max_attempts - 1)
+                if failover_attempted:
+                    failover = _call_failover(rotator, uid, model_name, err_status, err_payload, attempt=attempt)
                     if failover:
                         uid, headers = failover
                         await _failover_jitter(rid)
                         continue
+                if isinstance(e, UpstreamInBandError):
+                    _record_inband_penalty(rotator, uid, model_name, err_payload, failover_attempted)
                 _log(f"[{rid}] ✗ 网络错误 | {model_name} | {e}")
                 _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
                               requested_model=model_name, fallback_reason=fallback_reason)
@@ -5965,12 +6003,20 @@ async def openai_responses(
                 raise
             except httpx.HTTPError as e:
                 err_payload = getattr(e, "raw", None) or str(e)
-                if attempt < max_attempts - 1 and rotator:
-                    failover = _call_failover(rotator, uid, model_name, 502, err_payload, attempt=attempt)
+                if isinstance(e, UpstreamInBandError) and _is_content_policy_violation(200, err_payload):
+                    _log(f"[{rid}] ⚠️ 上游带内内容安全审核拦截 (11140)，不切号直接返回客户端")
+                    _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)", requested_model=model_name, fallback_reason=fallback_reason)
+                    return JSONResponse(status_code=400, content=_safe_err_raw(err_payload.encode("utf-8", "replace"), 400))
+                err_status = 200 if isinstance(e, UpstreamInBandError) else 502
+                failover_attempted = bool(rotator and attempt < max_attempts - 1)
+                if failover_attempted:
+                    failover = _call_failover(rotator, uid, model_name, err_status, err_payload, attempt=attempt)
                     if failover:
                         uid, headers = failover
                         await _failover_jitter(rid)
                         continue
+                if isinstance(e, UpstreamInBandError):
+                    _record_inband_penalty(rotator, uid, model_name, err_payload, failover_attempted)
                 _record_usage(actual_model, False, t0, error=f"upstream error: {e}", requested_model=model_name, fallback_reason=fallback_reason)
                 raise HTTPException(status_code=502, detail={"error": {"message": f"upstream error: {e}", "type": "api_error"}})
     finally:
@@ -6078,6 +6124,48 @@ def _tool_call_index(value: Any) -> int:
     return 0
 
 
+def _extract_sse_error_frame(obj: Any) -> Optional[str]:
+    """识别 HTTP 200 SSE 流里的内嵌错误帧并返回紧凑 JSON 字符串；正常数据帧返回 None。
+
+    仅当帧不含有效 choices 时判定：
+      1. 标准 ``{"error": {...}}`` 错误帧；
+      2. 顶层业务信封 ``{"code": <非零>, "msg"/"message"/"displayMsg": ...}``。
+    携带 choices 的数据帧与纯 usage 帧（无 error 且无非零 code）一律返回 None。
+    """
+    if not isinstance(obj, dict) or obj.get("choices"):
+        return None
+    if isinstance(obj.get("error"), dict):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    code = obj.get("code")
+    if code is not None and not isinstance(code, bool) and str(code).strip() not in ("", "0"):
+        if any(k in obj for k in ("msg", "message", "displayMsg")) or _authoritative_code(obj) is not None:
+            return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return None
+
+
+def _record_inband_penalty(
+    rotator,
+    uid: str,
+    model_name: str,
+    err_payload: str,
+    failover_attempted: bool,
+) -> None:
+    """对 HTTP 200 内嵌错误帧记账：内容审核不动账号；风控/限流/额度耗尽即使 mode=off 也留冷却记录。"""
+    if _is_content_policy_violation(200, err_payload):
+        return
+    if _is_account_restriction(200, err_payload):
+        if not failover_attempted:
+            if uid:
+                _record_account_restriction(uid, model_name, err_payload)
+            if rotator:
+                realm, healthy, known_realms = _restriction_scope_for_accounts(
+                    rotator.get_all_accounts(), uid, model=model_name
+                )
+                _note_account_restriction(uid, realm, realm_pool_size=healthy, known_realms=known_realms)
+        return
+    _record_rate_limit(model_name, err_payload, uid=uid, status_code=200)
+
+
 async def _collect_stream(response: httpx.Response, t0: float = 0.0) -> tuple[dict, int | None]:
     """消费后端的 OpenAI SSE 流，聚合成单个非流式 chat.completion 对象。
 
@@ -6095,6 +6183,7 @@ async def _collect_stream(response: httpx.Response, t0: float = 0.0) -> tuple[di
     model: str | None = None
     finish_reason: str | None = None
     usage: dict | None = None
+    frame_err_raw: str | None = None
     # 非 SSE 探测缓冲：仅在「尚未见到任何 `data:` 行」时累积，见到后立即释放，
     # 因此正常流式路径的额外内存开销恒为 0（不会缓存整段长流）。
     saw_sse = False
@@ -6118,6 +6207,8 @@ async def _collect_stream(response: httpx.Response, t0: float = 0.0) -> tuple[di
             chunk = json.loads(data)
         except json.JSONDecodeError:
             continue
+        if frame_err_raw is None:
+            frame_err_raw = _extract_sse_error_frame(chunk)
         model = chunk.get("model") or model
         if chunk.get("usage"):
             usage = chunk["usage"]
@@ -6161,6 +6252,16 @@ async def _collect_stream(response: httpx.Response, t0: float = 0.0) -> tuple[di
     # UpstreamInBandError，交给上方的 httpx.HTTPError 分支处置（换号 / 记失败 / 协议化错误）。
     if not saw_sse:
         return _parse_non_sse_body("".join(probe_lines), model), ttft_ms
+
+    # 流内 200 错误帧且零实质产出（正文/推理/tool_calls 全空）：不能吞成 UpstreamEmptyStreamError
+    # 或伪成功，必须把原错误载荷带回上层走冷却与换号重试；若已有真实产出则保留已交付内容。
+    has_deliverables = bool(
+        (content_parts and any(content_parts))
+        or (reasoning_parts and any(reasoning_parts))
+        or tool_calls
+    )
+    if frame_err_raw is not None and not has_deliverables:
+        raise UpstreamInBandError(frame_err_raw, 200)
 
     # 空流哨兵：见过 SSE 行，但整段没有任何实质内容（只有 [DONE] / 空 delta）→ 抛错。
     # 不这么做就会返回「200 + content:null」的假成功，把上游故障伪装成「模型回答为空」。
@@ -6485,14 +6586,26 @@ async def _safe_stream_upstream(url: str, headers: dict, body: dict,
                         continue
         except httpx.HTTPError as e:
             err_payload = getattr(e, "raw", None) or str(e)
-            if rotator and attempt < max_attempts - 1:
-                failover = _call_failover(rotator, curr_uid, model_name, 502, err_payload, attempt=attempt)
+            if isinstance(e, UpstreamInBandError) and _is_content_policy_violation(200, err_payload):
+                _log(f"{prefix}⚠️ 上游带内内容安全审核拦截 (11140)，不切号直接返回客户端流式错误帧")
+                _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                              retry_count=retry_count, retry_reason=retry_reason,
+                              requested_model=requested_model or model_name,
+                              fallback_reason=fallback_reason)
+                yield _err_event(err_payload.encode("utf-8", "replace"), 400)
+                return
+            err_status = 200 if isinstance(e, UpstreamInBandError) else 502
+            failover_attempted = bool(rotator and attempt < max_attempts - 1)
+            if failover_attempted:
+                failover = _call_failover(rotator, curr_uid, model_name, err_status, err_payload, attempt=attempt)
                 if failover:
                     curr_uid, curr_headers = failover
                     if on_account_switched:
                         on_account_switched(curr_uid)
                     await _failover_jitter(rid)
                     continue
+            if isinstance(e, UpstreamInBandError):
+                _record_inband_penalty(rotator, curr_uid, model_name, err_payload, failover_attempted)
             _log(f"{prefix}✗ 网络错误 | {model_name} | {e}")
             _record_usage(actual_model, False, t0, error=f"upstream error: {e}",
                           retry_count=retry_count, retry_reason=retry_reason,
@@ -7039,9 +7152,11 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
     coal = _ReasoningCoalescer()
     line_buf = _SseLineBuffer()
 
+    inband_err_raw: str | None = None
+
     def _feed_and_coalesce(chunk: bytes, *, flush: bool = False):
         """字节 chunk → 行缓冲 → 单趟事件解析/统计/清洗 → reasoning 合并 → (转发事件列表)。"""
-        nonlocal buf, finish_reason, saw_filter, ttft_ms, attempt_saw_progress, saw_done, saw_tool_calls
+        nonlocal buf, finish_reason, saw_filter, ttft_ms, attempt_saw_progress, saw_done, saw_tool_calls, inband_err_raw
         for line in line_buf.feed(chunk):
             buf += line + b"\n"
         if flush:
@@ -7094,6 +7209,13 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                     cleaned_lines.append(ln)
                     continue
 
+                err_raw = _extract_sse_error_frame(obj)
+                if err_raw is not None:
+                    if inband_err_raw is None:
+                        inband_err_raw = err_raw
+                    any_changed = True
+                    break
+
                 # 统计信息单趟就地提取（消灭二次全量 JSON 反序列化）
                 if obj.get("usage"):
                     usage.update(obj["usage"])
@@ -7145,12 +7267,17 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                 else:
                     cleaned_lines.append(ln)
 
+            if inband_err_raw is not None and not cleaned_lines:
+                break
+
             # 事件组装与 reasoning 处理
             cleaned_evt = b"\n".join(cleaned_lines) + b"\n\n" if any_changed else (evt + b"\n\n")
             if not coalesce_rc:
                 out.append(cleaned_evt)
             else:
                 out += coal.feed(cleaned_evt)
+            if inband_err_raw is not None:
+                break
 
         return out
 
@@ -7212,7 +7339,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
 
     def _reset_attempt_state() -> None:
         """丢弃本轮的缓冲与统计，为新一次尝试腾出干净状态。"""
-        nonlocal buf, finish_reason, ttft_ms, err_msg, attempt_saw_progress, saw_filter, total_events, saw_done, saw_tool_calls, line_buf
+        nonlocal buf, finish_reason, ttft_ms, err_msg, attempt_saw_progress, saw_filter, total_events, saw_done, saw_tool_calls, line_buf, inband_err_raw
         pending_events.clear()
         attempt_content.clear()
         tool_names.clear()
@@ -7222,6 +7349,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
         finish_reason = None
         ttft_ms = None
         err_msg = None
+        inband_err_raw = None
         attempt_saw_progress = False
         total_events = 0
         saw_done = False
@@ -7320,14 +7448,56 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                                 while pending_events:
                                     yield pending_events.popleft()
                                 yield evt
-                        for evt in (*_feed_and_coalesce(b"", flush=True), *coal.flush()):
-                            total_events += 1
+                            if inband_err_raw is not None:
+                                break
+                        if inband_err_raw is None:
+                            for evt in (*_feed_and_coalesce(b"", flush=True), *coal.flush()):
+                                total_events += 1
+                                if not attempt_saw_progress:
+                                    pending_events.append(evt)
+                                    continue
+                                while pending_events:
+                                    yield pending_events.popleft()
+                                yield evt
+                        if inband_err_raw is not None:
                             if not attempt_saw_progress:
-                                pending_events.append(evt)
-                                continue
+                                pending_events.clear()
+                                if _is_content_policy_violation(200, inband_err_raw):
+                                    _log(f"{prefix}⚠️ 上游流内内容安全审核拦截 (11140)，不切号直接返回客户端流式错误帧")
+                                    _record_usage_once(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
+                                                       requested_model=requested_model or model_name,
+                                                       fallback_reason=fallback_reason)
+                                    yield _err_event(inband_err_raw.encode("utf-8", "replace"), 400)
+                                    return
+                                failover_attempted = bool(rotator and attempt < max_attempts - 1)
+                                if failover_attempted:
+                                    failover = _call_failover(rotator, curr_uid, model_name, 200, inband_err_raw, attempt=attempt)
+                                    if failover:
+                                        curr_uid, curr_headers = failover
+                                        if on_account_switched:
+                                            on_account_switched(curr_uid)
+                                        _reset_attempt_state()
+                                        await _failover_jitter(rid)
+                                        continue
+                                _record_inband_penalty(rotator, curr_uid, model_name, inband_err_raw, failover_attempted)
+                                err_msg = _truncate(inband_err_raw, 200)
+                                _record_usage_once(actual_model, False, t0, error=err_msg,
+                                                   requested_model=requested_model or model_name,
+                                                   fallback_reason=fallback_reason)
+                                yield _err_event(
+                                    json.dumps(_openai_error_body(inband_err_raw, 502), ensure_ascii=False).encode("utf-8"),
+                                    502,
+                                )
+                                return
+                            _record_inband_penalty(rotator, curr_uid, model_name, inband_err_raw, failover_attempted=False)
+                            err_msg = _truncate(inband_err_raw, 200)
                             while pending_events:
                                 yield pending_events.popleft()
-                            yield evt
+                            yield _err_event(
+                                json.dumps(_openai_error_body(inband_err_raw, 502), ensure_ascii=False).encode("utf-8"),
+                                502,
+                            )
+                            break
                         # 空流哨兵：连一个成帧事件都没收到 ⇒ 上游故障，绝不伪装成空回答。
                         # 判据刻意放在观察窗判定**之前**：完全空流与「空拒答」是两回事
                         # （后者有 content_filter + 拒答文案），空流连帧都没有。
@@ -7572,6 +7742,32 @@ async def checkin_status(
     return {"ok": True, "data": body.get("data") or {}}
 
 
+_CST_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _now_cst() -> datetime.datetime:
+    return datetime.datetime.now(_CST_TZ)
+
+
+def _is_checkin_activity_closed(st: dict) -> bool:
+    """仅当 active 明确为 False 且 end_time 可解析为 CST 过去时刻时判定活动已结束，其余 fail-open。"""
+    if not isinstance(st, dict) or st.get("active") is not False:
+        return False
+    end_raw = str(st.get("end_time") or "").strip()
+    if not end_raw:
+        return False
+    now = _now_cst()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.datetime.strptime(end_raw, fmt).replace(tzinfo=_CST_TZ)
+        except ValueError:
+            continue
+        if fmt == "%Y-%m-%d":
+            dt = dt + datetime.timedelta(days=1) - datetime.timedelta(seconds=1)
+        return now > dt
+    return False
+
+
 @app.post("/api/checkin/claim")
 async def checkin_claim(
     authorization: Optional[str] = Header(default=None),
@@ -7582,20 +7778,31 @@ async def checkin_claim(
     def _do_claim():
         cred = _get_checkin_cred()
         headers = cred.get_headers()
-        # 先查活动状态：今日已签到则不再发领取请求（幂等 + 减少无效风控暴露）
+        # 先查活动状态：今日已签到或活动已明确结束则不再发领取请求（幂等 + 减少无效风控暴露）
         st_body = _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
         st = (st_body.get("data") or {}) if st_body.get("code") in (0, None) else {}
         if st.get("today_checked_in"):
-            return None, st
-        return _checkin_post(_upstream_url(_CHECKIN_CLAIM_PATH, headers), headers), st
+            return "already_claimed", None, st
+        if _is_checkin_activity_closed(st):
+            return "event_ended", None, st
+        return None, _checkin_post(_upstream_url(_CHECKIN_CLAIM_PATH, headers), headers), st
     try:
-        body, st = await asyncio.to_thread(_do_claim)
-        if body is None:
+        skip_status, body, st = await asyncio.to_thread(_do_claim)
+        if skip_status == "already_claimed":
             return {
                 "ok": False,
                 "status": "already_claimed",
                 "msg": "今天已签到，请明天再来",
                 "credit": st.get("today_credit") or 0,
+                "streak_days": st.get("streak_days") or 0,
+                "activity": {"active": st.get("active"), "end_time": st.get("end_time")},
+            }
+        if skip_status == "event_ended":
+            return {
+                "ok": False,
+                "status": "event_ended",
+                "msg": "签到活动已结束",
+                "credit": 0,
                 "streak_days": st.get("streak_days") or 0,
                 "activity": {"active": st.get("active"), "end_time": st.get("end_time")},
             }

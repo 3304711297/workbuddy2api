@@ -710,26 +710,55 @@ class ResponsesStreamConverter:
         }
 
 
+def _pick_nonneg_int(*values: Any) -> int | None:
+    """从候选值里取出第一个合法的非负整数（显式拒绝 bool / None / 负数 / 非数字串）。"""
+    for val in values:
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            if val >= 0:
+                return val
+            continue
+        if isinstance(val, float):
+            if val >= 0 and val == val:
+                return int(val)
+            continue
+        if isinstance(val, str):
+            s = val.strip()
+            if s.isdigit():
+                return int(s)
+    return None
+
+
 def _build_responses_usage(raw_usage: dict | None) -> dict | None:
     """将 Chat usage 转为 Responses usage，并按实际观测附加 input_tokens_details / output_tokens_details。"""
     if not isinstance(raw_usage, dict) or not raw_usage:
         return None
     u = raw_usage
+    in_tokens = _pick_nonneg_int(u.get("prompt_tokens"), u.get("input_tokens"))
+    out_tokens = _pick_nonneg_int(u.get("completion_tokens"), u.get("output_tokens"))
+    tot_tokens = _pick_nonneg_int(u.get("total_tokens"))
     usage: dict[str, Any] = {
-        "input_tokens": u.get("prompt_tokens", u.get("input_tokens", 0)),
-        "output_tokens": u.get("completion_tokens", u.get("output_tokens", 0)),
-        "total_tokens": u.get("total_tokens", 0),
+        "input_tokens": in_tokens if in_tokens is not None else 0,
+        "output_tokens": out_tokens if out_tokens is not None else 0,
+        "total_tokens": tot_tokens if tot_tokens is not None else 0,
     }
     from converter import _usage_cache_counts
     cache_read, _ = _usage_cache_counts(u)
     if cache_read is not None:
         usage["input_tokens_details"] = {"cached_tokens": cache_read}
-    reasoning_val = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
-    if reasoning_val is None:
-        reasoning_val = (u.get("output_tokens_details") or {}).get("reasoning_tokens")
-    if reasoning_val is None:
-        reasoning_val = u.get("reasoning_tokens")
-    if isinstance(reasoning_val, int) and not isinstance(reasoning_val, bool) and reasoning_val >= 0:
+
+    comp_details = u.get("completion_tokens_details")
+    out_details = u.get("output_tokens_details")
+    comp_rt = _pick_nonneg_int(comp_details.get("reasoning_tokens")) if isinstance(comp_details, dict) else None
+    out_rt = _pick_nonneg_int(out_details.get("reasoning_tokens")) if isinstance(out_details, dict) else None
+    top_rt = _pick_nonneg_int(u.get("reasoning_tokens"))
+    alias_rt = _pick_nonneg_int(u.get("completion_thinking_tokens"))
+
+    reasoning_val = comp_rt if comp_rt is not None else (out_rt if out_rt is not None else top_rt)
+    if (reasoning_val is None or reasoning_val == 0) and alias_rt is not None and alias_rt > 0:
+        reasoning_val = alias_rt
+    if reasoning_val is not None:
         usage["output_tokens_details"] = {"reasoning_tokens": reasoning_val}
     return usage
 
