@@ -112,6 +112,8 @@ class BackgroundTokenRefresher:
             auth = session.get("auth") if isinstance(session.get("auth"), dict) else session
             if not isinstance(auth, dict):
                 return False
+            if auth.get("invalidReason"):
+                return False
 
             now = time.time()
             timestamps = []

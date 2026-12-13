@@ -29,6 +29,7 @@ pub struct AccountItem {
     pub enterprise_name: Option<String>,
     pub token_expires_at: i64,
     pub token_expired: bool,
+    pub token_invalid_reason: Option<String>,
     pub is_active: bool,
     pub last_updated: i64,
 }
@@ -85,6 +86,7 @@ fn merge_refreshed_auth(session: &mut serde_json::Value, new_data: &serde_json::
                     obj.insert(k.clone(), v.clone());
                 }
             }
+            obj.remove("invalidReason");
         }
         normalize_auth_expiry(auth_mut, now_ms);
     }
@@ -222,6 +224,12 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
             .get("auth")
             .map(|auth| auth_token_expiry(auth, now_ms))
             .unwrap_or((0, true));
+        let token_invalid_reason = val
+            .pointer("/auth/invalidReason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let is_active = uid == &st.active_uid;
 
         list.push(AccountItem {
@@ -231,6 +239,7 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
             enterprise_name: enterprise,
             token_expires_at: exp,
             token_expired: expired,
+            token_invalid_reason,
             is_active,
             last_updated: now_ms,
         });
@@ -306,6 +315,32 @@ pub(crate) fn format_refresh_failure_detail(status: u16, raw_body: &str) -> Stri
     format!("刷新失败（HTTP {status}，kind={kind}，非 JSON 响应）：{snippet}")
 }
 
+fn is_definitive_refresh_dead(
+    status: u16,
+    body: Option<&serde_json::Value>,
+    raw_body: &str,
+) -> bool {
+    let Some(obj) = body.and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if obj.get("code").and_then(|v| v.as_i64()) == Some(0) && obj.get("data").is_some() {
+        return false;
+    }
+    let kind = refresh_dead_kind(raw_body);
+    matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153") || status == 401
+}
+
+fn mark_account_invalid_reason(uid: &str, detail: &str) {
+    let _guard = super::shared::lock_accounts();
+    let mut st = load_accounts_state();
+    if let Some(session) = st.accounts.get_mut(uid) {
+        if let Some(auth_obj) = session.get_mut("auth").and_then(|v| v.as_object_mut()) {
+            auth_obj.insert("invalidReason".into(), serde_json::json!(detail));
+            let _ = save_accounts_state(&st);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, String> {
     let (target_uid, access_token, refresh_token, uid_str, upstream_base) = {
@@ -362,7 +397,11 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
         Err(_) => return Err(format_refresh_failure_detail(status, &raw_text)),
     };
     if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        return Err(format_refresh_failure_detail(status, &raw_text));
+        let detail = format_refresh_failure_detail(status, &raw_text);
+        if is_definitive_refresh_dead(status, Some(&body), &raw_text) {
+            mark_account_invalid_reason(&target_uid, &detail);
+        }
+        return Err(detail);
     }
 
     if let Some(new_data) = body.get("data") {
@@ -514,5 +553,36 @@ mod tests {
         let non_json = format_refresh_failure_detail(500, &utf8_long);
         assert!(non_json.contains("kind=non_json"));
         assert_eq!(non_json.split("：").nth(1).unwrap().chars().count(), 120);
+    }
+
+    #[test]
+    fn definitive_dead_detection_skips_gateway_html_and_merge_clears_invalid_reason() {
+        let revoked_raw = r#"{"code":12153,"msg":"invalid_grant: refresh token revoked"}"#;
+        let revoked_json: serde_json::Value = serde_json::from_str(revoked_raw).unwrap();
+        assert!(is_definitive_refresh_dead(401, Some(&revoked_json), revoked_raw));
+        assert!(is_definitive_refresh_dead(200, Some(&revoked_json), revoked_raw));
+
+        // 网关 HTML 拦截绝不可误标永久吊销
+        assert!(!is_definitive_refresh_dead(401, None, "<html>401 Authorization Required</html>"));
+        // 502 未知错误不可误标永久吊销
+        let err_502 = r#"{"code":500,"msg":"internal error"}"#;
+        let err_502_json: serde_json::Value = serde_json::from_str(err_502).unwrap();
+        assert!(!is_definitive_refresh_dead(502, Some(&err_502_json), err_502));
+
+        // 刷新成功后 merge_refreshed_auth 必须清掉遗留的 invalidReason
+        let mut session = json!({
+            "account": { "uid": "u1" },
+            "auth": {
+                "accessToken": "old",
+                "refreshToken": "old-rt",
+                "invalidReason": "HTTP 401，code=12153，kind=revoked：revoked",
+            }
+        });
+        merge_refreshed_auth(
+            &mut session,
+            &json!({"accessToken": "new", "refreshToken": "new-rt", "expiresIn": 3600}),
+            1_794_000_000_000_i64,
+        );
+        assert!(session.pointer("/auth/invalidReason").is_none());
     }
 }

@@ -23,9 +23,10 @@ def test_all_python_upstream_calls_are_region_aware():
     # 刷新 ×2、出站头判定、模型清单、计费，共 5 处
     assert py.count("_backend_for_auth(auth)") == 5
     assert "_fetch_billing_usage(token, uid, auth=auth)" in py
-    assert py.count("_upstream_url(_CHECKIN_STATUS_PATH, headers)") == 2
-    assert py.count("_upstream_url(_CHECKIN_CLAIM_PATH, headers)") == 1
-    assert "f\"{BACKEND}/v2/chat/completions\"" not in py
+    assert py.count("_checkin_post_with_retry(cred, _CHECKIN_STATUS_PATH)") == 2
+    assert py.count("_checkin_post_with_retry(cred, _CHECKIN_CLAIM_PATH)") == 1
+    assert "_upstream_url(path, headers)" in py and "_upstream_url(path, new_headers)" in py
+    assert 'f"{BACKEND}/v2/chat/completions"' not in py
     assert "_BILLING_URL = " not in py
     assert "\n_MODELS_URL = " not in py
 

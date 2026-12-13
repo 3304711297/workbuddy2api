@@ -39,6 +39,7 @@ export interface AccountItem {
   enterprise_name?: string | null;
   token_expires_at: number;
   token_expired: boolean;
+  token_invalid_reason?: string | null;
   is_active: boolean;
   last_updated: number;
 }

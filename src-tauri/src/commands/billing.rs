@@ -609,6 +609,26 @@ pub fn model_save_config(model_id: String, _context_window: Option<i64>, reasoni
 // 积分查询 (Usage & Quota)
 // ---------------------------------------------------------------------------
 
+fn parse_usage_query_response(status: u16, raw_text: &str) -> Result<serde_json::Value, String> {
+    if status == 401 {
+        return Err("积分查询鉴权失效（HTTP 401），请刷新 Token 或重新网页授权登录".to_string());
+    }
+    let body: serde_json::Value = serde_json::from_str(raw_text).map_err(|e| {
+        if !(200..300).contains(&status) {
+            format!("积分接口返回 HTTP {status}")
+        } else {
+            e.to_string()
+        }
+    })?;
+    if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
+        return Err(format!("积分查询失败: {}", body.get("msg").unwrap_or(&body)));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("积分接口返回 HTTP {status}"));
+    }
+    Ok(body)
+}
+
 #[tauri::command]
 pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
     let st = load_accounts_state();
@@ -634,10 +654,9 @@ pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
         .await
         .map_err(|e| format!("积分接口连接失败: {e}"))?;
 
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        return Err(format!("积分查询失败: {}", body.get("msg").unwrap_or(&body)));
-    }
+    let status = resp.status().as_u16();
+    let raw_text = resp.text().await.map_err(|e| format!("读取积分响应失败: {e}"))?;
+    let body = parse_usage_query_response(status, &raw_text)?;
     let data = body.get("data").ok_or("积分响应缺少 data 字段")?;
 
     let mut total = 0.0f64;
@@ -932,5 +951,16 @@ mod reasoning_matrix_tests {
         assert_eq!(badges.len(), 2);
         assert_eq!(badges[0].kind, "night_free");
         assert_eq!(badges[1].kind, "night_discount");
+    }
+
+    #[test]
+    fn usage_query_response_surfaces_401_html_cleanly() {
+        let err = parse_usage_query_response(
+            401,
+            "<html><head><title>401 Authorization Required</title></head></html>",
+        )
+        .unwrap_err();
+        assert!(err.contains("401"));
+        assert!(err.contains("授权") || err.contains("登录"));
     }
 }

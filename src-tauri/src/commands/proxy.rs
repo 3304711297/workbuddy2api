@@ -1174,6 +1174,49 @@ fn forward_failure_message(code: u16) -> Option<String> {
     }
 }
 
+fn extract_json_nonempty_str(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 从内核非 2xx 响应体中提取真实错误原因（401/403 始终保留客户端密钥核对提示；
+/// 503/502 等优先解包 JSON `error`/`detail`/`msg`，避免一律吞成「内核返回 HTTP 503」）。
+fn extract_forward_error_message(code: u16, body_text: &str) -> String {
+    if classify_status(code) == Some(ForwardFailure::Unauthorized) {
+        return forward_failure_message(code)
+            .unwrap_or_else(|| format!("内核返回 HTTP {code}"));
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body_text) {
+        for ptr in [
+            "/error",
+            "/error/message",
+            "/detail",
+            "/detail/error/message",
+            "/detail/message",
+            "/msg",
+            "/message",
+        ] {
+            if let Some(msg) = extract_json_nonempty_str(val.pointer(ptr)) {
+                return msg;
+            }
+        }
+    }
+    let trimmed = body_text.trim();
+    if !trimmed.is_empty() && !trimmed.to_lowercase().contains("<html") {
+        let snippet: String = trimmed.chars().take(200).collect();
+        return format!("内核返回 HTTP {code}: {snippet}");
+    }
+    forward_failure_message(code).unwrap_or_else(|| format!("内核返回 HTTP {code}"))
+}
+
+async fn read_forward_failure(resp: reqwest::Response) -> String {
+    let code = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    extract_forward_error_message(code, &body)
+}
+
 /// 拉取反代自曝的上游频率限制状态（GET /api/rate_limit，code 6004 冷却与滚动用量）。
 /// 老版内核无该端点时返回 Ok(null)，由前端按「数据不可用」优雅降级。
 #[tauri::command]
@@ -1190,8 +1233,7 @@ pub async fn proxy_rate_limit(port: u16) -> Result<Option<serde_json::Value>, St
         Ok(r) if classify_status(r.status().as_u16()) == Some(ForwardFailure::NotFound) => Ok(None),
         // ⚠️ 401 不能并进上面的降级：密钥不符时静默隐藏整张限流卡，用户只看到功能消失、
         // 无从得知该去核对密钥（旧实现即如此，等于惩罚配置了鉴权的用户）。
-        Ok(r) => Err(forward_failure_message(r.status().as_u16())
-            .unwrap_or_else(|| format!("内核返回 HTTP {}", r.status().as_u16()))),
+        Ok(r) => Err(read_forward_failure(r).await),
         Err(_) => Ok(None), // 连接层失败：内核未运行 → 按「不可用」降级
     }
 }
@@ -1204,8 +1246,8 @@ pub async fn proxy_checkin_claim(port: u16) -> Result<serde_json::Value, String>
     let req = authorize(super::shared::local_client(20).post(&url), configured_api_key().as_deref());
     let resp = req.send().await.map_err(|e| e.to_string())?;
     // 仅失败响应才报错；成功（2xx）直接解析 JSON（曾因把 200 也判为失败导致签到不可用）
-    if let Some(msg) = forward_failure_message(resp.status().as_u16()) {
-        return Err(msg);
+    if is_failure_status(resp.status().as_u16()) {
+        return Err(read_forward_failure(resp).await);
     }
     resp.json().await.map_err(|e| e.to_string())
 }
@@ -1217,8 +1259,8 @@ pub async fn proxy_checkin_status(port: u16) -> Result<serde_json::Value, String
     let url = format!("http://127.0.0.1:{port}/api/checkin/status");
     let req = authorize(super::shared::local_client(20).get(&url), configured_api_key().as_deref());
     let resp = req.send().await.map_err(|e| e.to_string())?;
-    if let Some(msg) = forward_failure_message(resp.status().as_u16()) {
-        return Err(msg);
+    if is_failure_status(resp.status().as_u16()) {
+        return Err(read_forward_failure(resp).await);
     }
     resp.json().await.map_err(|e| e.to_string())
 }
@@ -2003,6 +2045,33 @@ mod test_chat_probe_tests {
         assert_eq!(classify_status(500), Some(ForwardFailure::Other(500)));
         // 成功状态不得产生失败分级（否则会被当成 Err 抛给前端）
         assert_eq!(classify_status(200), None);
+    }
+
+    #[test]
+    fn extract_forward_error_message_unwraps_kernel_503_json_instead_of_opaque_status() {
+        // 回归：内核 503 JSON 带了清晰 `error` 文案（如上游 401/revoked），Rust 端不能吞掉正文只报「内核返回 HTTP 503」
+        let extracted = extract_forward_error_message(
+            503,
+            r#"{"ok":false,"error":"账号登录态已失效，自动刷新失败（kind=revoked），请重新网页授权登录","auth_invalid":true}"#,
+        );
+        assert!(extracted.contains("kind=revoked"));
+        assert!(extracted.contains("重新网页授权登录"));
+        assert!(!extracted.contains("内核返回 HTTP 503"));
+
+        // detail / nested error.message 也应正确解包
+        assert_eq!(
+            extract_forward_error_message(502, r#"{"detail":{"error":{"message":"bad upstream"}}}"#),
+            "bad upstream"
+        );
+        // 客户端 API Key 401 必须保留「服务设置 / 密钥」提示，不得被通用 JSON 覆盖
+        let m401 = extract_forward_error_message(401, r#"{"detail":{"error":{"message":"invalid api key"}}}"#);
+        assert!(m401.contains("密钥") && m401.contains("服务设置"));
+        // 空响应或纯 HTML 回退到「内核返回 HTTP {code}」
+        assert_eq!(extract_forward_error_message(503, ""), "内核返回 HTTP 503");
+        assert_eq!(
+            extract_forward_error_message(503, "<html><body>503 Service Unavailable</body></html>"),
+            "内核返回 HTTP 503"
+        );
     }
 
     #[test]

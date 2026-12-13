@@ -372,6 +372,109 @@ describe('AccountsView', () => {
     expect(checkinBtn.textContent).toContain('每日签到');
     expect(checkinBtn.textContent).not.toContain('今日已签到');
   });
+
+  test('token_invalid_reason 存在时不再误报绿色「凭据有效」，并展示重新登录入口与刷新吊销联动', async () => {
+    let invalidReason: string | null = null;
+    const toastSpy = vi.spyOn(app, 'setOAuthDrawerOpen');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [
+          {
+            uid: 'u1',
+            nickname: '晚街',
+            is_active: true,
+            token_expired: false,
+            token_expires_at: Math.floor(Date.now() / 1000) + 86400 * 20,
+            token_invalid_reason: invalidReason,
+            last_updated: 1,
+          },
+        ];
+      }
+      if (cmd === 'usage_query') {
+        throw new Error('积分查询鉴权失效（HTTP 401），请刷新 Token 或重新网页授权登录');
+      }
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') return { ok: true, data: { today_checked_in: false, active: true } };
+      if (cmd === 'accounts_refresh_token') {
+        invalidReason = 'HTTP 401，code=12153，kind=revoked：invalid_grant: refresh token revoked';
+        throw new Error('刷新失败（HTTP 401，code=12153，kind=revoked）：invalid_grant: refresh token revoked');
+      }
+      return {};
+    });
+
+    await app.checkHealth();
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // usage_query 401 报错应清晰展示在活跃账号卡内
+    expect(screen.getByText(/积分查询鉴权失效/)).toBeInTheDocument();
+
+    // 点击刷新 Token 遇到 12153/revoked → 立即刷新 accounts_list 并切换为「需重登」红标
+    await fireEvent.click(screen.getByRole('button', { name: '刷新 Token' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.queryByText(/凭据有效/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/需重登/).length).toBeGreaterThan(0);
+
+    const reloginBtns = screen.getAllByRole('button', { name: /重新.*登录/ });
+    expect(reloginBtns.length).toBeGreaterThan(0);
+    await fireEvent.click(reloginBtns[0]);
+    expect(toastSpy).toHaveBeenCalledWith(true);
+    toastSpy.mockRestore();
+  });
+
+  test('签到遭遇真实内核错误信息时透传原因并在认证失败后同步刷新账号列表', async () => {
+    let invalidReason: string | null = null;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [
+          {
+            uid: 'u1',
+            nickname: '晚街',
+            is_active: true,
+            token_expired: false,
+            token_expires_at: Math.floor(Date.now() / 1000) + 86400 * 20,
+            token_invalid_reason: invalidReason,
+            last_updated: 1,
+          },
+        ];
+      }
+      if (cmd === 'usage_query') return { uid: 'u1', nickname: '晚街', total: 100, remain: 80, used: 20, is_paid_user: true, packages: [] };
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') return { ok: true, data: { today_checked_in: false, active: true } };
+      if (cmd === 'proxy_checkin_claim') {
+        invalidReason = 'HTTP 401，code=12153，kind=revoked：invalid_grant: refresh token revoked';
+        throw new Error('账号登录态已失效，自动刷新失败（kind=revoked），请重新网页授权登录');
+      }
+      return {};
+    });
+
+    await app.checkHealth();
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    await fireEvent.click(document.getElementById('btn-daily-checkin') as HTMLButtonElement);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.getAllByText(/需重登/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/凭据有效/)).not.toBeInTheDocument();
+  });
 });
 
 

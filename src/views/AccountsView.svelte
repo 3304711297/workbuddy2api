@@ -27,6 +27,7 @@
   let accountsError = $state<string | null>(null);
   let loading = $state(false);
   let usageSummary = $state<AccountUsageSummary | null>(null);
+  let usageError = $state<string | null>(null);
   let rateLimit = $state<RateLimitPayload | null>(null);
   let rateLimitError = $state<string | null>(null);
 
@@ -88,6 +89,27 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  function isCredentialUnusable(acc: AccountItem): boolean {
+    return Boolean(acc.token_expired || acc.token_invalid_reason);
+  }
+
+  function isRevokedOrAuthErrorMsg(msg: string): boolean {
+    if (/kind=gateway_html/.test(msg)) return false;
+    return /kind=(revoked|expired|invalid_grant)|code=12153|授权已失效|被吊销|重新网页授权登录/.test(msg);
+  }
+
+  async function reloadAccountsListQuietly() {
+    try {
+      const latest = await invokeTauri<AccountItem[]>('accounts_list', {});
+      if (Array.isArray(latest)) {
+        accounts = latest;
+        accountsError = null;
+      }
+    } catch {
+      // 保留已有列表，避免覆盖主错误提示
+    }
+  }
+
   async function refreshCheckinStatus() {
     if (!app.running) return;
     const seq = checkinSeq.next();
@@ -128,6 +150,10 @@
 
         if (usageRes.status === 'fulfilled') {
           usageSummary = usageRes.value ?? null;
+          usageError = null;
+        } else {
+          usageSummary = null;
+          usageError = String(usageRes.reason);
         }
       }
 
@@ -182,7 +208,11 @@
       }
     } catch (err) {
       if (checkinClaimSeq.isCurrent(claimSeq) && app.running) {
-        toast.push(`签到请求失败: ${String(err)}`, 'error');
+        const msg = String(err);
+        toast.push(`签到请求失败: ${msg}`, 'error');
+        if (/401|授权|吊销|revoked|12153|登录/.test(msg)) {
+          void reloadAccountsListQuietly();
+        }
       }
     } finally {
       checkinPending = false;
@@ -203,7 +233,13 @@
       toast.push('Token 刷新成功', 'success');
       await loadAll();
     } catch (err) {
-      toast.push(`刷新 Token 失败: ${String(err)}`, 'error');
+      const msg = String(err);
+      if (isRevokedOrAuthErrorMsg(msg)) {
+        toast.push(`刷新 Token 失败（请重新网页授权登录）: ${msg}`, 'error');
+      } else {
+        toast.push(`刷新 Token 失败: ${msg}`, 'error');
+      }
+      await reloadAccountsListQuietly();
     } finally {
       refreshingTokenUid = null;
     }
@@ -404,14 +440,25 @@
       <div class="card-header">
         <h2 id="active-account-title" class="card-title">当前活跃账号与积分包</h2>
         {#if activeAccount}
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            disabled={refreshingTokenUid !== null}
-            onclick={() => void refreshToken(activeAccount.uid)}
-          >
-            {refreshingTokenUid === activeAccount.uid ? '刷新中...' : '刷新 Token'}
-          </button>
+          <div class="toolbar-group">
+            {#if activeAccount.token_invalid_reason}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                onclick={() => app.setOAuthDrawerOpen(true)}
+              >
+                重新登录
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              disabled={refreshingTokenUid !== null}
+              onclick={() => void refreshToken(activeAccount.uid)}
+            >
+              {refreshingTokenUid === activeAccount.uid ? '刷新中...' : '刷新 Token'}
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -425,10 +472,23 @@
         </div>
         <div class="metric-row">
           <span class="muted">凭据状态</span>
-          <span class="badge" class:badge-danger={activeAccount.token_expired} class:badge-ok={!activeAccount.token_expired}>
-            {activeAccount.token_expired ? '已过期' : '有效'} · {formatExpire(activeAccount.token_expires_at)}
+          <span
+            class="badge"
+            class:badge-danger={isCredentialUnusable(activeAccount)}
+            class:badge-ok={!isCredentialUnusable(activeAccount)}
+          >
+            {activeAccount.token_invalid_reason
+              ? '授权已吊销/失效（需重登）'
+              : activeAccount.token_expired
+                ? '已过期'
+                : '有效'} · {formatExpire(activeAccount.token_expires_at)}
           </span>
         </div>
+        {#if activeAccount.token_invalid_reason}
+          <div class="badge badge-danger" style="white-space: normal; font-size: 11.5px;">
+            账号授权已失效（{activeAccount.token_invalid_reason}），请点击「重新登录」恢复
+          </div>
+        {/if}
       {/if}
 
       {#if usageSummary}
@@ -454,6 +514,8 @@
             {/each}
           </div>
         {/if}
+      {:else if activeAccount && usageError}
+        <p class="card-desc text-danger" style="font-size: 12px;">{usageError}</p>
       {/if}
     </section>
 
@@ -642,11 +704,16 @@
             </div>
             <div class="mono muted" style="font-size: 11px;">UID: {acc.uid}</div>
             <div style="font-size: 11.5px;">
-              <span class={acc.token_expired ? 'text-danger' : 'text-success'}>
-                {acc.token_expired ? '凭据已过期' : '凭据有效'}
+              <span class={isCredentialUnusable(acc) ? 'text-danger' : 'text-success'}>
+                {acc.token_invalid_reason ? '凭据已失效（需重登）' : acc.token_expired ? '凭据已过期' : '凭据有效'}
               </span>
               <span class="muted"> · {formatExpire(acc.token_expires_at)}</span>
             </div>
+            {#if acc.token_invalid_reason}
+              <div class="text-danger" style="font-size: 11px;" title={acc.token_invalid_reason}>
+                {acc.token_invalid_reason}
+              </div>
+            {/if}
 
             {#if cooldowns.length > 0}
               <div class="toolbar-group">
@@ -659,6 +726,15 @@
             {/if}
 
             <div class="toolbar-group" style="margin-top: auto;">
+              {#if acc.token_invalid_reason}
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onclick={() => app.setOAuthDrawerOpen(true)}
+                >
+                  重新登录
+                </button>
+              {/if}
               {#if !acc.is_active}
                 <button
                   type="button"

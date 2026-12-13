@@ -514,13 +514,16 @@ def _get_credential_readiness(session: dict) -> int:
     """评估会话的凭据可用性等级（数字越小越优先）：
     0: READY_INSTANT: access token 有效且未过期（无需即时网络调用）
     1: READY_REFRESHABLE / UNKNOWN: 处于刷新窗口或无 auth 显式声明（向下兼容纯额度 mock）
-    2: UNREADY: access token 缺失且无有效 refreshToken（或 refresh token 确定已过期）
+    2: UNREADY: 已明确吊销/失效、或 access token 缺失且无有效 refreshToken
     """
     if not isinstance(session, dict):
         return 1
     auth = session.get("auth")
     if not isinstance(auth, dict) or not auth:
         return 1
+
+    if auth.get("invalidReason"):
+        return 2
 
     token = auth.get("token") or auth.get("accessToken")
     refresh_token = auth.get("refreshToken")
@@ -822,6 +825,56 @@ def _refresh_failure_detail(status: int, data) -> str:
     return f"HTTP {status}，kind={_refresh_dead_kind(data)}（{shape}）：{_truncate(_sanitize_log_text(str(data)), 120)}"
 
 
+def _is_definitive_refresh_dead(status: int, data) -> bool:
+    """仅当上游返回结构化 JSON 明确判定凭据吊销/失效/12153 时返回 True。
+
+    网关边缘 HTML 拦截（kind=gateway_html）与非 JSON 异常返回 False，避免误判为永久失效。
+    """
+    if not isinstance(data, dict):
+        return False
+    if data.get("code") == 0 and data.get("data"):
+        return False
+    kind = _refresh_dead_kind(data)
+    return kind in ("revoked", "expired", "invalid_grant", "12153") or status == 401
+
+
+def _set_account_invalid_reason(uid: str, detail: str | None) -> bool:
+    """向真源 accounts.json 的对应账号写入或清除 auth.invalidReason。"""
+    if not uid:
+        return False
+    global _accounts_sig
+    with _ACCOUNTS_FILE_LOCK:
+        acc_path = _accounts_file()
+        if not acc_path.is_file():
+            return False
+        try:
+            cfg = json.loads(acc_path.read_text(encoding="utf-8-sig"))
+            accounts = cfg.get("accounts")
+            if not isinstance(accounts, dict) or uid not in accounts or not isinstance(accounts[uid], dict):
+                return False
+            auth = accounts[uid].get("auth")
+            if not isinstance(auth, dict):
+                if detail is None:
+                    return False
+                auth = {}
+                accounts[uid]["auth"] = auth
+            if detail is None:
+                if "invalidReason" not in auth:
+                    return False
+                auth.pop("invalidReason", None)
+            else:
+                if auth.get("invalidReason") == detail:
+                    return False
+                auth["invalidReason"] = detail
+            _atomic_write_json(acc_path, cfg)
+            _accounts_sig = (0.0, 0)
+            _read_all_accounts(force=True)
+            return True
+        except Exception as exc:
+            _log(f"更新账号 invalidReason 失败: {exc}", level="debug")
+            return False
+
+
 class CredentialManager:
     """从 auth 文件或 accounts.json 读取凭据；token 临近过期时自动刷新并回写。"""
 
@@ -997,7 +1050,12 @@ class CredentialManager:
             data = r.text or ""
         if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
             kind = _refresh_dead_kind(data)
-            err = RuntimeError(f"刷新 token 失败（{_refresh_failure_detail(r.status_code, data)}）")
+            detail = _refresh_failure_detail(r.status_code, data)
+            if _is_definitive_refresh_dead(r.status_code, data):
+                target_uid = str((s.get("account") or {}).get("uid") or "")
+                _set_account_invalid_reason(target_uid, detail)
+                self._cached = None
+            err = RuntimeError(f"刷新 token 失败（{detail}）")
             is_fatal = (
                 r.status_code in (400, 401, 403)
                 or kind in ("revoked", "expired", "invalid_grant", "12153")
@@ -1005,7 +1063,8 @@ class CredentialManager:
             if is_fatal:
                 setattr(err, "_fatal_auth_rejection", True)
             raise err
-        new_auth = data["data"]
+        new_auth = dict(data["data"])
+        new_auth.pop("invalidReason", None)
         # 继承部分字段
         new_auth["domain"] = new_auth.get("domain") or auth.get("domain")
         new_auth["lastRefreshTime"] = int(time.time() * 1000)
@@ -1108,15 +1167,18 @@ class CredentialManager:
                     pass
             return ok
 
-    def _refresh_session_tokens(self, uid: str, session: dict):
+    def _refresh_session_tokens(self, uid: str, session: dict, *, force: bool = False):
         uid_lock = self._get_uid_refresh_lock(uid)
         with uid_lock:
             # 获得锁后二次检查：可能上一并发请求已完成刷新并落盘，避免重复网络调用
+            old_auth = (session.get("auth") or {}) if isinstance(session, dict) else {}
+            old_lr = old_auth.get("lastRefreshTime")
             _, accounts = _read_all_accounts(force=True)
             fresh_session = accounts.get(uid, session)
             fresh_auth = (fresh_session.get("auth") or {}) if isinstance(fresh_session, dict) else {}
             if fresh_auth and not _auth_is_expired(fresh_auth):
-                return
+                if not force or (fresh_auth.get("lastRefreshTime") and fresh_auth.get("lastRefreshTime") != old_lr):
+                    return
 
             auth = fresh_auth or session.get("auth") or {}
             account = (fresh_session.get("account") or session.get("account") or {}) if isinstance(fresh_session, dict) else (session.get("account") or {})
@@ -1139,9 +1201,14 @@ class CredentialManager:
                 # 网关/边缘层直接回 HTML 页不是「异常」：与 _refresh 同口径带死法标签，便于分辨吊销与拦截
                 data = r.text or ""
             if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
-                _log(f"刷新账号 {uid[:8]}... 响应异常（{_refresh_failure_detail(r.status_code, data)}）")
+                detail = _refresh_failure_detail(r.status_code, data)
+                _log(f"刷新账号 {uid[:8]}... 响应异常（{detail}）")
+                if _is_definitive_refresh_dead(r.status_code, data):
+                    _set_account_invalid_reason(uid, detail)
+                    self._cached = None
                 return
-            new_auth = data["data"]
+            new_auth = dict(data["data"])
+            new_auth.pop("invalidReason", None)
             new_auth["domain"] = new_auth.get("domain") or auth.get("domain")
             new_auth["lastRefreshTime"] = int(time.time() * 1000)
             if not new_auth.get("expiresAt") and new_auth.get("expiresIn"):
@@ -1173,6 +1240,77 @@ class CredentialManager:
             "token_expires_at": exp,
             "token_expired": self._is_expired(),
         }
+
+
+def _recover_session_on_401(cred, uid: str, rid: str = "") -> dict | None:
+    """上游返回 HTTP 401 时尝试强制刷新一次对应账号凭据；成功返回新请求头，失败则落盘吊销状态。"""
+    if not cred:
+        return None
+    target_uid = uid or ""
+    if not target_uid and hasattr(cred, "get_active_uid"):
+        try:
+            target_uid = cred.get_active_uid() or ""
+        except Exception:
+            target_uid = ""
+    refresh_fn = getattr(cred, "_refresh", None)
+    if not callable(refresh_fn):
+        return None
+
+    session = None
+    if target_uid and hasattr(cred, "list_all_accounts"):
+        try:
+            for u, sess in cred.list_all_accounts():
+                if u == target_uid and isinstance(sess, dict):
+                    session = sess
+                    break
+        except Exception:
+            session = None
+    if session is None and hasattr(cred, "peek_active_session"):
+        try:
+            session = cred.peek_active_session()
+        except Exception:
+            session = None
+    if not isinstance(session, dict):
+        return None
+    auth = session.get("auth") or {}
+    if not (isinstance(auth, dict) and str(auth.get("refreshToken") or "").strip()):
+        return None
+
+    prefix = f"[{rid}] " if rid else ""
+    active_uid = getattr(cred, "get_active_uid", lambda: "")()
+    if target_uid and active_uid and target_uid != active_uid and hasattr(cred, "_refresh_session_tokens"):
+        try:
+            cred._refresh_session_tokens(target_uid, session, force=True)
+            _, accounts = _read_all_accounts(force=True)
+            fresh = accounts.get(target_uid) or {}
+            fresh_auth = fresh.get("auth") or {}
+            if fresh_auth.get("invalidReason"):
+                _log(f"{prefix}⚠️ 账号 {target_uid[:8]}... 授权已失效或被吊销，请重新网页授权登录")
+                return None
+            if fresh_auth.get("lastRefreshTime") != auth.get("lastRefreshTime") or not _auth_is_expired(fresh_auth):
+                if hasattr(cred, "get_headers_for_uid"):
+                    _log(f"{prefix}♻️ 账号 {target_uid[:8]}... 遇 HTTP 401 自动刷新凭据成功，重试请求")
+                    return cred.get_headers_for_uid(target_uid)
+        except Exception as exc:
+            _log(f"{prefix}⚠️ 账号 {target_uid[:8]}... 401 后刷新失败: {exc}")
+        return None
+
+    lock = getattr(cred, "_lock", None)
+    try:
+        with (lock if lock is not None else nullcontext()):
+            refresh_fn()
+        _log(f"{prefix}♻️ 账号 {target_uid[:8] if target_uid else 'active'}... 遇 HTTP 401 自动刷新凭据成功，重试请求")
+        if target_uid and hasattr(cred, "get_headers_for_uid"):
+            return cred.get_headers_for_uid(target_uid)
+        return cred.get_headers()
+    except Exception as exc:
+        _log(f"{prefix}⚠️ 账号 {target_uid[:8] if target_uid else 'active'}... 401 后刷新失败（需重新授权登录）: {exc}")
+        return None
+
+
+async def _async_recover_session_on_401(cred_or_rotator, uid: str, rid: str = "") -> dict | None:
+    mgr = getattr(cred_or_rotator, "cred_mgr", None) or cred_or_rotator or CONFIG.get("cred")
+    return await asyncio.to_thread(_recover_session_on_401, mgr, uid, rid)
 
 
 # ---------------------------------------------------------------------------
@@ -3082,6 +3220,8 @@ async def _fetch_billing_usage(access_token: str, uid: str, *, auth: dict | None
             r = await c.post(f"{_backend_for_auth(auth)}{BILLING_SUMMARY_PATH}", headers=headers, json={})
     except httpx.HTTPError as e:
         return {"error": f"计费接口网络失败: {e}"}
+    if r.status_code == 401:
+        return {"error": "计费接口 HTTP 401（账号授权已失效，请刷新 Token 或重新网页授权登录）"}
     if r.status_code != 200:
         return {"error": f"计费接口 HTTP {r.status_code}"}
     try:
@@ -4548,14 +4688,25 @@ class AccountRotator:
                 return active_uid, headers
 
             elif effective_mode in ("failover", "expire_priority"):
-                if _is_account_cooldown(active_uid, model) or effective_mode == "expire_priority":
-                    if candidates:
-                        top_tier = self._get_top_tier_uids(candidates)
+                all_accs_map = dict(all_accs)
+                active_unready = (
+                    _get_credential_readiness(all_accs_map.get(active_uid) or {}) >= 2
+                    if active_uid and active_uid in all_accs_map
+                    else False
+                )
+                healthy_cands = [
+                    u for u in candidates
+                    if _get_credential_readiness(all_accs_map.get(u) or {}) < 2
+                ]
+                if _is_account_cooldown(active_uid, model) or (active_unready and healthy_cands) or effective_mode == "expire_priority":
+                    pick_pool = healthy_cands if healthy_cands else candidates
+                    if pick_pool:
+                        top_tier = self._get_top_tier_uids(pick_pool)
                         if len(top_tier) > 1:
                             self._req_counter += 1
                             target_uid = top_tier[self._req_counter % len(top_tier)]
                         else:
-                            target_uid = candidates[0]
+                            target_uid = pick_pool[0]
                         if target_uid != active_uid and hasattr(self.cred_mgr, "switch_active_account"):
                             self.cred_mgr.switch_active_account(target_uid)
                             active_uid = target_uid
@@ -4607,7 +4758,8 @@ class AccountRotator:
             or _is_credit_exhausted_signal(status_code, err_text)
             or _is_account_fault_signal(status_code, err_text)
         )
-        if not is_rate_limited:
+        is_auth_401 = (status_code == 401)
+        if not is_rate_limited and not is_auth_401:
             return None
         if self.mode not in ("failover", "roundrobin"):
             return None
@@ -4627,10 +4779,12 @@ class AccountRotator:
             current_attempt = attempt if attempt is not None else self._failover_counter
             if current_attempt >= budget:
                 _log(f"⚠️ [{model}] 已达重试预算上限 ({budget}次, err_code={err_code})，停止换号重试", level="debug")
-                _record_rate_limit(model, err_text, uid=current_uid, status_code=status_code)
+                if not is_auth_401 or is_rate_limited:
+                    _record_rate_limit(model, err_text, uid=current_uid, status_code=status_code)
                 return None
 
-            _record_rate_limit(model, err_text, uid=current_uid, status_code=status_code)
+            if not is_auth_401 or is_rate_limited:
+                _record_rate_limit(model, err_text, uid=current_uid, status_code=status_code)
             if not self.cred_mgr:
                 return None
             all_accs = self.get_all_accounts()
@@ -4638,8 +4792,11 @@ class AccountRotator:
                 return None
 
             candidates = [u for u in self.get_candidate_uids_tiered(model) if u != current_uid]
+            if is_auth_401:
+                acc_map = dict(all_accs)
+                candidates = [u for u in candidates if _get_credential_readiness(acc_map.get(u) or {}) < 2]
             if not candidates:
-                _log(f"⚠️ [多账号调度] 账号 {current_uid[:8] if current_uid else '当前'}... 触发限流，但无其他可用就绪账号（模型 {model} 全池冷却）")
+                _log(f"⚠️ [多账号调度] 账号 {current_uid[:8] if current_uid else '当前'}... 失败 (HTTP {status_code})，但无其他可用就绪账号")
                 return None
 
             # 外部架构审查防雪崩优化：在同最高优先级层内轮换平摊，避免所有并发请求同时冲撞同一账号
@@ -5286,6 +5443,7 @@ async def chat_completions(request: Request,
     max_attempts = retry_budget + 1
     blank_retries = 0
     fallback_tried = False
+    auth_refresh_tried = False
     actual_model = body["model"]
     fallback_reason = None
     collected = None
@@ -5305,6 +5463,12 @@ async def chat_completions(request: Request,
                                 err_str = raw.decode('utf-8', 'replace')
                                 _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
                                 _log(f"[{rid}] ── ERROR BODY ──\n{err_str}", level="debug")
+                                if r.status_code == 401 and not auth_refresh_tried and attempt < max_attempts - 1:
+                                    auth_refresh_tried = True
+                                    refreshed_hdrs = await _async_recover_session_on_401(cred, uid, rid)
+                                    if refreshed_hdrs:
+                                        headers = refreshed_hdrs
+                                        continue
                                 if _is_content_policy_violation(r.status_code, err_str):
                                     _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
                                     _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
@@ -5601,6 +5765,7 @@ async def anthropic_messages(
     max_attempts = retry_budget + 1
     blank_retries = 0
     fallback_tried = False
+    auth_refresh_tried = False
     actual_model = body["model"]
     fallback_reason = None
     collected = None
@@ -5619,6 +5784,12 @@ async def anthropic_messages(
                                 raw = await r.aread()
                                 err_str = raw.decode('utf-8', 'replace')
                                 _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
+                                if r.status_code == 401 and not auth_refresh_tried and attempt < max_attempts - 1:
+                                    auth_refresh_tried = True
+                                    refreshed_hdrs = await _async_recover_session_on_401(cred, uid, rid)
+                                    if refreshed_hdrs:
+                                        headers = refreshed_hdrs
+                                        continue
                                 if _is_content_policy_violation(r.status_code, err_str):
                                     _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
                                     _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
@@ -5932,6 +6103,7 @@ async def openai_responses(
     max_attempts = retry_budget + 1
     blank_retries = 0
     fallback_tried = False
+    auth_refresh_tried = False
     actual_model = body["model"]
     fallback_reason = None
     collected = None
@@ -5950,6 +6122,12 @@ async def openai_responses(
                                 raw = await r.aread()
                                 err_str = raw.decode("utf-8", "replace")
                                 _log(f"[{rid}] ✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str, 200)}")
+                                if r.status_code == 401 and not auth_refresh_tried and attempt < max_attempts - 1:
+                                    auth_refresh_tried = True
+                                    refreshed_hdrs = await _async_recover_session_on_401(cred, uid, rid)
+                                    if refreshed_hdrs:
+                                        headers = refreshed_hdrs
+                                        continue
                                 if _is_content_policy_violation(r.status_code, err_str):
                                     _log(f"[{rid}] ⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端")
                                     _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
@@ -6507,6 +6685,7 @@ async def _safe_stream_upstream(url: str, headers: dict, body: dict,
     prefix = f"[{rid}] " if rid else ""
     max_attempts = (rotator.get_retry_budget(model_name) if rotator else 2) + 1
     fallback_tried = False
+    auth_refresh_tried = False
     actual_model = body.get("model", model_name)
     fallback_reason = None
     collected = None
@@ -6527,6 +6706,12 @@ async def _safe_stream_upstream(url: str, headers: dict, body: dict,
                         raw = await r.aread()
                         err_str = raw.decode("utf-8", "replace")
                         _log(f"{prefix}✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str,200)}")
+                        if r.status_code == 401 and not auth_refresh_tried and attempt < max_attempts - 1:
+                            auth_refresh_tried = True
+                            refreshed_hdrs = await _async_recover_session_on_401(rotator, curr_uid, rid)
+                            if refreshed_hdrs:
+                                curr_headers = refreshed_hdrs
+                                continue
                         if _is_content_policy_violation(r.status_code, err_str):
                             _log(f"{prefix}⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端流式错误帧")
                             _record_usage(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
@@ -7284,6 +7469,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
     retry_budget = rotator.get_retry_budget(model_name) if rotator else 1
     max_attempts = retry_budget + 1
     fallback_tried = False
+    auth_refresh_tried = False
     fallback_notified = False
     actual_model = body.get("model", model_name)
     fallback_reason = None
@@ -7387,6 +7573,13 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                             err_str = err.decode("utf-8", "replace")
                             _log(f"{prefix}✗ HTTP {r.status_code} | {model_name} | {_truncate(err_str,200)}")
                             _log(f"{prefix}── ERROR BODY ──\n{err_str}", level="debug")
+                            if r.status_code == 401 and not auth_refresh_tried and attempt < max_attempts - 1:
+                                auth_refresh_tried = True
+                                refreshed_hdrs = await _async_recover_session_on_401(rotator, curr_uid, rid)
+                                if refreshed_hdrs:
+                                    curr_headers = refreshed_hdrs
+                                    _reset_attempt_state()
+                                    continue
                             if _is_content_policy_violation(r.status_code, err_str):
                                 _log(f"{prefix}⚠️ 上游内容安全审核拦截 (11140)，不切号直接返回客户端流式错误帧")
                                 _record_usage_once(actual_model, False, t0, error="HTTP 400 (11140 content rejected)",
@@ -7692,8 +7885,12 @@ _CHECKIN_CODE_MAP = {
 }
 
 
+class _CheckinAuthError(RuntimeError):
+    """签到上游拒绝当前账号凭据（HTTP 401）。"""
+
+
 def _checkin_post(url: str, headers: dict) -> dict:
-    """同步 POST 签到端点，返回后端 JSON（失败抛 RuntimeError）。
+    """同步 POST 签到端点，返回后端 JSON（失败抛 RuntimeError / _CheckinAuthError）。
 
     实测：今日已签到时上游返回 HTTP 400 + {"code":10001,"msg":"今天已签到，请明天再来"}。
     该情形是可预期的业务态而非错误，返回错误体交由调用方按 code 归一处理。
@@ -7705,11 +7902,51 @@ def _checkin_post(url: str, headers: dict) -> dict:
     try:
         err_body = r.json()
     except Exception:
-        raise RuntimeError(f"HTTP {r.status_code}")
-    code = err_body.get("code")
-    if code in _CHECKIN_CODE_MAP:
-        return err_body  # 业务码错误体（如已签到），交由调用方归一
-    raise RuntimeError(f"HTTP {r.status_code}: {err_body.get('msg') or ''}")
+        err_body = None
+    if isinstance(err_body, dict):
+        code = err_body.get("code")
+        if code in _CHECKIN_CODE_MAP:
+            return err_body  # 业务码错误体（如已签到），交由调用方归一
+        msg = str(err_body.get("msg") or err_body.get("message") or "").strip()
+        detail = f"HTTP {r.status_code}: {msg}" if msg else f"HTTP {r.status_code}"
+    else:
+        raw_text = (getattr(r, "text", None) or "").strip()
+        if "<html" in raw_text.lower():
+            detail = f"HTTP {r.status_code}"
+        elif raw_text:
+            detail = f"HTTP {r.status_code}: {_truncate(' '.join(raw_text.split()), 120)}"
+        else:
+            detail = f"HTTP {r.status_code}"
+    if r.status_code == 401:
+        raise _CheckinAuthError(detail)
+    raise RuntimeError(detail)
+
+
+def _checkin_post_with_retry(cred, path: str) -> dict:
+    """发签到请求并在遇上游 HTTP 401 时尝试强制刷新一次凭据后重试。"""
+    headers = cred.get_headers()
+    try:
+        return _checkin_post(_upstream_url(path, headers), headers)
+    except _CheckinAuthError as first_err:
+        refresh_fn = getattr(cred, "_refresh", None)
+        if not callable(refresh_fn):
+            raise _CheckinAuthError(
+                f"账号授权已失效或被吊销（上游返回 {first_err}），请刷新 Token 或重新网页授权登录"
+            ) from first_err
+        lock = getattr(cred, "_lock", None)
+        try:
+            with (lock if lock is not None else nullcontext()):
+                refresh_fn()
+            new_headers = cred.get_headers()
+            return _checkin_post(_upstream_url(path, new_headers), new_headers)
+        except _CheckinAuthError as retry_err:
+            raise _CheckinAuthError(
+                f"账号登录态已失效或被吊销（{retry_err}），请重新网页授权登录"
+            ) from retry_err
+        except Exception as ref_err:
+            raise _CheckinAuthError(
+                f"账号登录态已失效，自动刷新失败（{ref_err}），请重新网页授权登录"
+            ) from ref_err
 
 
 def _get_checkin_cred() -> CredentialManager:
@@ -7731,12 +7968,15 @@ async def checkin_status(
     _check_auth(authorization, x_api_key)
     def _do_status():
         cred = _get_checkin_cred()
-        headers = cred.get_headers()
-        return _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
+        return _checkin_post_with_retry(cred, _CHECKIN_STATUS_PATH)
     try:
         body = await asyncio.to_thread(_do_status)
     except Exception as e:
-        return JSONResponse(status_code=503, content={"ok": False, "error": str(e)})
+        _log(f"✗ 签到状态查询失败: {e}")
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": str(e), "auth_invalid": isinstance(e, _CheckinAuthError)},
+        )
     if body.get("code") not in (0, None):
         return {"ok": False, "error": body.get("msg") or body}
     return {"ok": True, "data": body.get("data") or {}}
@@ -7777,15 +8017,14 @@ async def checkin_claim(
     _check_auth(authorization, x_api_key)
     def _do_claim():
         cred = _get_checkin_cred()
-        headers = cred.get_headers()
         # 先查活动状态：今日已签到或活动已明确结束则不再发领取请求（幂等 + 减少无效风控暴露）
-        st_body = _checkin_post(_upstream_url(_CHECKIN_STATUS_PATH, headers), headers)
+        st_body = _checkin_post_with_retry(cred, _CHECKIN_STATUS_PATH)
         st = (st_body.get("data") or {}) if st_body.get("code") in (0, None) else {}
         if st.get("today_checked_in"):
             return "already_claimed", None, st
         if _is_checkin_activity_closed(st):
             return "event_ended", None, st
-        return None, _checkin_post(_upstream_url(_CHECKIN_CLAIM_PATH, headers), headers), st
+        return None, _checkin_post_with_retry(cred, _CHECKIN_CLAIM_PATH), st
     try:
         skip_status, body, st = await asyncio.to_thread(_do_claim)
         if skip_status == "already_claimed":
@@ -7807,7 +8046,11 @@ async def checkin_claim(
                 "activity": {"active": st.get("active"), "end_time": st.get("end_time")},
             }
     except Exception as e:
-        return JSONResponse(status_code=503, content={"ok": False, "error": str(e)})
+        _log(f"✗ 每日签到失败: {e}")
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": str(e), "auth_invalid": isinstance(e, _CheckinAuthError)},
+        )
     code = body.get("code")
     if code and code != 0:
         payload = body.get("data") or {}
