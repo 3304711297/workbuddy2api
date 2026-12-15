@@ -19,29 +19,20 @@ Tauri v2 桌面应用 + **Safe Rust 独立反代边车 (`workbuddy2api-core`)**�
 
 ```bash
 cargo clippy --workspace --all-targets --locked -- -D warnings   # Rust 工作区零警告门禁
-cargo test --workspace --locked                                  # Rust 全工作区（types/atrest/protocol/kernel/sidecar/tauri）单测 + 集成 + 属性/黄金测试
-node scripts/build-sidecar.mjs --dev                             # 放置 workbuddy2api-core-<triple> 供 Tauri externalBin 与黑盒测试使用
+cargo test --workspace --locked                                  # Rust 全工作区（types/atrest/protocol/kernel/sidecar/tauri）单测 + CLI/HTTP 黑盒集成测试
+node scripts/build-sidecar.mjs --dev                             # 放置 workbuddy2api-core-<triple> 供 Tauri externalBin 使用
+node scripts/check-premarked-sync.mjs                            # 预标记模型表三源一致校验
 npm run build && npm run check                                   # 前端构建与 svelte-check（0 errors / 0 warnings）
-npm test                                                         # 前端契约测试 + Vitest 组件与 Store 单测
-./.venv/Scripts/python.exe scripts/check_premarked_sync.py       # 预标记模型表三源一致校验
-./.venv/Scripts/python.exe -m pytest tests/ -q                   # 黑盒 sidecar + 打包 + 上游矩阵 + 看门巡检测试
-./.venv/Scripts/python.exe tests/run_isolated_tests.py           # 同上，在「禁真实 DNS / 禁非回环 socket / 临时用户目录 / 清空 WORKBUDDY*」隔离下验证
+npm test                                                         # Node 核心契约/脚本单测 + Vitest 组件与 Store 运行时测试
 ```
-
-⚠️ **裸 `python -m pytest` 会失败**（`No module named pytest`）——`python` 命中的是
-Hermes 运行时 venv，不是本仓 venv。必须用 `./.venv/Scripts/python.exe`。
 
 ⚠️ **改测试或写「看源码做结构/负向断言」的用例前必读（2026-09-18 修复）**：
 ① 剥离注释**不能用逐行正则** `line.replace(/\/\/.*$/,'')`——它既会在 LF 下吃掉字符串字面量里的
-`//`（`format!("https://…")` 整行尾部被剪掉，正向断言恒失败），又会在 CRLF 下因 `.` 不匹配 `\r` 而完全空转（负向断言把注释算进代码，写一句解释性注释即误报）。统一用
+`//`（`format!("https://…")` 整行尾部被剪掉，正向断言恒失败），又会在 CRLF 下因 `.` 不匹配 `
+` 而完全空转（负向断言把注释算进代码，写一句解释性注释即误报）。统一用
 `tests/helpers/strip-rust-comments.mjs`（会跳过字符串/字符字面量，LF/CRLF 结果一致）。
-② 用例**不得依赖真实 DNS / 公网**（如放行 `example.com`）：离线或隔离运行器下，正例会红，
-反例则「因解析失败提前返回」而**空过**——即断言看着绿、其实没验证到那条防线。
-黑盒边车测试必须通过 `--upstream-base http://127.0.0.1:<mock_port>` 指向本地 `MockUpstream`。
-③ 路径断言的期望值要用与实现相同的 `path.join` 推导，别写死 `z:/workbuddy/` 这类正则
-（Windows 下 `path.join('Z:\\','workbuddy')` 是 `Z:\workbuddy`，POSIX 下是 `Z:\/workbuddy`）。
-④ 修完三类问题后 `pytest` / 隔离运行器 / `npm test` 在 **LF 与 CRLF 检出下都必须全绿**，
-CI 的 `checks-linux`（LF + 禁网）一档就是为守这条而加。
+② 用例**不得依赖真实 DNS / 公网**（如放行 `example.com`）：离线环境下正例会红、反例会提前返回而空过；黑盒边车与集成测试应通过 `--upstream-base http://127.0.0.1:<mock_port>` 指向本地 mock server。
+③ 路径断言的期望值要用与实现相同的 `path.join` 推导，别写死正/反斜杠路径正则。
 
 ### 构建：用户自己跑，助手不要绕
 
@@ -64,7 +55,7 @@ npm run build:sidecar && npm run build && cd src-tauri && cargo tauri build --no
 - `.github/workflows/release.yml` 在 `npm run tauri build` **之前**自动执行 `npm run build:sidecar`（仅 Windows），`ci.yml` 保持「只检查、不打包」。
 - 边车二进制解析顺序（改动必读，`proxy.rs::sidecar_resolver_tests` 锁定）：
   主程序同目录（NSIS `externalBin` 落点）→ Tauri `resource_dir`（直接或 `binaries/` 子目录）→ 祖先目录 `binaries/<triple>` / `src-tauri/binaries/<triple>` / `target/{release,debug}/<plain>` → 当前工作目录候选。
-- 契约：`tests/test_bundle_runtime_contract.py`、`tests/test_bundle_runtime_workflow_contract.test.js`。
+- 契约：`tests/test_bundle_runtime_workflow_contract.test.js`。
 
 ⚠️ **`windows.ps1` 必须带 UTF-8 BOM（真实踩过的无声闪退）**：Windows PowerShell 5.1
 读无 BOM 的 UTF-8 文件时按 ANSI/GBK 解码，中文注释变乱码打散引号配对 → **19 个解析
@@ -242,9 +233,8 @@ workbuddy2api.exe (GUI)
   | `catalog` | 上游完全没下发 | 覆盖表 |
   | `upstream` | 覆盖表也没有，退回扁平 `effort` | 单值 |
 
-  改这张表必须同步 `tests/test_model_effort_matrix.py` 的 `CLOUD_MATRIX` +
-  `BASELINE_MATRIX` + `CATALOG_SOURCES`——三者共同构成「官方唯一真源」，
-  测试会校验每个条目都有声明来源。**不要**把它改成强制覆盖上游（会压住上游
+  改这张表必须同步 `tests/test_premarked_and_wiring.test.js` 的 `OFFICIAL_EFFORT_MATRIX`——
+  保持控制台覆盖表与官方实测矩阵一致。**不要**把它改成强制覆盖上游（会压住上游
   日后新增的档位），也不要退化成「非空即上游」（半截矩阵会压回已确认能力）。
   Rust 侧配套单测在 `billing.rs::reasoning_matrix_tests`。
 - **Hermes 接入检测（`agents.rs`，2026-09-16 重写，改动必读）**：
@@ -261,7 +251,7 @@ workbuddy2api.exe (GUI)
   `load_app_config().port` 为兜底解析出端口后以 `Some(port)` 传入。
   返回给前端的字段是 **`hermes_proxy_base_url`**（serde snake_case）——
   前端 `src/views/ModelsView.svelte` 读它时**不能**写成 camelCase，否则静默 `undefined`（本轮踩过）。
-  契约锁定：`tests/test_hermes_detection_contract.test.js` + `agents.rs` 内 10 条 Rust 单测。
+  契约锁定：`src-tauri/src/commands/agents.rs` 内置 Rust 单元测试。
 
 - **应用更新（`commands/update.rs` + `scripts/app-update/windows.ps1`，2026-09-16 重写，改动必读）**：
   **源码检出**走「commit 比对 + 就地重建」；**NSIS 安装包**（无 `.git`）走「latest Release 比对 + 下载页手动覆盖安装」。
@@ -469,7 +459,7 @@ workbuddy2api.exe (GUI)
   → 客户端须打开「Discover models」改为实时探测，改后需重启客户端。
   设置页已在该开关下方加动态说明（`MODEL_LIST_MODE_NOTES` + `renderModelListModeNote`），
   文案**刻意不写**「选此项即可让客户端隐藏模型」这类误导性承诺。
-  契约锁定：`tests/test_model_list_mode_client_note.test.js`。
+  契约锁定：`tests/stores/settings.test.ts` 与 `tests/views/SettingsView.svelte.test.ts`。
 
 - **「默认」档语义 = 透传，不是本地默认值**：控制台思考强度选「默认」时
   `model_settings.json` 里不写 `reasoning_effort` 键，内核（`upstream_prep::apply_custom_model_settings`）因而不改写
@@ -494,12 +484,12 @@ workbuddy2api.exe (GUI)
   3. **persist 采用 dirty merge + 单写串行队列 (`saveChain`)**：`settings.svelte.ts`
      中 `persist(patch)` 显式声明本次修改字段，在读盘 (`get_app_settings`) 成功后再在末尾
      `...patch` 合并覆盖（读盘失败立即中止并返回 `false`，绝不把陈旧内存 `cache` 写回磁盘）。
-     锁定契约：`tests/test_settings_dirty_merge.test.js` + `tests/test_settings_save_chain.test.js`。
+     锁定契约：`tests/stores/settings.test.ts` 与 `tests/views/SettingsView.svelte.test.ts`。
 - **模型可用性感知（`model_availability.json` 三真源，改一处漏两处会静默不一致）**：
   「需授权」预标记有**三个同步维护的真源**：① `crates/wb2a-types/src/models.rs` 的 `GPT_FALLBACK_MAP` /
   `GPT_PREMARKED`（运行时降级判定 + 预标记）、② `src-tauri/src/commands/billing.rs` 的 `GPT_PREMARKED`（控制台模型表）、
-  ③ `scripts/check_premarked_sync.py` 跨源对拍校验器（CI 独立步骤 +
-  `test_premarked_covers_all_gpt_fallback_keys` 断言，两侧键集漂移或定义锚点
+  ③ `scripts/check-premarked-sync.mjs` 跨源对拍校验器（CI 独立步骤 +
+  `tests/test_premarked_and_wiring.test.js` 断言，两侧键集漂移或定义锚点
   丢失都会红）。⚠️ ③ 必须保持**独立提取两侧源码**。
   新增/删除需授权模型时三处一起改。
   运行时学习证据（`runtime-11102` / `runtime-200`）写在
@@ -534,12 +524,12 @@ workbuddy2api.exe (GUI)
   ④ **限流判定禁止裸子串匹配**：统一走 `classifier::is_rate_limit_signal()`（JSON 报文有顶层非零 code 只认已知限流/额度码；
   无 code 只看语义短语；仅非 JSON 文本才回退整串扫），防止 `requestId` 等十六进制串中的 `429`/`6004` 子串误触假冷却。
   `RateLimitStore::record_rate_limit` 与 `AccountRotator::record_failure_and_failover` 共用 `classifier` 判据。
-  黑盒/集成契约：`tests/test_sidecar_http_contracts.py`、`crates/wb2a-kernel/tests/http_routes.rs`、`wb2a-kernel::classifier::tests`。
+  黑盒/集成契约：`crates/wb2a-sidecar/tests/cli_contracts.rs`、`crates/wb2a-kernel/tests/http_routes.rs`、`wb2a-kernel::classifier::tests`。
 
 - **模型页 UI 两条契约（2026-09-18）**：模型 id 必须渲染为原生 `<button class="model-id-copy"
   data-copy-model="<id>">`（点即复制调用名，走 `copyToClipboard` 且失败时报错）——原先只能看不能取，
   手抄模型名配进客户端即 11102；模型页标题下**不得**再加功能宣传式副标题（信息在表格列头已体现）。
-  契约锁定：`tests/test_models_copy_and_subtitle.test.js`。
+  契约锁定：`tests/views/ModelsView.svelte.test.ts`。
 - **OpenAI Responses 兼容层 (`POST /v1/responses`) 与 Codex 投影压缩**：
   采用解耦模块设计（`crates/wb2a-protocol/src/responses/{req.rs, resp.rs, stream.rs, projection.rs}`）。支持 Codex CLI（`wire_api="responses"`）、OpenCode 等长上下文 Agent 原生直连；自动过滤 harness 模板与冗余 schema description，大幅削减 token 消耗。
   ⚠️ **Chat 形状回放必须字段保真**：客户端会把历史以 `{"role":"assistant","content":…,"tool_calls":[…],"reasoning_content":…}` 与 `{"role":"tool","tool_call_id":…,"name":…}` 塞回 `input`。转换器必须保留内联 `tool_calls`（去重追加）与 `reasoning_content`（同一段不重复拼接），tool 项必须回填 `tool_call_id`/`name` 且缺失时不得凭空造 id；否则调用与结果成孤儿对被出站清理一起删掉，模型会「忘记刚调用过工具」并反复重试。
@@ -565,7 +555,7 @@ workbuddy2api.exe (GUI)
     - **非流式 (stream=false)**: 内容审核秒级返回 HTTP 400 JSON (`invalid_request_error`)；
     - **流式 (stream=true)**: 遵循 SSE 协议标准（由预提交状态机与 `StreamSink` 在首个 chunk 就绪后再提交 HTTP 200 `text/event-stream` 响应头，或下发协议级 error 事件并闭合流）。
     - **调度与用量**: 无论流式或非流式，usage 记录唯一归属 `HTTP 400 (11140 content rejected)`。
-  - **借鉴项目看门巡检与故障降级守卫 (`tools/check-upstream.py` + `upstream-watch.yml`)**：巡检脚本区分「发现更新（`has_updates`）」与「查询失败（`has_query_failures`）」，仅在**全部查询成功且全部基线一致**（`has_updates == 'false' && has_query_failures == 'false'`）时才自动收口关闭 Issue。出现网络波动或 API 限额导致 `query_failed` 时，自动进入 `Watch degraded` 降级状态保留 Issue 并追加警告说明，根除「上游查询失败却被误当成无更新而误关 Issue」的假收口漏洞。
+  - **借鉴项目看门巡检与故障降级守卫 (`tools/check-upstream.mjs` + `upstream-watch.yml`)**：巡检脚本区分「发现更新（`has_updates`）」与「查询失败（`has_query_failures`）」，仅在**全部查询成功且全部基线一致**（`has_updates == 'false' && has_query_failures == 'false'`）时才自动收口关闭 Issue。出现网络波动或 API 限额导致 `query_failed` 时，自动进入 `Watch degraded` 降级状态保留 Issue 并追加警告说明，根除「上游查询失败却被误当成无更新而误关 Issue」的假收口漏洞。
     ⚠️ **基线必须对齐「分支真实 HEAD」，不能用 `commits?path=.`**（2026-11-04 修复的每日误报根因）：旧实现查 `repos/{repo}/commits?path=.`，拿到的是「最近触及仓库根目录的提交」，比分支 HEAD 旧；基线一旦记成真实 HEAD 就永远对不上，于是每天报「有新提交」但 `compare` 里 `ahead_by=0`。正确口径是 `GET /repos/{repo}/commits/{branch}`（分支名写错/已删时回退默认分支 HEAD），`latest_commit` 与 `last_synced_sha` 同源比较；`branch` 字段必须填仓库真实默认分支（曾有仓库只有 `master`，填 `main` 导致两边永远比不到一起）。
 
   **Responses / Anthropic 协议层硬约束（2026-09-12 修复，改动相关代码前必读）**：
@@ -628,7 +618,7 @@ workbuddy2api.exe (GUI)
 
 - 提交信息用中文 + conventional 前缀（`feat:` / `fix:` / `docs:` / `chore:`）。
 - push 后**必须盯 CI 到绿**：`gh run list -R 3304711297/workbuddy2api --limit 3`。
-  CI 覆盖 Build frontend / 预编译边车 + pytest（含黑盒 sidecar 与打包契约）/ 前端单测 / cargo check / cargo test / cargo clippy。
+  CI（Windows）覆盖 Build frontend / Typecheck (`svelte-check`) / 预编译 dev 边车 / `check-premarked-sync.mjs` / `npm test` / `cargo clippy` / `cargo test`。
 - 推送若报 `Recv failure`，改走 Karing 代理（`127.0.0.1:3067`）；两种都试。
 - **安装包发版与日常 CI 彻底分离**：`ci.yml` 只做检查、**不打包**（一次完整 `cargo tauri build`
   要 5~15 分钟 runner 时间，不该挂在每次 push 上）。`.github/workflows/release.yml` 单独负责发版：
@@ -642,14 +632,14 @@ workbuddy2api.exe (GUI)
     `update.rs` 源码分支仍不得请求 Release API；两条路径由 `check_app_update` 分流。
   - 契约锁定：`tests/test_release_workflow_contract.test.js`，其中一条是**反向断言**
     `ci.yml` 不得出现 `tauri build` / NSIS 产物路径 —— 想「顺手」把打包挪回 CI 会立刻变红。
-  - **发版前必须验未压缩主 exe 非空壳**：`scripts/verify_build_artifact.py`
+  - **发版前必须验未压缩主 exe 非空壳**：`scripts/verify-build-artifact.mjs`
     在 `npm run tauri build` 之后、生成 `SHA256SUMS.txt` 之前运行，检查主 exe
     `>10MB`、`dist/assets/*.js` 文件名已内嵌、`build.rs` 烘焙的 HEAD SHA 存在，
     以及 `src-tauri/target/release/` 与安装包 payload Manifest（NSI）内确有 `workbuddy2api-core.exe` 与 `turing_helper.cjs`
     （v0.3.0 的缺陷正是「exe 正常、内核载荷不在」，构建日志全程无异常）。
     10MB 常量只许留在脚本里，不许内联进 YAML（既有反向断言会红）；日志纯 ASCII，
     Windows runner 的 cp1252 控制台打印中文会假失败。契约：
-    `tests/test_verify_build_artifact.py` 与 `tests/test_release_workflow_contract.test.js`。
+    `tests/test_verify_build_artifact.test.js` 与 `tests/test_release_workflow_contract.test.js`。
 
 ## 7. 已知待办（未实现，别重复造）
 
@@ -791,7 +781,7 @@ workbuddy2api.exe (GUI)
   CN 分支逐字保持原样。换号后必须按新 headers 重算主机（池内可同时有两区域账号）。
   `realm` 目前全仓无写入方，实际靠 `domain` 回退；legacy `.info` 无 domain 时保守走国内站。
   真实国际版 token 端到端未验证（无凭据），改动此逻辑须用真实账号复验。
-  契约锁定：`tests/test_realm_routing_wiring.py`、`wb2a_types::accounts::tests::upstream_base_follows_realm_then_domain_and_defaults_cn`、
+  契约锁定：`tests/test_premarked_and_wiring.test.js`、`wb2a_types::accounts::tests::upstream_base_follows_realm_then_domain_and_defaults_cn`、
   `commands::shared::tests::upstream_base_follows_realm_then_domain`。
 
 - **桌面端 at-rest 加密凭据（`crates/wb2a-atrest`，issue #37，改动必读）**：
@@ -824,7 +814,7 @@ workbuddy2api.exe (GUI)
   用量统计页采用大号等宽指标卡（`tabular-nums`）与 Sticky 表头明细表；
   日志控制台引入终端呼吸微光灯与毛玻璃模态弹窗（`backdrop-filter: blur(10px)`）；
   引导面板采用等宽代码微凹槽与胶囊分段切换 Tab（`snippet-tab-pills` 就地切换 Bash/PS/JSON）。
-  所有视觉改动必须保持既有 202 条前端契约全绿，严禁破坏既有 DOM 元素 ID 与键盘无障碍焦点规范。
+  所有视觉改动必须保持前端契约与 Vitest 组件测试全绿，严禁破坏既有 DOM 元素 ID 与键盘无障碍焦点规范。
 
 - **签名缓存提交流程与测试数据隔离（2026-09-17 踩坑沉淀，改动必读）**：
   1. **签名提交原则（解析成功才提交新签名）**：
@@ -833,7 +823,7 @@ workbuddy2api.exe (GUI)
      解析异常时绝不得更新签名，防止把异常状态当成 fresh 缓存死锁；下次读取会自然重试。契约锁定：`wb2a-kernel::storage::tests::settings_and_model_settings_tolerate_bom_and_hot_reload_on_file_change`。
   2. **测试数据隔离铁律**：
      本地/单元测试绝对禁止读写 `%LOCALAPPDATA%/workbuddy2api/accounts.json` 等真实用户数据路径；
-     必须通过临时目录隔离（Rust `tempfile::TempDir`、Python `tests/run_isolated_tests.py` / `tmp_path`），严禁将 mock token 写进宿主真实配置导致客户端报 401。
+     必须通过临时目录隔离（Rust 临时目录隔离 / Node `os.tmpdir()`），严禁将 mock token 写进宿主真实配置导致客户端报 401。
   3. **模型标签极简口径**：
      控制台模型表标签列仅保留 Agent 来源端标识（`CodeBuddy` / `WorkBuddy` / `双端`），
      上游业务修饰标签（主力/深度推理/高智商等）一律过滤剔除。
@@ -851,7 +841,7 @@ workbuddy2api.exe (GUI)
      - 探针成功（2xx）自动调用 `clear_account_cooldown` 触发账号自愈；
      - 内部冷却判断由单调时钟 `std::time::Instant` 驱动，免疫系统时间跳变；
      - `StreamSink` 挂起首包头发送，确保流式 failover 场景下响应头准确同步最终生效的 `X-WorkBuddy-Active-Account`；
-     - 严格保持既有 `/api/rate_limit` 三态契约不变。契约锁定：`wb2a-kernel::rotator::tests::rotator_fail_open_headers_tiered_selection_and_half_open_probe` 与 `tests/test_sidecar_http_contracts.py`。
+     - 严格保持既有 `/api/rate_limit` 三态契约不变。契约锁定：`wb2a-kernel::rotator::tests::rotator_fail_open_headers_tiered_selection_and_half_open_probe` 与 `crates/wb2a-kernel/tests/http_routes.rs`。
     - **全池冷却的后来者回 429 + Retry-After(5s)，不是 503**（2026-12-04 吸收 misakano7545 `b5f33e82`/`4f4cd0bf`）：账号没有故障，只是在等单飞探针那一次上游往返；503 会让标准客户端按「服务端故障」重试，重试又把探针窗口压满（上游实测 3 小时 660 次重试 vs 38 次拒绝）。统一走 `all_cooldown_response_parts` / `all_cooldown_response`：OpenAI 形状 `{"error":{"type":"rate_limit_error","code":"all_accounts_cooldown"}}`，Anthropic 形状 `rate_limit_error`；该响应**不写 usage**（否则 `err429_today` 会把本地冷却算成上游 6004）。`ALL_COOLDOWN_RETRY_AFTER_SEC`（`5`）取固定短值，不得改成冷却剩余时间；11140 连坐暂停的 503（`restriction_hold_middleware`，「停手、别重试」）语义不同，不得合并。
 
 - **配置读取边界剥 BOM（2026-12-04 吸收 misakano7545 `ede60451`，改动必读）**：Windows 记事本「UTF-8 带 BOM」另存、PowerShell 5.1 `Set-Content -Encoding UTF8` / `Out-File` 手改过的 settings.json / accounts.json / model_settings.json / model_availability.json / legacy .info 以 `\ufeff` 开头，`serde_json::from_str` 会直接失败——而本仓所有读取点失败后都是**静默回退默认值**：settings.json 回退默认后用户随手一保存即整对象抹掉 port / api_key / 调度策略，accounts.json 回退空表 = 「没有账号」。规则：**边车与宿主 Rust 侧读用户可手改的 JSON 一律经 `wb2a_types::fs_util::read_text_strip_bom()`**（`shared::read_text_strip_bom` 委托于此，覆盖 `load_app_config` / `load_accounts_state` / `load_model_settings` / `load_unavailable_models` 以及内核 `StorageService` / `auth` / `billing`；`update.rs` 状态文件的同款兜底属历史遗留，不合并）。新增读取点必须照此办理；JSONL 日志（usage / snapshots）由本程序自己写，不需要。契约锁定：`wb2a-types::fs_util::tests::read_text_strip_bom_handles_bom_and_clean_files`、`wb2a-kernel::storage::tests::settings_and_model_settings_tolerate_bom_and_hot_reload_on_file_change` 与 `shared.rs::strips_leading_bom_and_leaves_bomless_text_untouched`。

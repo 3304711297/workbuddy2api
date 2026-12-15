@@ -9,7 +9,7 @@ on:
     branches: [ main ]
     paths:
       - 'tools/upstream-sources.json'
-      - 'tools/check-upstream.py'
+      - 'tools/check-upstream.mjs'
 
 permissions:
   contents: read
@@ -22,19 +22,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Set up Node
+        uses: actions/setup-node@v5
         with:
-          python-version: '3.11'
+          node-version: '24'
 
       - name: Check upstream sources schema
-        run: python tools/check-upstream.py --lint
+        run: node tools/check-upstream.mjs --lint
 
       - name: Compare against upstreams
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python tools/check-upstream.py
+        run: node tools/check-upstream.mjs
 
       - name: Ensure upstream-watch label exists
         env:

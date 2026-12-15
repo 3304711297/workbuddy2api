@@ -18,3 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wb2a-kernel = { path = "../wb2a-kernel" }
 wb2a-types = { path = "../wb2a-types" }
+
+[dev-dependencies]
+reqwest.workspace = true
+uuid.workspace = true

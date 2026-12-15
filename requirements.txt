@@ -1,2 +1,0 @@
-# workbuddy2api 反代内核已迁移为 Rust 边车（workbuddy2api-core），运行期无 Python 依赖；
-# 开发与测试依赖见 requirements-dev.txt。
