@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
-use wb2a_types::fs_util::{atomic_write_file, read_text_strip_bom};
+use wb2a_types::fs_util::{atomic_write_file, atomic_write_secret_file, read_text_strip_bom};
 use wb2a_types::models::GPT_PREMARKED;
 
 const USAGE_RING_MAX: usize = 50_000;
@@ -582,7 +582,7 @@ impl StorageService {
                     let tail = &all_lines[all_lines.len() - keep..];
                     let mut out = tail.join("\n");
                     out.push('\n');
-                    if atomic_write_file(path, &out).is_ok() {
+                    if atomic_write_secret_file(path, &out).is_ok() {
                         snap_guard.line_count = Some(tail.len());
                     }
                 } else {

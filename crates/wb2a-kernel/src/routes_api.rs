@@ -86,6 +86,14 @@ pub async fn api_desensitize_check(
     if !check_auth(&headers, state.config.api_key.as_deref()) {
         return auth_error_response(false).into_response();
     }
+    if body.len() > state.config.max_body_bytes {
+        return crate::middleware::body_limit_413_response(
+            "/api/desensitize_check",
+            body.len(),
+            state.config.max_body_bytes,
+            state.config.max_body_mb,
+        );
+    }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {

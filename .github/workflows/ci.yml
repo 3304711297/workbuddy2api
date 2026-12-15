@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
     paths-ignore:
@@ -66,3 +67,52 @@ jobs:
 
       - name: Cargo test
         run: cargo test --workspace --locked
+
+  ci-linux:
+    name: Check Workspace Core (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Typecheck frontend
+        run: npm run check
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Stage Rust sidecar for Linux
+        run: node scripts/build-sidecar.mjs --dev
+
+      - name: Three-source sync check (GPT_FALLBACK_MAP <-> GPT_PREMARKED)
+        run: node scripts/check-premarked-sync.mjs
+
+      - name: Run frontend unit and contract tests
+        run: npm test
+
+      - name: Cargo clippy (workspace core crates)
+        run: cargo clippy --workspace --exclude workbuddy2api --all-targets --locked -- -D warnings
+
+      - name: Cargo test (workspace core crates)
+        run: cargo test --workspace --exclude workbuddy2api --locked

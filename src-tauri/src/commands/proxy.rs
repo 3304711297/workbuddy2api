@@ -240,6 +240,13 @@ pub fn proxy_start(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = show_console;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     // 旧进程句柄已在此处关闭（上方 already-running 检查排除了运行中状态），
     // 启动新子进程前做日志轮转：超过阈值的旧日志整体后移（stdout 1MB/保留 1 份、
@@ -446,9 +453,24 @@ pub fn lan_ipv4() -> Option<String> {
     sock.local_addr().ok().map(|a| a.ip().to_string())
 }
 
-/// 按 PID 精确杀死进程树（Windows 下使用 taskkill /F /T /PID，连同子孙进程彻底拔起）。
+/// 按 PID 精确杀死进程树（Windows 下使用 taskkill /F /T /PID；Unix 下对进程组及直系子进程发 SIGTERM）。
 /// 彻底取缔 WMI/PowerShell 全机进程枚举与命令行模糊匹配。非零退出码明确视为失败返回 Err。
+#[cfg(unix)]
+fn unix_kill_tree_cmd(pid: u32) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        "pid=\"$1\"; pkill -TERM -P \"$pid\" 2>/dev/null || true; kill -TERM -\"$pid\" 2>/dev/null || kill -TERM \"$pid\"",
+        "_",
+        &pid.to_string(),
+    ]);
+    cmd
+}
+
 pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("拒绝终止无效 PID 0".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -471,10 +493,27 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    {
+        let output = unix_kill_tree_cmd(pid)
+            .output()
+            .map_err(|e| format!("启动 unix kill 失败: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let err_msg = format!(
+                "kill PID {pid} 失败 (退出码 {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            );
+            eprintln!("[proxy_stop] {err_msg}");
+            return Err(err_msg);
+        }
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "windows"), not(unix)))]
     {
         let _ = pid;
-        Ok(())
+        Err("当前平台不支持按 PID 结束进程树".to_string())
     }
 }
 
@@ -688,9 +727,24 @@ fn spawn_kill_tree(pid: u32) -> Result<(), String> {
         .map_err(|e| format!("启动 taskkill 失败: {e}"))
 }
 
-#[cfg(not(target_os = "windows"))]
-fn spawn_kill_tree(_pid: u32) -> Result<(), String> {
-    Ok(())
+#[cfg(unix)]
+fn spawn_kill_tree(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("拒绝终止无效 PID 0".to_string());
+    }
+    unix_kill_tree_cmd(pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动 unix kill 失败: {e}"))
+}
+
+#[cfg(all(not(target_os = "windows"), not(unix)))]
+fn spawn_kill_tree(pid: u32) -> Result<(), String> {
+    let _ = pid;
+    Err("当前平台不支持异步终止进程树".to_string())
 }
 
 /// 孤儿内核清理：找到监听指定端口、命令行含 workbuddy2api-core、且父进程已死的边车
@@ -2329,12 +2383,19 @@ mod usage_tests {
 
     #[test]
     fn test_kill_process_tree_by_pid_nonexistent() {
-        // 传入不存在的 PID：taskkill 返回非零，应明确返回 Err 且不 panic
+        // 传入不存在的 PID：应明确返回 Err 且不 panic
         let res = kill_process_tree_by_pid(9_999_999);
-        #[cfg(target_os = "windows")]
         assert!(res.is_err(), "不存在的 PID 应返回 Err");
-        #[cfg(not(target_os = "windows"))]
-        assert!(res.is_ok());
+        assert!(kill_process_tree_by_pid(0).is_err(), "PID 0 应拒绝并返回 Err");
+    }
+
+    #[test]
+    fn unix_process_kill_paths_are_implemented_not_noops() {
+        let src = include_str!("proxy.rs").replace("\r\n", "\n");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(production.contains("fn unix_kill_tree_cmd(pid: u32)"));
+        assert!(production.contains("cmd.process_group(0)"));
+        assert!(!production.contains("fn spawn_kill_tree(_pid: u32)"));
     }
 
     fn spawn_test_sleep_child(seconds: u32, hide_window: bool) -> std::process::Child {
@@ -2407,7 +2468,7 @@ mod usage_tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", unix))]
     fn test_stop_for_exit_reaps_already_exited_child() {
         let mut child = spawn_test_exit_child();
         assert!(wait_timeout(
@@ -2426,7 +2487,7 @@ mod usage_tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", unix))]
     fn test_stop_for_exit_kills_running_child_without_blocking() {
         let child = spawn_test_sleep_child(30, true);
         let pid = child.id();

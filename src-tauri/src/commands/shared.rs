@@ -96,7 +96,7 @@ pub(super) fn decode_desktop_info_session(
     Some((uid, val, decrypted_ok))
 }
 
-pub(super) fn load_accounts_state() -> AccountsState {
+pub(super) fn load_accounts_state_locked(_guard: &AccountsLockGuard) -> AccountsState {
     let p = accounts_db_path();
     if p.exists() {
         if let Ok(raw) = read_text_strip_bom(&p) {
@@ -122,7 +122,7 @@ pub(super) fn load_accounts_state() -> AccountsState {
                 state.active_uid = uid_str.clone();
                 state.accounts.insert(uid_str, val);
                 if decrypted_ok {
-                    save_accounts_state(&state).ok();
+                    save_accounts_state_locked(_guard, &state).ok();
                 }
             }
         }
@@ -131,10 +131,26 @@ pub(super) fn load_accounts_state() -> AccountsState {
     state
 }
 
+pub(super) fn load_accounts_state() -> AccountsState {
+    let guard = lock_accounts();
+    load_accounts_state_locked(&guard)
+}
+
 static ACCOUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(super) fn lock_accounts() -> std::sync::MutexGuard<'static, ()> {
-    ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) struct AccountsLockGuard {
+    // Drop OS file lock before releasing the in-process mutex.
+    _cross_process: Option<wb2a_types::CrossProcessFileLock>,
+    _in_process: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(super) fn lock_accounts() -> AccountsLockGuard {
+    let in_process = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cross_process = wb2a_types::acquire_cross_process_file_lock(&accounts_db_path()).ok();
+    AccountsLockGuard {
+        _cross_process: cross_process,
+        _in_process: in_process,
+    }
 }
 
 /// 安全原子写入文件（委托 `wb2a_types::fs_util`）。
@@ -142,22 +158,36 @@ pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result
     wb2a_types::fs_util::atomic_write_file(target, content)
 }
 
-pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
+/// 安全原子写入凭据等敏感文件（Unix 强制 `0o600`）。
+pub(crate) fn atomic_write_secret_file(target: &Path, content: &str) -> std::io::Result<()> {
+    wb2a_types::fs_util::atomic_write_secret_file(target, content)
+}
+
+pub(super) fn save_accounts_state_locked(
+    _guard: &AccountsLockGuard,
+    st: &AccountsState,
+) -> Result<(), String> {
     let p = accounts_db_path();
     let raw = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
-    atomic_write_file(&p, &raw).map_err(|e| e.to_string())?;
+    atomic_write_secret_file(&p, &raw).map_err(|e| e.to_string())?;
 
     // 如果有活跃账号，同步写回到 workbuddy-desktop.info 保证外部 converter 无缝可用
     if !st.active_uid.is_empty() {
         if let Some(active_val) = st.accounts.get(&st.active_uid) {
             let target_path = desktop_auth_info_path();
             if let Ok(out) = serde_json::to_string_pretty(active_val) {
-                let _ = atomic_write_file(&target_path, &out);
+                let _ = atomic_write_secret_file(&target_path, &out);
             }
         }
     }
 
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
+    let guard = lock_accounts();
+    save_accounts_state_locked(&guard, st)
 }
 
 /// 读取文本文件并剥掉**一个**前导 UTF-8 BOM（委托 `wb2a_types::fs_util`）。

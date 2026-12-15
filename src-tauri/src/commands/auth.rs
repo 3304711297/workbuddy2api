@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::shared::{load_accounts_state, save_accounts_state};
+use super::shared::{
+    ensure_session_decrypted, load_accounts_state, load_accounts_state_locked,
+    save_accounts_state_locked,
+};
 
 // ---------------------------------------------------------------------------
 // 登录数据模型
@@ -189,11 +192,11 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
                                     auth_val,
                                     auth_received_at_ms,
                                 );
-                                let _guard = super::shared::lock_accounts();
-                                let mut st = load_accounts_state();
+                                let guard = super::shared::lock_accounts();
+                                let mut st = load_accounts_state_locked(&guard);
                                 st.active_uid = uid.clone();
                                 st.accounts.insert(uid, full_session);
-                                save_accounts_state(&st)
+                                save_accounts_state_locked(&guard, &st)
                                     .map_err(|e| format!("保存账号凭据失败: {e}"))?;
                             }
                         }
@@ -262,25 +265,25 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
 
 #[tauri::command]
 pub fn accounts_switch(uid: String) -> Result<String, String> {
-    let _guard = super::shared::lock_accounts();
-    let mut st = load_accounts_state();
+    let guard = super::shared::lock_accounts();
+    let mut st = load_accounts_state_locked(&guard);
     if !st.accounts.contains_key(&uid) {
         return Err(format!("账号不存在: {uid}"));
     }
     st.active_uid = uid.clone();
-    save_accounts_state(&st)?;
+    save_accounts_state_locked(&guard, &st)?;
     Ok(format!("已切换活跃账号为 {uid}"))
 }
 
 #[tauri::command]
 pub fn accounts_delete(uid: String) -> Result<String, String> {
-    let _guard = super::shared::lock_accounts();
-    let mut st = load_accounts_state();
+    let guard = super::shared::lock_accounts();
+    let mut st = load_accounts_state_locked(&guard);
     st.accounts.remove(&uid);
     if st.active_uid == uid {
         st.active_uid = st.accounts.keys().next().cloned().unwrap_or_default();
     }
-    save_accounts_state(&st)?;
+    save_accounts_state_locked(&guard, &st)?;
     Ok(format!("已删除账号 {uid}"))
 }
 
@@ -341,59 +344,78 @@ fn is_definitive_refresh_dead(
 }
 
 fn mark_account_invalid_reason(uid: &str, detail: &str) {
-    let _guard = super::shared::lock_accounts();
-    let mut st = load_accounts_state();
+    let guard = super::shared::lock_accounts();
+    let mut st = load_accounts_state_locked(&guard);
     if let Some(session) = st.accounts.get_mut(uid) {
         if let Some(auth_obj) = session.get_mut("auth").and_then(|v| v.as_object_mut()) {
             auth_obj.insert("invalidReason".into(), serde_json::json!(detail));
-            let _ = save_accounts_state(&st);
+            let _ = save_accounts_state_locked(&guard, &st);
         }
     }
 }
 
+static SHARED_TURING: std::sync::OnceLock<wb2a_kernel::turing::TuringTokenProvider> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn build_manual_refresh_headers(
+    auth: &serde_json::Value,
+    account: &serde_json::Value,
+    refresh_token: &str,
+    device_token: Option<&str>,
+) -> reqwest::header::HeaderMap {
+    wb2a_kernel::auth::build_refresh_headers(auth, account, refresh_token, None, device_token)
+}
+
+async fn refresh_headers_for_account(
+    auth: &serde_json::Value,
+    account: &serde_json::Value,
+    refresh_token: &str,
+) -> reqwest::header::HeaderMap {
+    let turing = SHARED_TURING.get_or_init(wb2a_kernel::turing::TuringTokenProvider::new);
+    let dev_tok = turing.get_token().await;
+    build_manual_refresh_headers(auth, account, refresh_token, dev_tok.as_deref())
+}
+
 #[tauri::command]
 pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, String> {
-    let (target_uid, access_token, refresh_token, uid_str, upstream_base) = {
-        let _guard = super::shared::lock_accounts();
-        let st = load_accounts_state();
+    let (target_uid, refresh_token, auth_snap, acct_snap, upstream_base) = {
+        let guard = super::shared::lock_accounts();
+        let st = load_accounts_state_locked(&guard);
         let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
         let mut session = st
             .accounts
             .get(&target_uid)
             .cloned()
             .ok_or_else(|| format!("未找到指定账号: {target_uid}"))?;
-        super::shared::ensure_session_decrypted(&mut session)?;
+        ensure_session_decrypted(&mut session)?;
         let auth = session.get("auth").ok_or("缺少 auth 节点")?;
         let refresh_token = auth
             .get("refreshToken")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .ok_or("缺少 refreshToken")?
             .to_string();
-        let access_token = auth
-            .get("accessToken")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let acct = session.get("account").ok_or("缺少 account 节点")?;
-        let uid_str = acct
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let acct = session
+            .get("account")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
         let upstream_base = super::shared::upstream_base_for(auth).to_string();
-        (target_uid, access_token, refresh_token, uid_str, upstream_base)
+        (
+            target_uid,
+            refresh_token,
+            auth.clone(),
+            acct,
+            upstream_base,
+        )
     };
 
     // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401），绕过环境代理避免节点故障
+    let refresh_headers =
+        refresh_headers_for_account(&auth_snap, &acct_snap, &refresh_token).await;
     let client = super::shared::upstream_client(30);
     let resp = client
         .post(format!("{upstream_base}/v2/plugin/auth/token/refresh"))
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("X-Refresh-Token", refresh_token)
-        .header("X-Auth-Refresh-Source", "plugin")
-        .header("X-User-Id", uid_str)
-        .header("User-Agent", "workbuddy2api/2.0")
+        .headers(refresh_headers)
         .body("{}")
         .send()
         .await
@@ -418,14 +440,14 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
 
     if let Some(new_data) = body.get("data") {
         // await 返回后重新持锁读取最新 accounts.json，避免覆盖并发期间的切换/删除/新增
-        let _guard = super::shared::lock_accounts();
-        let mut st = load_accounts_state();
+        let guard = super::shared::lock_accounts();
+        let mut st = load_accounts_state_locked(&guard);
         let session = st
             .accounts
             .get_mut(&target_uid)
             .ok_or_else(|| format!("账号在刷新期间已被移除: {target_uid}"))?;
         merge_refreshed_auth(session, new_data, chrono::Utc::now().timestamp_millis());
-        save_accounts_state(&st)?;
+        save_accounts_state_locked(&guard, &st)?;
     }
 
     Ok("Token 刷新成功".into())
@@ -596,5 +618,61 @@ mod tests {
             1_794_000_000_000_i64,
         );
         assert!(session.pointer("/auth/invalidReason").is_none());
+    }
+
+    #[test]
+    fn manual_refresh_uses_kernel_headers_and_matches_cn_intl_contracts() {
+        let src = include_str!("auth.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let refresh_start = production
+            .find("pub async fn accounts_refresh_token")
+            .expect("缺少 accounts_refresh_token");
+        let refresh = &production[refresh_start..];
+        assert!(
+            !refresh.contains("workbuddy2api/2.0"),
+            "手动刷新不应硬编码旧 UA workbuddy2api/2.0"
+        );
+        assert!(
+            refresh.contains("refresh_headers_for_account("),
+            "手动刷新必须复用内核 Header 构造链路"
+        );
+
+        let cn_hdrs = build_manual_refresh_headers(
+            &json!({"accessToken": "at-cn", "domain": "www.codebuddy.cn"}),
+            &json!({"uid": "u-cn", "enterpriseId": "ent-1"}),
+            "rt-cn",
+            Some("dev-cn"),
+        );
+        assert_eq!(cn_hdrs.get("x-domain").unwrap(), "www.codebuddy.cn");
+        assert_eq!(cn_hdrs.get("x-enterprise-id").unwrap(), "ent-1");
+        assert_eq!(cn_hdrs.get("x-tenant-id").unwrap(), "ent-1");
+        assert_eq!(cn_hdrs.get("x-refresh-token").unwrap(), "rt-cn");
+        assert_eq!(cn_hdrs.get("x-auth-refresh-source").unwrap(), "plugin");
+        assert_eq!(cn_hdrs.get("x-device-token").unwrap(), "dev-cn");
+        assert!(cn_hdrs
+            .get("user-agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("CodeBuddy/"));
+
+        let intl_hdrs = build_manual_refresh_headers(
+            &json!({"accessToken": "at-intl", "domain": "www.workbuddy.ai"}),
+            &json!({"uid": "u-intl"}),
+            "rt-intl",
+            Some("dev-intl"),
+        );
+        assert_eq!(intl_hdrs.get("x-domain").unwrap(), "www.workbuddy.ai");
+        assert_eq!(intl_hdrs.get("x-no-enterprise-id").unwrap(), "1");
+        assert_eq!(intl_hdrs.get("origin").unwrap(), "https://www.workbuddy.ai");
+        assert_eq!(intl_hdrs.get("referer").unwrap(), "https://www.workbuddy.ai/");
+        assert_eq!(intl_hdrs.get("x-refresh-token").unwrap(), "rt-intl");
+        assert_eq!(intl_hdrs.get("x-device-token").unwrap(), "dev-intl");
+        assert!(intl_hdrs
+            .get("user-agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("WorkBuddy/"));
     }
 }

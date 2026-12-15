@@ -15,7 +15,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wb2a_atrest::decrypt_session_secrets;
 use wb2a_types::accounts::{is_intl_domain, upstream_base_for, UPSTREAM_BASE_INTL};
-use wb2a_types::fs_util::{atomic_write_file, env_compat_sidecar, read_text_strip_bom};
+use wb2a_types::fs_util::{
+    acquire_cross_process_file_lock, atomic_write_secret_file, env_compat_sidecar,
+    read_text_strip_bom, CrossProcessFileLock,
+};
 
 const DEFAULT_DOMAIN: &str = "www.codebuddy.cn";
 const INTL_DOMAIN: &str = "www.workbuddy.ai";
@@ -37,6 +40,67 @@ pub fn user_agent_for(domain: Option<&str>, ua_override: Option<&str>) -> String
     } else {
         DEFAULT_UA_CN.to_owned()
     }
+}
+
+/// Build the full upstream request header map for CN/Global accounts.
+pub fn build_upstream_headers(
+    auth: &Value,
+    account: &Value,
+    ua_override: Option<&str>,
+    device_token: Option<&str>,
+) -> HeaderMap {
+    let base = upstream_base_for(auth);
+    let intl = base == UPSTREAM_BASE_INTL;
+    let domain = auth
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if intl { INTL_DOMAIN } else { DEFAULT_DOMAIN });
+    let ua = user_agent_for(Some(domain), ua_override);
+    let access_tok = auth.get("accessToken").and_then(Value::as_str).unwrap_or("");
+    let uid = account.get("uid").and_then(Value::as_str).unwrap_or("");
+    let ent = account.get("enterpriseId").and_then(Value::as_str).unwrap_or("");
+
+    let mut map = HeaderMap::new();
+    let insert = |m: &mut HeaderMap, k: &'static str, v: &str| {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            m.insert(hn, hv);
+        }
+    };
+    insert(&mut map, "content-type", "application/json");
+    insert(&mut map, "accept", "application/json");
+    insert(&mut map, "authorization", &format!("Bearer {access_tok}"));
+    insert(&mut map, "x-user-id", uid);
+    insert(&mut map, "x-domain", domain);
+    insert(&mut map, "user-agent", &ua);
+    if intl {
+        insert(&mut map, "x-no-enterprise-id", "1");
+        insert(&mut map, "origin", UPSTREAM_BASE_INTL);
+        insert(&mut map, "referer", &format!("{UPSTREAM_BASE_INTL}/"));
+    } else {
+        insert(&mut map, "x-enterprise-id", ent);
+        insert(&mut map, "x-tenant-id", ent);
+    }
+    if let Some(dev_tok) = device_token.filter(|s| !s.is_empty()) {
+        insert(&mut map, "x-device-token", dev_tok);
+    }
+    map
+}
+
+/// Build token-refresh request headers, adding `x-refresh-token` and `x-auth-refresh-source`.
+pub fn build_refresh_headers(
+    auth: &Value,
+    account: &Value,
+    refresh_token: &str,
+    ua_override: Option<&str>,
+    device_token: Option<&str>,
+) -> HeaderMap {
+    let mut headers = build_upstream_headers(auth, account, ua_override, device_token);
+    if let Ok(hv) = HeaderValue::from_str(refresh_token) {
+        headers.insert("x-refresh-token", hv);
+    }
+    headers.insert("x-auth-refresh-source", HeaderValue::from_static("plugin"));
+    headers
 }
 
 pub fn auth_is_expired(auth: &Value) -> bool {
@@ -290,8 +354,16 @@ impl CredentialManager {
     }
 
     pub fn read_all_accounts(&self, force: bool) -> (String, HashMap<String, Value>) {
-        let _file_guard = self.accounts_lock.lock();
         let acc_path = self.storage.paths().accounts_file();
+        if !acc_path.is_file() {
+            let mut cache = self.accounts_cache.lock();
+            cache.sig = None;
+            cache.active_uid.clear();
+            cache.accounts.clear();
+            cache.token_fp.clear();
+            return (String::new(), HashMap::new());
+        }
+        let _file_guard = self.lock_accounts_file();
         let Some(sig) = file_sig(&acc_path) else {
             let mut cache = self.accounts_cache.lock();
             cache.sig = None;
@@ -341,10 +413,21 @@ impl CredentialManager {
         (cache.active_uid.clone(), cache.accounts.clone())
     }
 
+    fn lock_accounts_file(&self) -> (Option<CrossProcessFileLock>, parking_lot::MutexGuard<'_, ()>) {
+        let in_process = self.accounts_lock.lock();
+        let cross_process = acquire_cross_process_file_lock(&self.storage.paths().accounts_file()).ok();
+        // Tuple elements drop in declaration order: OS lock drops before in-process mutex.
+        (cross_process, in_process)
+    }
+
     fn read_raw_active_session(&self) -> Result<Value, String> {
         let acc_path = self.storage.paths().accounts_file();
         if acc_path.is_file() {
-            if let Ok(raw) = read_text_strip_bom(&acc_path) {
+            let raw_opt = {
+                let _guard = self.lock_accounts_file();
+                read_text_strip_bom(&acc_path).ok()
+            };
+            if let Some(raw) = raw_opt {
                 if let Ok(Value::Object(cfg)) = serde_json::from_str::<Value>(&raw) {
                     if let Some(accounts) = cfg.get("accounts").and_then(Value::as_object) {
                         let active_uid = cfg.get("active_uid").and_then(Value::as_str).unwrap_or("");
@@ -422,6 +505,7 @@ impl CredentialManager {
         if !p.is_file() {
             return false;
         }
+        let _guard = self.lock_accounts_file();
         read_text_strip_bom(&p)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -430,7 +514,7 @@ impl CredentialManager {
 
     pub fn switch_active_account(&self, uid: &str) -> bool {
         let ok = {
-            let _guard = self.accounts_lock.lock();
+            let _guard = self.lock_accounts_file();
             let acc_path = self.storage.paths().accounts_file();
             if !acc_path.is_file() {
                 return false;
@@ -454,7 +538,7 @@ impl CredentialManager {
             let Ok(text) = serde_json::to_string_pretty(&cfg) else {
                 return false;
             };
-            if atomic_write_file(&acc_path, &text).is_err() {
+            if atomic_write_secret_file(&acc_path, &text).is_err() {
                 return false;
             }
             self.accounts_cache.lock().sig = None;
@@ -472,7 +556,7 @@ impl CredentialManager {
         if uid.is_empty() {
             return;
         }
-        let _guard = self.accounts_lock.lock();
+        let _guard = self.lock_accounts_file();
         let acc_path = self.storage.paths().accounts_file();
         if !acc_path.is_file() {
             return;
@@ -511,7 +595,7 @@ impl CredentialManager {
             }
         }
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
-            if atomic_write_file(&acc_path, &text).is_ok() {
+            if atomic_write_secret_file(&acc_path, &text).is_ok() {
                 self.accounts_cache.lock().sig = None;
                 self.session_cache.lock().cached = None;
             }
@@ -519,37 +603,53 @@ impl CredentialManager {
     }
 
     fn save_refreshed_auth(&self, target_uid: &str, new_auth: &Value) -> Result<(), String> {
-        let _guard = self.accounts_lock.lock();
+        let _guard = self.lock_accounts_file();
         let acc_path = self.storage.paths().accounts_file();
+        let mut active_uid = String::new();
+        let mut wrote_managed = false;
         if acc_path.is_file() {
             let raw = read_text_strip_bom(&acc_path).map_err(|e| format!("读 accounts.json 失败: {e}"))?;
             let mut cfg = serde_json::from_str::<Value>(&raw).map_err(|e| format!("解析 accounts.json 失败: {e}"))?;
-            let active_uid = cfg.get("active_uid").and_then(Value::as_str).unwrap_or("").to_owned();
+            active_uid = cfg.get("active_uid").and_then(Value::as_str).unwrap_or("").to_owned();
             let accounts = cfg
                 .get_mut("accounts")
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| "accounts.json 缺少 accounts 字段".to_owned())?;
-            let write_uid = if !target_uid.is_empty() && accounts.contains_key(target_uid) {
-                target_uid.to_owned()
-            } else {
-                active_uid
-            };
+            if target_uid.is_empty() {
+                return Err("写回刷新凭据失败：缺少 target_uid（已阻止回退覆盖 active_uid）".to_owned());
+            }
             let entry = accounts
-                .get_mut(&write_uid)
+                .get_mut(target_uid)
                 .and_then(Value::as_object_mut)
-                .ok_or_else(|| format!("accounts.json 缺少目标账号 {write_uid}"))?;
+                .ok_or_else(|| format!("accounts.json 缺少目标账号 {target_uid}（已阻止回退覆盖 active_uid）"))?;
             entry.insert("auth".into(), new_auth.clone());
             let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-            atomic_write_file(&acc_path, &text).map_err(|e| format!("写入真源 accounts.json 失败：{e}"))?;
+            atomic_write_secret_file(&acc_path, &text).map_err(|e| format!("写入真源 accounts.json 失败：{e}"))?;
             self.accounts_cache.lock().sig = None;
+            wrote_managed = true;
         }
-        if let Some(ref legacy) = self.legacy_info_path {
-            if let Ok(raw) = read_text_strip_bom(legacy) {
-                if let Ok(mut s) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = s.as_object_mut() {
-                        obj.insert("auth".into(), new_auth.clone());
-                        if let Ok(text) = serde_json::to_string_pretty(&s) {
-                            let _ = atomic_write_file(legacy, &text);
+        let should_sync_legacy =
+            !wrote_managed || (!active_uid.is_empty() && target_uid == active_uid);
+        if should_sync_legacy {
+            if let Some(ref legacy) = self.legacy_info_path {
+                if let Ok(raw) = read_text_strip_bom(legacy) {
+                    if let Ok(mut s) = serde_json::from_str::<Value>(&raw) {
+                        let legacy_uid = s
+                            .get("account")
+                            .and_then(|a| a.get("uid"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let legacy_matches = legacy_uid.is_empty()
+                            || target_uid.is_empty()
+                            || legacy_uid == target_uid;
+                        if legacy_matches {
+                            if let Some(obj) = s.as_object_mut() {
+                                obj.insert("auth".into(), new_auth.clone());
+                                if let Ok(text) = serde_json::to_string_pretty(&s) {
+                                    let _ = atomic_write_secret_file(legacy, &text);
+                                }
+                            }
                         }
                     }
                 }
@@ -560,42 +660,8 @@ impl CredentialManager {
     }
 
     pub async fn build_headers_for(&self, auth: &Value, account: &Value) -> HeaderMap {
-        let base = upstream_base_for(auth);
-        let intl = base == UPSTREAM_BASE_INTL;
-        let domain = auth
-            .get("domain")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if intl { INTL_DOMAIN } else { DEFAULT_DOMAIN });
-        let ua = user_agent_for(Some(domain), self.ua_override.as_deref());
-        let access_tok = auth.get("accessToken").and_then(Value::as_str).unwrap_or("");
-        let uid = account.get("uid").and_then(Value::as_str).unwrap_or("");
-        let ent = account.get("enterpriseId").and_then(Value::as_str).unwrap_or("");
-
-        let mut map = HeaderMap::new();
-        let insert = |m: &mut HeaderMap, k: &'static str, v: &str| {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                m.insert(hn, hv);
-            }
-        };
-        insert(&mut map, "content-type", "application/json");
-        insert(&mut map, "accept", "application/json");
-        insert(&mut map, "authorization", &format!("Bearer {access_tok}"));
-        insert(&mut map, "x-user-id", uid);
-        insert(&mut map, "x-domain", domain);
-        insert(&mut map, "user-agent", &ua);
-        if intl {
-            insert(&mut map, "x-no-enterprise-id", "1");
-            insert(&mut map, "origin", UPSTREAM_BASE_INTL);
-            insert(&mut map, "referer", &format!("{UPSTREAM_BASE_INTL}/"));
-        } else {
-            insert(&mut map, "x-enterprise-id", ent);
-            insert(&mut map, "x-tenant-id", ent);
-        }
-        if let Some(dev_tok) = self.turing.get_token().await {
-            insert(&mut map, "x-device-token", &dev_tok);
-        }
-        map
+        let dev_tok = self.turing.get_token().await;
+        build_upstream_headers(auth, account, self.ua_override.as_deref(), dev_tok.as_deref())
     }
 
     async fn execute_refresh(&self, target_uid: &str, sess: &Value) -> Result<(), RefreshError> {
@@ -608,11 +674,14 @@ impl CredentialManager {
                 fatal: true,
             });
         }
-        let mut headers = self.build_headers_for(&auth, &account).await;
-        if let Ok(hv) = HeaderValue::from_str(&rt) {
-            headers.insert("x-refresh-token", hv);
-        }
-        headers.insert("x-auth-refresh-source", HeaderValue::from_static("plugin"));
+        let dev_tok = self.turing.get_token().await;
+        let headers = build_refresh_headers(
+            &auth,
+            &account,
+            &rt,
+            self.ua_override.as_deref(),
+            dev_tok.as_deref(),
+        );
         let base = self
             .refresh_base_override
             .as_deref()
@@ -691,8 +760,9 @@ impl CredentialManager {
             .get("account")
             .and_then(|a| a.get("uid"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.read_all_accounts(false).0);
         if let Err(err) = self.execute_refresh(&uid, &fresh).await {
             if !err.fatal && auth_still_valid_now(&fresh_auth) {
                 self.storage.write_log(
@@ -815,8 +885,9 @@ impl CredentialManager {
             .get("account")
             .and_then(|a| a.get("uid"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.read_all_accounts(false).0);
         let has_rt = session
             .get("auth")
             .and_then(|a| a.get("refreshToken"))
@@ -1020,6 +1091,108 @@ mod tests {
         assert!(mgr.get_active_session().await.is_err());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
         assert!(saved["accounts"]["u1"]["auth"]["invalidReason"].as_str().unwrap().contains("12153"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refreshed_auth_rejects_missing_or_empty_target_uid_without_clobbering_active_or_legacy() {
+        let dir = std::env::temp_dir().join(format!("wb2a_auth_missing_uid_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let acc_path = dir.join("accounts.json");
+        let legacy_path = dir.join("workbuddy-desktop.info");
+        let acc = serde_json::json!({
+            "active_uid": "u1",
+            "accounts": {
+                "u1": {
+                    "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                    "account": {"uid": "u1"}
+                }
+            }
+        });
+        let legacy = serde_json::json!({
+            "auth": {"accessToken": "at-legacy-orig", "refreshToken": "rt-leg"},
+            "account": {"uid": "u1"}
+        });
+        std::fs::write(&acc_path, acc.to_string()).unwrap();
+        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+        assert!(mgr
+            .save_refreshed_auth("deleted-u2", &serde_json::json!({"accessToken": "rogue-1"}))
+            .is_err());
+        assert!(mgr
+            .save_refreshed_auth("", &serde_json::json!({"accessToken": "rogue-2"}))
+            .is_err());
+
+        let saved_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        let saved_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+        assert_eq!(saved_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-orig");
+        assert_eq!(saved_leg["auth"]["accessToken"], "at-legacy-orig");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refreshed_auth_only_updates_legacy_info_when_target_is_active_account() {
+        let dir = std::env::temp_dir().join(format!("wb2a_auth_legacy_guard_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let acc_path = dir.join("accounts.json");
+        let legacy_path = dir.join("workbuddy-desktop.info");
+        let acc = serde_json::json!({
+            "active_uid": "u1",
+            "accounts": {
+                "u1": {
+                    "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                    "account": {"uid": "u1"}
+                },
+                "u2": {
+                    "auth": {"accessToken": "at-u2-orig", "refreshToken": "rt2"},
+                    "account": {"uid": "u2"}
+                }
+            }
+        });
+        let legacy = serde_json::json!({
+            "auth": {"accessToken": "at-legacy-u1", "refreshToken": "rt1"},
+            "account": {"uid": "u1"}
+        });
+        std::fs::write(&acc_path, acc.to_string()).unwrap();
+        std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+        // Refreshing non-active u2 must NOT overwrite active u1's workbuddy-desktop.info
+        mgr.save_refreshed_auth("u2", &serde_json::json!({"accessToken": "at-u2-new", "refreshToken": "rt2"}))
+            .unwrap();
+        let after_u2_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        let after_u2_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+        assert_eq!(after_u2_acc["accounts"]["u2"]["auth"]["accessToken"], "at-u2-new");
+        assert_eq!(after_u2_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-orig");
+        assert_eq!(after_u2_leg["auth"]["accessToken"], "at-legacy-u1");
+
+        // Refreshing active u1 updates both accounts.json and legacy workbuddy-desktop.info
+        mgr.save_refreshed_auth("u1", &serde_json::json!({"accessToken": "at-u1-new", "refreshToken": "rt1"}))
+            .unwrap();
+        let after_u1_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+        let after_u1_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+        assert_eq!(after_u1_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-new");
+        assert_eq!(after_u1_leg["auth"]["accessToken"], "at-u1-new");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&acc_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&legacy_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

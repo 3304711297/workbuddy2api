@@ -3,7 +3,7 @@
 // 本文件锁五件事：
 //   ① release.yml 必须在 `npm run tauri build` 前执行 `npm run build:sidecar`，仅限 Windows 且禁止 continue-on-error；
 //   ② tauri.conf.json 仅打包 `binaries/workbuddy2api-core` 与 `{"../turing_helper.cjs": "turing_helper.cjs"}`；
-//   ③ ci.yml 保持轻量且无 Python / 无 Linux runner，只跑 Windows 检查 + dev sidecar + Node/Rust 测试；
+//   ③ ci.yml 通过 workflow_call 兼任发版前测试门禁，含 Windows 全量检查与轻量 ubuntu-latest 核心检查（无 Python / 无 tauri build）；
 //   ④ 已退役的 Python 内核模块、src-tauri/runtime/、prepare_bundle_runtime.py 不得回流仓库；
 //   ⑤ `.gitignore` 忽略 `src-tauri/binaries/*` 产物但保留 `!src-tauri/binaries/README.md`。
 
@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs, resolveBuildPlan } from '../scripts/build-sidecar.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(join(root, rel), 'utf8');
@@ -93,8 +94,20 @@ test('release.yml 在打包前构建 Rust 边车，且不包含任何 Python 步
   assert.ok(!/continue-on-error:\s*true/.test(step));
 });
 
-test('ci.yml 仅跑 Windows 检查，使用 Node + Rust，且无 Python / Linux / tauri build', () => {
-  assert.ok(!/ubuntu-latest|checks-linux/i.test(ciCode), 'ci.yml 不应再保留 Linux job');
+test('ci.yml 覆盖 Windows 全量与轻量 ubuntu-latest 核心检查，使用 Node + Rust，无 Python / tauri build', () => {
+  assert.match(ciCode, /workflow_call:/, 'ci.yml 应开放 workflow_call 供 release.yml 复用');
+  assert.match(ciCode, /runs-on:\s*windows-latest/, 'ci.yml 必须保留 windows-latest 检查');
+  assert.match(ciCode, /runs-on:\s*ubuntu-latest/, 'ci.yml 应保留轻量 ubuntu-latest 核心检查');
+  assert.match(
+    ciCode,
+    /cargo clippy --workspace --exclude workbuddy2api --all-targets --locked -- -D warnings/,
+    'Linux job 应对除 Tauri GUI 宿主外的所有 crate 执行严格 clippy'
+  );
+  assert.match(
+    ciCode,
+    /cargo test --workspace --exclude workbuddy2api --locked/,
+    'Linux job 应对除 Tauri GUI 宿主外的所有 crate 执行 cargo test'
+  );
   assert.ok(!/setup-python|pip\s+install|pytest|\.py\b/i.test(ciCode), 'ci.yml 不应再依赖 Python / pytest');
   assert.ok(!/tauri\s+build/.test(ciCode), 'ci.yml 仍不得出现 tauri build');
   assert.ok(ciCode.includes('build-sidecar.mjs --dev'), 'ci.yml 应预编译 dev sidecar');
@@ -110,4 +123,59 @@ test('边车二进制产物目录被 .gitignore 排除（仅保留占位 README.
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'));
   assert.ok(lines.every((l) => !l.includes('src-tauri/runtime')), '.gitignore 不应保留 src-tauri/runtime 规则');
+});
+
+test('build-sidecar.mjs 将 CARGO_BUILD_TARGET 与 --target 一致作用于 cargo 参数与产物查找路径', () => {
+  const fromEnv = resolveBuildPlan({
+    release: true,
+    locked: true,
+    target: '',
+    env: { CARGO_BUILD_TARGET: 'x86_64-unknown-linux-musl' },
+    hostTriple: 'x86_64-pc-windows-msvc',
+  });
+  assert.equal(fromEnv.triple, 'x86_64-unknown-linux-musl');
+  assert.deepEqual(fromEnv.cargoArgs, [
+    'build',
+    '-p',
+    'wb2a-sidecar',
+    '--release',
+    '--locked',
+    '--target',
+    'x86_64-unknown-linux-musl',
+  ]);
+  assert.equal(fromEnv.candidates.length, 1);
+  assert.match(
+    fromEnv.candidates[0].replaceAll('\\', '/'),
+    /src-tauri\/target\/x86_64-unknown-linux-musl\/release\/workbuddy2api-core$/
+  );
+  assert.equal(fromEnv.destName, 'workbuddy2api-core-x86_64-unknown-linux-musl');
+
+  const cliOverridesEnv = resolveBuildPlan({
+    release: false,
+    locked: true,
+    target: 'aarch64-pc-windows-msvc',
+    env: { CARGO_BUILD_TARGET: 'x86_64-pc-windows-msvc' },
+    hostTriple: 'x86_64-pc-windows-msvc',
+  });
+  assert.equal(cliOverridesEnv.triple, 'aarch64-pc-windows-msvc');
+  assert.ok(cliOverridesEnv.cargoArgs.includes('aarch64-pc-windows-msvc'));
+  assert.match(
+    cliOverridesEnv.candidates[0].replaceAll('\\', '/'),
+    /aarch64-pc-windows-msvc\/debug\/workbuddy2api-core\.exe$/
+  );
+
+  const defaultHost = resolveBuildPlan({
+    release: false,
+    locked: true,
+    target: '',
+    env: {},
+    hostTriple: 'x86_64-pc-windows-msvc',
+  });
+  assert.equal(defaultHost.triple, 'x86_64-pc-windows-msvc');
+  assert.ok(!defaultHost.cargoArgs.includes('--target'));
+  assert.deepEqual(parseArgs(['--release', '--target', 'aarch64-unknown-linux-gnu']), {
+    release: true,
+    locked: true,
+    target: 'aarch64-unknown-linux-gnu',
+  });
 });

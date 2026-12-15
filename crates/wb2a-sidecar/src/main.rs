@@ -4,7 +4,7 @@
 
 use clap::Parser;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -109,7 +109,92 @@ fn env_usize(suffix: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn resolve_auth_dirs(wsl_flag: bool) -> Vec<PathBuf> {
+#[allow(dead_code)]
+fn is_wsl_env(
+    proc_version_text: Option<&str>,
+    wsl_distro: Option<&str>,
+    wsl_interop: Option<&str>,
+) -> bool {
+    if wsl_distro.is_some_and(|s| !s.trim().is_empty())
+        || wsl_interop.is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    proc_version_text.is_some_and(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("microsoft") || lower.contains("wsl")
+    })
+}
+
+#[allow(dead_code)]
+fn is_wsl() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_ver = std::fs::read_to_string("/proc/version").ok();
+        let distro = env_nonempty("WSL_DISTRO_NAME");
+        let interop = env_nonempty("WSL_INTEROP");
+        is_wsl_env(proc_ver.as_deref(), distro.as_deref(), interop.as_deref())
+    }
+}
+
+#[allow(dead_code)]
+fn collect_wsl_win_local_appdata(
+    users_root: &Path,
+    current_user: Option<&str>,
+    scan_all_users: bool,
+) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    if !users_root.is_dir() {
+        return results;
+    }
+
+    // 1. 优先尝试与当前用户名同名的 Windows 用户目录（默认安全策略）
+    if let Some(user) = current_user.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = users_root.join(user).join("AppData").join("Local");
+        if candidate.is_dir() {
+            results.push(candidate);
+        }
+    }
+
+    // 2. 遍历 /mnt/c/Users：仅在显式开启 --scan-all-users / SCAN_ALL_USERS 时执行
+    if scan_all_users {
+        const IGNORE: [&str; 5] = ["public", "default", "default user", "all users", "desktop.ini"];
+        if let Ok(entries) = std::fs::read_dir(users_root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name_str = name.to_string_lossy();
+                let lower = name_str.to_ascii_lowercase();
+                if name_str.starts_with('.') || IGNORE.contains(&lower.as_str()) {
+                    continue;
+                }
+                let local = ent.path().join("AppData").join("Local");
+                if local.is_dir() && !results.contains(&local) {
+                    results.push(local);
+                }
+            }
+        }
+    }
+
+    results
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn current_unix_username() -> Option<String> {
+    env_nonempty("USER")
+        .or_else(|| env_nonempty("LOGNAME"))
+        .or_else(|| {
+            user_home()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn resolve_auth_dirs(wsl_flag: bool, scan_all_users: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
     {
@@ -144,25 +229,25 @@ fn resolve_auth_dirs(wsl_flag: bool) -> Vec<PathBuf> {
                 .join("Public")
                 .join("auth"),
         );
-        if wsl_flag || std::path::Path::new("/proc/version").is_file() {
-            if let Ok(entries) = std::fs::read_dir("/mnt/c/Users") {
-                for ent in entries.flatten() {
-                    let candidate = ent
-                        .path()
-                        .join("AppData")
-                        .join("Local")
-                        .join("CodeBuddyExtension")
-                        .join("Data")
-                        .join("Public")
-                        .join("auth");
-                    if candidate.is_dir() && !dirs.contains(&candidate) {
-                        dirs.push(candidate);
-                    }
+        if wsl_flag || is_wsl() {
+            let cur_user = current_unix_username();
+            for win_local in collect_wsl_win_local_appdata(
+                Path::new("/mnt/c/Users"),
+                cur_user.as_deref(),
+                scan_all_users,
+            ) {
+                let candidate = win_local
+                    .join("CodeBuddyExtension")
+                    .join("Data")
+                    .join("Public")
+                    .join("auth");
+                if candidate.is_dir() && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
                 }
             }
         }
     }
-    let _ = wsl_flag;
+    let _ = (wsl_flag, scan_all_users);
     dirs
 }
 
@@ -277,11 +362,12 @@ async fn main() {
         .or_else(|| env_compat_sidecar("LOG_LEVEL"))
         .unwrap_or_else(|| "info".to_owned());
     let log_payloads = args.log_payloads || env_bool_true("LOG_PAYLOADS", false);
+    let scan_all_users = args.scan_all_users || env_bool_true("SCAN_ALL_USERS", false);
 
     let paths = KernelPaths {
         app_dir: app_dir.clone(),
         legacy_app_dir: legacy_dir.is_dir().then_some(legacy_dir),
-        auth_dirs: resolve_auth_dirs(args.wsl),
+        auth_dirs: resolve_auth_dirs(args.wsl, scan_all_users),
         usage_log: args
             .usage_log
             .or_else(|| env_compat_sidecar("USAGE_LOG").map(PathBuf::from)),
@@ -466,4 +552,52 @@ async fn main() {
         eprintln!("HTTP 服务异常退出: {e}");
     }
     refresher.stop().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_detection_requires_microsoft_or_wsl_signature_not_bare_proc_version() {
+        assert!(!is_wsl_env(
+            Some("Linux version 6.8.0-45-generic (buildd@lcy02-amd64-044)"),
+            None,
+            None,
+        ));
+        assert!(is_wsl_env(
+            Some("Linux version 5.15.146.1-microsoft-standard-WSL2"),
+            None,
+            None,
+        ));
+        assert!(is_wsl_env(Some("custom WSL kernel"), None, None));
+        assert!(is_wsl_env(None, Some("Ubuntu"), None));
+        assert!(is_wsl_env(None, None, Some("/run/WSL/123_interop")));
+        assert!(!is_wsl_env(None, Some(""), Some("")));
+    }
+
+    #[test]
+    fn wsl_user_dirs_respect_scan_all_users_flag() {
+        let dir = std::env::temp_dir().join(format!("wb2a_sidecar_wsl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c_users = dir.join("Users");
+        for name in ["alice", "bob", "Public", "Default", "Default User", "All Users", ".hidden"] {
+            std::fs::create_dir_all(c_users.join(name).join("AppData").join("Local")).unwrap();
+        }
+        let alice_local = c_users.join("alice").join("AppData").join("Local");
+        let bob_local = c_users.join("bob").join("AppData").join("Local");
+
+        assert_eq!(
+            collect_wsl_win_local_appdata(&c_users, Some("alice"), false),
+            vec![alice_local.clone()]
+        );
+        assert!(collect_wsl_win_local_appdata(&c_users, None, false).is_empty());
+
+        let all = collect_wsl_win_local_appdata(&c_users, Some("alice"), true);
+        assert_eq!(all.first(), Some(&alice_local));
+        assert!(all.contains(&bob_local));
+        assert_eq!(all.len(), 2, "must ignore system/hidden dirs and avoid duplicates: {all:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

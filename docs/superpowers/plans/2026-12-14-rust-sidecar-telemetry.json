@@ -172,7 +172,7 @@
       "wall_time_ms": 2972.71,
       "peak_rss_mb": 58.7,
       "speedup": 1.0,
-      "notes": "120 in-process ASGI requests consuming full SSE streams (30x chat + 30x messages + 30x responses + 30x /v1/models) against MockTransport."
+      "notes": "120 in-process ASGI requests consuming full SSE streams (30x chat + 30x messages + 30x responses + 30x /v1/models) against MockTransport (in-process ASGI harness, not loopback TCP)."
     },
     {
       "stage": "safe_rust",
@@ -180,7 +180,7 @@
       "wall_time_ms": 564.05,
       "peak_rss_mb": 16.28,
       "speedup": 5.27,
-      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes) over loopback HTTP (30x chat + 30x messages + 30x responses + 30x /v1/models): 564.05 ms (5.27x faster than 2972.71 ms Python ASGI baseline) and 16.28 MiB Peak RSS (vs 58.70 MiB)."
+      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes, ThinLTO; no SoA/LLVM PGO) over loopback HTTP against mock upstream (564.05 ms, 16.28 MiB Peak RSS). Directional comparison only: harness differs from Python in-process ASGI MockTransport."
     }
   ],
   "time_buckets": [
@@ -216,7 +216,7 @@
     },
     {
       "bucket": "pgo_bench",
-      "label": "PGO Profiling & Criterion Benchmarks",
+      "label": "PGO Profiling & Criterion Benchmarks (Skipped)",
       "minutes": 0,
       "color": "bg-violet-400"
     }
@@ -224,7 +224,7 @@
   "scorecard": [
     {
       "id": "speed",
-      "title": "Speed & PGO Throughput",
+      "title": "Speed & Throughput (Reference)",
       "icon": "\u26a1",
       "before_score": 19,
       "before_grade": "F",
@@ -232,8 +232,8 @@
       "after_score": 100,
       "after_grade": "A+",
       "after_label": "564.05 ms (5.27x)",
-      "delta_badge": "5.27x Faster",
-      "explanation": "Wall-clock runtime comparison across baseline, Struct-of-Arrays (SoA) layout, and LLVM Profile-Guided Optimization (PGO)."
+      "delta_badge": "5.27x Reference",
+      "explanation": "Directional wall-clock comparison between Python in-process ASGI MockTransport baseline and standalone ThinLTO Safe Rust loopback binary (SoA layout and LLVM PGO were intentionally skipped for this async I/O proxy)."
     },
     {
       "id": "memory",

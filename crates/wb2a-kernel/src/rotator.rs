@@ -176,6 +176,10 @@ impl RateLimitStore {
         }
     }
 
+    pub fn is_session_realm_paused(&self, session: &Value) -> bool {
+        self.restriction_pause_remaining(account_realm(session)) > 0.0
+    }
+
     pub fn note_account_restriction(
         &self,
         uid: &str,
@@ -293,18 +297,7 @@ impl RateLimitStore {
 
         let mut inner = self.inner.lock();
         let key = (uid.to_owned(), model.to_owned());
-        if !inner.account_cooldowns.contains_key(&key)
-            && inner.account_cooldowns.len() >= ACCOUNT_COOLDOWN_CAP
-        {
-            if let Some(oldest_key) = inner
-                .account_cooldowns
-                .iter()
-                .min_by_key(|(_, v)| v.last_seen_ms)
-                .map(|(k, _)| k.clone())
-            {
-                inner.account_cooldowns.remove(&oldest_key);
-            }
-        }
+        evict_account_cooldowns_if_full(&mut inner.account_cooldowns, &key, mono_now);
         if let Some(old) = inner.account_cooldowns.get(&key) {
             if old.reset_at_ms > entry.reset_at_ms {
                 entry.reset_at_ms = old.reset_at_ms;
@@ -458,18 +451,7 @@ impl RateLimitStore {
 
         if !curr_uid.is_empty() {
             let acc_key = (curr_uid, model.to_owned());
-            if !inner.account_cooldowns.contains_key(&acc_key)
-                && inner.account_cooldowns.len() >= ACCOUNT_COOLDOWN_CAP
-            {
-                if let Some(oldest) = inner
-                    .account_cooldowns
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_seen_ms)
-                    .map(|(k, _)| k.clone())
-                {
-                    inner.account_cooldowns.remove(&oldest);
-                }
-            }
+            evict_account_cooldowns_if_full(&mut inner.account_cooldowns, &acc_key, mono_now);
             let mut acc_entry = entry;
             if let Some(old_acc) = inner.account_cooldowns.get(&acc_key) {
                 if old_acc.reset_at_ms > acc_entry.reset_at_ms {
@@ -588,6 +570,36 @@ impl RateLimitStore {
     }
 }
 
+fn evict_account_cooldowns_if_full(
+    map: &mut HashMap<(String, String), CooldownEntry>,
+    key: &(String, String),
+    mono_now: Instant,
+) {
+    if map.contains_key(key) || map.len() < ACCOUNT_COOLDOWN_CAP {
+        return;
+    }
+    map.retain(|_, v| v.monotonic_until > mono_now);
+    if map.len() < ACCOUNT_COOLDOWN_CAP {
+        return;
+    }
+    if let Some(oldest_key) = map
+        .iter()
+        .min_by_key(|(_, v)| v.last_seen_ms)
+        .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
+pub fn account_realm(session: &Value) -> &'static str {
+    let auth = session.get("auth").unwrap_or(&Value::Null);
+    if upstream_base_for(auth) == UPSTREAM_BASE_INTL {
+        "global"
+    } else {
+        "cn"
+    }
+}
+
 pub fn restriction_realm_key(realm: &str) -> &'static str {
     match realm.trim().to_ascii_lowercase().as_str() {
         "global" | "intl" | "international" => "global",
@@ -611,12 +623,7 @@ pub fn restriction_scope_for_accounts(
     let mut found: Option<&'static str> = None;
 
     for (u, session) in accounts {
-        let auth = session.get("auth").unwrap_or(&Value::Null);
-        let r = if upstream_base_for(auth) == UPSTREAM_BASE_INTL {
-            "global"
-        } else {
-            "cn"
-        };
+        let r = account_realm(session);
         known.insert(r);
         if u == uid {
             found = Some(r);
@@ -760,6 +767,9 @@ pub enum SelectOutcome {
         probe_acquired: bool,
     },
     AllCooldownBusy,
+    RestrictionHold {
+        remain_secs: f64,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -781,6 +791,7 @@ enum SelectPlan {
     Target(String),
     Probe(String),
     Busy,
+    RestrictionHold(f64),
 }
 
 /// Multi-account scheduling and failover engine.
@@ -890,10 +901,14 @@ impl AccountRotator {
         String::new()
     }
 
+    fn is_account_available(&self, uid: &str, session: &Value, model: &str) -> bool {
+        !self.store.is_account_cooldown(uid, model) && !self.store.is_session_realm_paused(session)
+    }
+
     pub fn get_candidate_uids(&self, model: &str) -> Vec<String> {
         self.get_all_accounts()
             .into_iter()
-            .filter(|(uid, _)| !self.store.is_account_cooldown(uid, model))
+            .filter(|(uid, session)| self.is_account_available(uid, session, model))
             .map(|(uid, _)| uid)
             .collect()
     }
@@ -914,7 +929,7 @@ impl AccountRotator {
         }
         let ready: Vec<String> = all_accs
             .iter()
-            .filter(|(uid, _)| !self.store.is_account_cooldown(uid, model))
+            .filter(|(uid, session)| self.is_account_available(uid, session, model))
             .map(|(uid, _)| uid.clone())
             .collect();
         if ready.len() <= 1 {
@@ -999,20 +1014,20 @@ impl AccountRotator {
             let cleaned = raw_acc.trim();
             if !cleaned.is_empty() {
                 let all_accs = self.get_all_accounts();
-                if let Some((uid, _)) = all_accs.iter().find(|(u, _)| u == cleaned) {
-                    if !self.store.is_account_cooldown(uid, model) {
+                if let Some((uid, session)) = all_accs.iter().find(|(u, _)| u == cleaned) {
+                    if self.is_account_available(uid, session, model) {
                         target_uid = Some(uid.clone());
                     } else {
                         self.log(
                             LogLevel::Debug,
                             &format!(
-                                "⚠️ [Header 门禁] X-WorkBuddy-Account 指定账号 {}... 处于冷却中，放弃指定并回退策略",
+                                "⚠️ [Header 门禁] X-WorkBuddy-Account 指定账号 {}... 处于冷却或域暂停中，放弃指定并回退策略",
                                 prefix8(uid)
                             ),
                         );
                     }
                 } else {
-                    let matched: Vec<&str> = all_accs
+                    let matched: Vec<(&str, &Value)> = all_accs
                         .iter()
                         .filter_map(|(u, s)| {
                             let nick = s
@@ -1020,18 +1035,18 @@ impl AccountRotator {
                                 .and_then(|a| a.get("nickname"))
                                 .and_then(Value::as_str)?
                                 .trim();
-                            (nick == cleaned).then_some(u.as_str())
+                            (nick == cleaned).then_some((u.as_str(), s))
                         })
                         .collect();
                     if matched.len() == 1 {
-                        let cand = matched[0];
-                        if !self.store.is_account_cooldown(cand, model) {
+                        let (cand, session) = matched[0];
+                        if self.is_account_available(cand, session, model) {
                             target_uid = Some(cand.to_owned());
                         } else {
                             self.log(
                                 LogLevel::Debug,
                                 &format!(
-                                    "⚠️ [Header 门禁] X-WorkBuddy-Account 指定别名账号 {}... 处于冷却中，放弃指定并回退策略",
+                                    "⚠️ [Header 门禁] X-WorkBuddy-Account 指定别名账号 {}... 处于冷却或域暂停中，放弃指定并回退策略",
                                     prefix8(cand)
                                 ),
                             );
@@ -1069,6 +1084,39 @@ impl AccountRotator {
         (target_uid, target_strategy)
     }
 
+    fn probe_or_busy_plan(
+        &self,
+        unpaused_accs: &[(&str, &Value)],
+        active_uid: &str,
+        active_realm_paused: bool,
+        model: &str,
+    ) -> SelectPlan {
+        let cooldown_uids: Vec<&str> = unpaused_accs
+            .iter()
+            .map(|(u, _)| *u)
+            .filter(|u| self.store.is_account_cooldown(u, model))
+            .collect();
+        if let Some(&best_uid) = cooldown_uids.iter().min_by(|&&a, &&b| {
+            self.store
+                .get_cooldown_order_key(a, model)
+                .total_cmp(&self.store.get_cooldown_order_key(b, model))
+        }) {
+            if self.store.acquire_probe(best_uid, model) {
+                return SelectPlan::Probe(best_uid.to_owned());
+            }
+            if active_realm_paused
+                || (!active_uid.is_empty() && self.store.is_account_cooldown(active_uid, model))
+            {
+                return SelectPlan::Busy;
+            }
+        } else if active_realm_paused
+            || (!active_uid.is_empty() && self.store.is_account_cooldown(active_uid, model))
+        {
+            return SelectPlan::Busy;
+        }
+        SelectPlan::Active
+    }
+
     pub async fn select_account(
         &self,
         model: &str,
@@ -1083,6 +1131,15 @@ impl AccountRotator {
 
         let all_accs = self.get_all_accounts();
         let active_uid = cred.get_active_uid();
+        let unpaused_accs: Vec<(&str, &Value)> = all_accs
+            .iter()
+            .filter(|(_, session)| !self.store.is_session_realm_paused(session))
+            .map(|(u, s)| (u.as_str(), s))
+            .collect();
+        let active_realm_paused = all_accs
+            .iter()
+            .find(|(u, _)| u == &active_uid)
+            .is_some_and(|(_, s)| self.store.is_session_realm_paused(s));
         let candidates = self.get_candidate_uids_tiered(model);
         let top_tier = if candidates.is_empty() {
             Vec::new()
@@ -1095,9 +1152,24 @@ impl AccountRotator {
             let mut plan = SelectPlan::Active;
             let mut switch_to: Option<String> = None;
 
-            if let Some(ov_uid) = override_uid.filter(|u| !u.is_empty()) {
-                if all_accs.iter().any(|(u, _)| u == ov_uid) {
-                    plan = SelectPlan::Override(ov_uid.to_owned());
+            if !all_accs.is_empty() && unpaused_accs.is_empty() {
+                let min_remain = all_accs
+                    .iter()
+                    .map(|(_, s)| self.store.restriction_pause_remaining(account_realm(s)))
+                    .filter(|&r| r > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                plan = SelectPlan::RestrictionHold(if min_remain.is_finite() {
+                    min_remain
+                } else {
+                    1.0
+                });
+            }
+
+            if matches!(plan, SelectPlan::Active) {
+                if let Some(ov_uid) = override_uid.filter(|u| !u.is_empty()) {
+                    if unpaused_accs.iter().any(|(u, _)| *u == ov_uid) {
+                        plan = SelectPlan::Override(ov_uid.to_owned());
+                    }
                 }
             }
 
@@ -1108,35 +1180,32 @@ impl AccountRotator {
                     .unwrap_or_else(|| inner.mode.clone());
                 let rotate_count = inner.rotate_count.max(1);
 
-                if effective_mode == "off" || all_accs.len() <= 1 {
-                    plan = SelectPlan::Active;
-                } else if candidates.is_empty() {
-                    let cooldown_uids: Vec<&str> = all_accs
-                        .iter()
-                        .map(|(u, _)| u.as_str())
-                        .filter(|u| self.store.is_account_cooldown(u, model))
-                        .collect();
-                    if let Some(&best_uid) = cooldown_uids.iter().min_by(|&&a, &&b| {
-                        self.store
-                            .get_cooldown_order_key(a, model)
-                            .total_cmp(&self.store.get_cooldown_order_key(b, model))
-                    }) {
-                        if self.store.acquire_probe(best_uid, model) {
-                            plan = SelectPlan::Probe(best_uid.to_owned());
-                        } else if !active_uid.is_empty()
-                            && self.store.is_account_cooldown(&active_uid, model)
-                        {
-                            plan = SelectPlan::Busy;
+                if effective_mode == "off" || unpaused_accs.len() <= 1 {
+                    if active_realm_paused {
+                        if let Some(first) = candidates.first() {
+                            plan = SelectPlan::Target(first.clone());
+                        } else {
+                            plan = self.probe_or_busy_plan(
+                                &unpaused_accs,
+                                &active_uid,
+                                active_realm_paused,
+                                model,
+                            );
                         }
-                    } else if !active_uid.is_empty()
-                        && self.store.is_account_cooldown(&active_uid, model)
-                    {
-                        plan = SelectPlan::Busy;
+                    } else {
+                        plan = SelectPlan::Active;
                     }
+                } else if candidates.is_empty() {
+                    plan = self.probe_or_busy_plan(
+                        &unpaused_accs,
+                        &active_uid,
+                        active_realm_paused,
+                        model,
+                    );
                 } else if effective_mode == "roundrobin" {
                     inner.req_counter += 1;
                     let mut chosen = active_uid.clone();
-                    if inner.req_counter % rotate_count == 0 {
+                    if !candidates.contains(&active_uid) || inner.req_counter.is_multiple_of(rotate_count) {
                         let target = if let Some(pos) =
                             candidates.iter().position(|u| u == &active_uid)
                         {
@@ -1168,7 +1237,8 @@ impl AccountRotator {
                         .collect();
 
                     let mut chosen = active_uid.clone();
-                    if self.store.is_account_cooldown(&active_uid, model)
+                    if active_realm_paused
+                        || self.store.is_account_cooldown(&active_uid, model)
                         || (active_unready && !healthy_cands.is_empty())
                         || effective_mode == "expire_priority"
                     {
@@ -1211,6 +1281,9 @@ impl AccountRotator {
         }
 
         match plan {
+            SelectPlan::RestrictionHold(remain_secs) => {
+                Ok(SelectOutcome::RestrictionHold { remain_secs })
+            }
             SelectPlan::Busy => Ok(SelectOutcome::AllCooldownBusy),
             SelectPlan::Override(uid) => {
                 self.log(
@@ -1702,7 +1775,7 @@ mod tests {
                 assert_eq!(uid, "u2");
                 uid
             }
-            SelectOutcome::AllCooldownBusy => panic!("expected first caller to acquire probe"),
+            other => panic!("expected first caller to acquire probe, got {other:?}"),
         };
 
         let second = rotator.select_account("glm-5", None, None).await.unwrap();
@@ -1762,5 +1835,92 @@ mod tests {
             .expect("should failover on attempt 0");
         assert_eq!(switched.0, "u2");
         assert!(store.is_account_cooldown("u1", "glm-5"));
+    }
+
+    #[test]
+    fn account_cooldowns_prunes_expired_entries_before_capacity_eviction() {
+        let store = RateLimitStore::new();
+        // Record an active cooldown first so its last_seen_ms is the oldest in the map.
+        store.record_account_restriction("u_active", "m_active", "restricted", Some(60.0), "Active");
+        std::thread::sleep(Duration::from_millis(2));
+
+        // Fill remaining capacity with already-expired entries (newer last_seen_ms, monotonic_until <= now).
+        for i in 0..ACCOUNT_COOLDOWN_CAP {
+            let uid = format!("u_exp_{i}");
+            store.record_account_restriction(&uid, "m_exp", "expired", Some(0.0), &uid);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        store.record_account_restriction("u_new", "m_new", "restricted", Some(60.0), "New");
+
+        assert!(
+            store.is_account_cooldown("u_active", "m_active"),
+            "active cooldown must not be evicted before expired entries are pruned"
+        );
+        assert!(store.is_account_cooldown("u_new", "m_new"));
+    }
+
+    #[tokio::test]
+    async fn mixed_realm_restriction_pause_routes_around_paused_realm_in_all_modes_and_overrides() {
+        let (_dir, cred, storage) = make_accounts_env(json!({
+            "active_uid": "u_cn1",
+            "accounts": {
+                "u_cn1": future_session("u_cn1", "CN1", "www.codebuddy.cn", 5),
+                "u_cn2": future_session("u_cn2", "CN2", "www.codebuddy.cn", 6),
+                "u_intl1": future_session("u_intl1", "Global1", "www.workbuddy.ai", 10),
+                "u_intl2": future_session("u_intl2", "Global2", "www.workbuddy.ai", 12),
+            }
+        }));
+        let store = Arc::new(RateLimitStore::new());
+        let known = vec!["cn".to_owned(), "global".to_owned()];
+        store.note_account_restriction("u_cn1", "cn", Some(2), Some(&known));
+        let pause = store.note_account_restriction("u_cn2", "cn", Some(2), Some(&known));
+        assert!(pause > 0.0);
+        assert!(store.restriction_pause_remaining("cn") > 0.0);
+        assert_eq!(store.restriction_pause_remaining("global"), 0.0);
+        assert_eq!(store.restriction_hold_remaining(), 0.0);
+
+        let rotator =
+            AccountRotator::new(Some(cred), Some(storage), Arc::clone(&store), "off", 3);
+
+        assert_eq!(
+            rotator.get_candidate_uids("glm-5"),
+            vec!["u_intl1".to_owned(), "u_intl2".to_owned()]
+        );
+        assert_eq!(
+            rotator.get_candidate_uids_tiered("glm-5"),
+            vec!["u_intl1".to_owned(), "u_intl2".to_owned()]
+        );
+        assert_eq!(
+            rotator.resolve_header_overrides("glm-5", Some("u_cn1"), None).0,
+            None,
+            "override targeting paused realm must be rejected"
+        );
+        assert_eq!(
+            rotator.resolve_header_overrides("glm-5", Some("CN2"), None).0,
+            None,
+            "nickname override targeting paused realm must be rejected"
+        );
+
+        for mode in ["off", "failover", "roundrobin"] {
+            rotator.set_mode_and_count(mode, 3);
+            let out = rotator.select_account("glm-5", None, None).await.unwrap();
+            match out {
+                SelectOutcome::Selected { uid, .. } => assert!(
+                    uid == "u_intl1" || uid == "u_intl2",
+                    "mode {mode} dispatched to paused cn account {uid}"
+                ),
+                other => panic!("mode {mode} expected Selected(global), got {other:?}"),
+            }
+        }
+
+        // Now pause global realm too; all realms paused -> SelectOutcome::RestrictionHold (503 hold)
+        store.note_account_restriction("u_intl1", "global", Some(2), Some(&known));
+        let g_pause = store.note_account_restriction("u_intl2", "global", Some(2), Some(&known));
+        assert!(g_pause > 0.0);
+        let held = rotator.select_account("glm-5", None, None).await.unwrap();
+        assert!(
+            matches!(held, SelectOutcome::RestrictionHold { remain_secs } if remain_secs > 0.0),
+            "expected RestrictionHold when every realm is paused, got {held:?}"
+        );
     }
 }

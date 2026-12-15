@@ -5485,6 +5485,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "wb2a-atrest",
+ "wb2a-kernel",
  "wb2a-types",
  "windows-sys 0.60.2",
 ]

@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 wb2a-types = { path = "../crates/wb2a-types" }
 wb2a-atrest = { path = "../crates/wb2a-atrest" }
+wb2a-kernel = { path = "../crates/wb2a-kernel" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"

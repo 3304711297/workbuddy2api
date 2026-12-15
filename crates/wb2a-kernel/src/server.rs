@@ -236,6 +236,17 @@ async fn select_for_request(
             probe_acquired,
         }) => Ok((uid, headers, probe_acquired)),
         Ok(SelectOutcome::AllCooldownBusy) => Err(Box::new(all_cooldown_response(protocol, model_name))),
+        Ok(SelectOutcome::RestrictionHold { remain_secs }) => {
+            let path = if protocol == "anthropic" {
+                "/v1/messages"
+            } else {
+                "/v1/chat/completions"
+            };
+            Err(Box::new(crate::middleware::restriction_hold_response(
+                path,
+                remain_secs,
+            )))
+        }
         Err(RotatorError::NoCredentials(_)) => Err(Box::new(no_credentials_503())),
     }
 }

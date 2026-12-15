@@ -30,8 +30,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Pre-release checks
+    uses: ./.github/workflows/ci.yml
+
   release:
     name: Build installer & publish Release
+    needs: verify
     runs-on: windows-latest
     timeout-minutes: 45
 

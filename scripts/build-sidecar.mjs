@@ -6,13 +6,14 @@
  */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const __filename = fileURLToPath(import.meta.url);
+const ROOT = join(dirname(__filename), '..');
 const BIN_DIR = join(ROOT, 'src-tauri', 'binaries');
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let release = false;
   let locked = true;
   let target = '';
@@ -21,15 +22,17 @@ function parseArgs(argv) {
     if (a === '--release') release = true;
     else if (a === '--dev' || a === '--debug') release = false;
     else if (a === '--no-locked') locked = false;
-    else if (a === '--target' && argv[i + 1]) {
-      target = argv[i + 1];
+    else if (a.startsWith('--target=')) {
+      target = a.slice('--target='.length).trim();
+    } else if (a === '--target' && argv[i + 1]) {
+      target = argv[i + 1].trim();
       i += 1;
     }
   }
   return { release, locked, target };
 }
 
-function detectHostTriple() {
+export function detectHostTriple() {
   const out = execFileSync('rustc', ['-vV'], { cwd: ROOT, encoding: 'utf8' });
   const match = out.match(/^host:\s*(.+)$/m);
   if (!match) {
@@ -38,26 +41,39 @@ function detectHostTriple() {
   return match[1].trim();
 }
 
-function main() {
-  const { release, locked, target } = parseArgs(process.argv.slice(2));
-  const triple = target || process.env.CARGO_BUILD_TARGET || detectHostTriple();
+export function resolveBuildPlan({
+  release = false,
+  locked = true,
+  target = '',
+  env = process.env,
+  hostTriple = '',
+} = {}) {
+  const explicitTarget = (target || env.CARGO_BUILD_TARGET || '').trim();
+  const triple = explicitTarget || hostTriple || detectHostTriple();
   const isWin = triple.includes('windows');
   const exeSuffix = isWin ? '.exe' : '';
   const profileDir = release ? 'release' : 'debug';
+  const targetRoot = (env.CARGO_TARGET_DIR || '').trim() || join(ROOT, 'src-tauri', 'target');
 
   const cargoArgs = ['build', '-p', 'wb2a-sidecar'];
   if (release) cargoArgs.push('--release');
   if (locked) cargoArgs.push('--locked');
-  if (target) cargoArgs.push('--target', target);
+  if (explicitTarget) cargoArgs.push('--target', explicitTarget);
+
+  const binName = `workbuddy2api-core${exeSuffix}`;
+  const candidates = explicitTarget
+    ? [join(targetRoot, explicitTarget, profileDir, binName)]
+    : [join(targetRoot, profileDir, binName)];
+
+  const destName = `workbuddy2api-core-${triple}${exeSuffix}`;
+  return { explicitTarget, triple, profileDir, cargoArgs, candidates, destName };
+}
+
+function main() {
+  const parsed = parseArgs(process.argv.slice(2));
+  const { triple, profileDir, cargoArgs, candidates, destName } = resolveBuildPlan(parsed);
 
   execFileSync('cargo', cargoArgs, { cwd: ROOT, stdio: 'inherit' });
-
-  const candidates = target
-    ? [
-        join(ROOT, 'src-tauri', 'target', target, profileDir, `workbuddy2api-core${exeSuffix}`),
-        join(ROOT, 'src-tauri', 'target', profileDir, `workbuddy2api-core${exeSuffix}`),
-      ]
-    : [join(ROOT, 'src-tauri', 'target', profileDir, `workbuddy2api-core${exeSuffix}`)];
 
   const built = candidates.find((p) => existsSync(p));
   if (!built) {
@@ -65,10 +81,15 @@ function main() {
   }
 
   mkdirSync(BIN_DIR, { recursive: true });
-  const dest = join(BIN_DIR, `workbuddy2api-core-${triple}${exeSuffix}`);
+  const dest = join(BIN_DIR, destName);
   copyFileSync(built, dest);
   const bytes = statSync(dest).size;
-  console.log(`[build-sidecar] staged ${dest} (${bytes} bytes, profile=${profileDir})`);
+  console.log(
+    `[build-sidecar] staged ${dest} (${bytes} bytes, target=${triple}, profile=${profileDir})`
+  );
 }
 
-main();
+const isMain = process.argv[1] && resolve(process.argv[1]) === __filename;
+if (isMain) {
+  main();
+}

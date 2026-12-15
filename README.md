@@ -226,7 +226,7 @@ src-tauri/target/release/workbuddy2api.exe
 
 #### 环境要求
 - Node.js 20+（推荐 LTS 20 或 22+）与 npm
-- Rust 1.85+ 与 Cargo（Workspace 包含宿主 `src-tauri` 与边车 `crates/wb2a-*`）
+- Rust 1.89+ 与 Cargo（Workspace 包含宿主 `src-tauri` 与边车 `crates/wb2a-*`）
 
 ```bash
 # 1. 克隆本项目

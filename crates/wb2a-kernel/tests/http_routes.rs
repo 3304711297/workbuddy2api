@@ -245,7 +245,32 @@ async fn security_middlewares_enforce_origin_host_body_limit_hold_and_auth() {
     assert_eq!(r_413_anth.status(), 413);
     assert_eq!(r_413_anth.json::<Value>().await.unwrap()["type"], "error");
 
-    // 6. Restriction hold triggers 503 + Retry-After on /v1/* only
+    let r_413_desens = client
+        .post(format!("{base}/api/desensitize_check"))
+        .header("authorization", "Bearer secret-k")
+        .body(big_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_413_desens.status(), 413);
+    assert_eq!(
+        r_413_desens.json::<Value>().await.unwrap()["error"]["code"],
+        "request_body_too_large"
+    );
+
+    // 5b. Non-UTF8 Authorization header bytes return 401 cleanly (no panic / connection drop)
+    let r_nonutf8_auth = client
+        .get(format!("{base}/v1/models"))
+        .header(
+            "authorization",
+            reqwest::header::HeaderValue::from_bytes(b"aaaaa\xffb").unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nonutf8_auth.status(), 401);
+
+    // 6. Restriction hold triggers 503 + Retry-After on /v1/* only (never /api/desensitize_check)
     state.rotator.store().note_account_restriction("u1", "cn", Some(2), None);
     state.rotator.store().note_account_restriction("u2", "cn", Some(2), None);
     let r_hold = client
@@ -257,6 +282,15 @@ async fn security_middlewares_enforce_origin_host_body_limit_hold_and_auth() {
         .unwrap();
     assert_eq!(r_hold.status(), 503);
     assert_eq!(r_hold.headers().get("x-workbuddy-restriction-hold").unwrap(), "1");
+
+    let r_desens_under_hold = client
+        .post(format!("{base}/api/desensitize_check"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_desens_under_hold.status(), 200);
     state.rotator.store().reset_restriction_state();
 
     h.abort();

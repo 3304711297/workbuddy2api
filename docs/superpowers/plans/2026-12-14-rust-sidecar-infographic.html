@@ -508,7 +508,7 @@
         <!-- Pillar 2: Speedup -->
         <div class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-label">⚡ Final PGO Speedup</span>
+            <span class="kpi-label">⚡ Sidecar Speedup (Reference)</span>
             <span id="hero-speed-grade" class="badge badge-success">N/A</span>
           </div>
           <div id="hero-speedup" class="kpi-val" style="color:var(--accent-success);">Not measured</div>
@@ -546,14 +546,14 @@
     <!-- 2. BENCHMARK & TIME SUMMARY (ALWAYS GLANCEABLE) -->
     <section id="sec-benchmarks-time" class="card">
       <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:24px;">
-        <!-- Left: 4-Stage PGO Speedup Staircase -->
+        <!-- Left: Stage Performance Reference -->
         <div>
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
-            <h3 style="margin:0; font-size:17px; font-weight:800;">⚡ 4-Stage Performance Staircase</h3>
+            <h3 style="margin:0; font-size:17px; font-weight:800;">⚡ Stage Performance Reference</h3>
             <span id="ch5-pgo-badge" class="badge badge-primary">No Benchmarks Logged</span>
           </div>
           <p id="ch5-narrative" style="margin:0 0 14px; font-size:13px; color:var(--text-secondary);">
-            Progressive optimization from original baseline to Safe Rust, Struct-of-Arrays (SoA) layout, and Profile-Guided Optimization (PGO).
+            Legacy Python (in-process ASGI MockTransport) vs Safe Rust Sidecar (ThinLTO loopback HTTP; SoA and LLVM PGO skipped for async I/O).
           </p>
           <div id="benchmark-staircase" style="display:flex; flex-direction:column; gap:10px;"></div>
         </div>
@@ -952,7 +952,7 @@
       "wall_time_ms": 2972.71,
       "peak_rss_mb": 58.7,
       "speedup": 1.0,
-      "notes": "120 in-process ASGI requests consuming full SSE streams (30x chat + 30x messages + 30x responses + 30x /v1/models) against MockTransport."
+      "notes": "120 in-process ASGI requests consuming full SSE streams (30x chat + 30x messages + 30x responses + 30x /v1/models) against MockTransport (in-process ASGI harness, not loopback TCP)."
     },
     {
       "stage": "safe_rust",
@@ -960,7 +960,7 @@
       "wall_time_ms": 564.05,
       "peak_rss_mb": 16.28,
       "speedup": 5.27,
-      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes) over loopback HTTP (30x chat + 30x messages + 30x responses + 30x /v1/models): 564.05 ms (5.27x faster than 2972.71 ms Python ASGI baseline) and 16.28 MiB Peak RSS (vs 58.70 MiB)."
+      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes, ThinLTO; no SoA/LLVM PGO) over loopback HTTP against mock upstream (564.05 ms, 16.28 MiB Peak RSS). Directional comparison only: harness differs from Python in-process ASGI MockTransport."
     }
   ],
   "time_buckets": [
@@ -996,7 +996,7 @@
     },
     {
       "bucket": "pgo_bench",
-      "label": "PGO Profiling & Criterion Benchmarks",
+      "label": "PGO Profiling & Criterion Benchmarks (Skipped)",
       "minutes": 0,
       "color": "bg-violet-400"
     }
@@ -1004,7 +1004,7 @@
   "scorecard": [
     {
       "id": "speed",
-      "title": "Speed & PGO Throughput",
+      "title": "Speed & Throughput (Reference)",
       "icon": "\u26a1",
       "before_score": 19,
       "before_grade": "F",
@@ -1012,8 +1012,8 @@
       "after_score": 100,
       "after_grade": "A+",
       "after_label": "564.05 ms (5.27x)",
-      "delta_badge": "5.27x Faster",
-      "explanation": "Wall-clock runtime comparison across baseline, Struct-of-Arrays (SoA) layout, and LLVM Profile-Guided Optimization (PGO)."
+      "delta_badge": "5.27x Reference",
+      "explanation": "Directional wall-clock comparison between Python in-process ASGI MockTransport baseline and standalone ThinLTO Safe Rust loopback binary (SoA layout and LLVM PGO were intentionally skipped for this async I/O proxy)."
     },
     {
       "id": "memory",
@@ -1585,7 +1585,7 @@
         if (prePgo && postPgo && postPgo.wall_time_ms > 0) {
           const pgoGain = Math.round(((prePgo.wall_time_ms - postPgo.wall_time_ms) / prePgo.wall_time_ms) * 100);
           if (pgoGain > 0) {
-            document.getElementById('ch5-pgo-badge').textContent = `+${pgoGain}% Extra Boost from PGO`;
+            document.getElementById('ch5-pgo-badge').textContent = `-${pgoGain}% Wall-Time (Reference)`;
           } else {
             document.getElementById('ch5-pgo-badge').textContent = `${benches.length} Stages Logged`;
           }

@@ -6,7 +6,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 use wb2a_types::accounts::upstream_base_for;
-use wb2a_types::fs_util::read_text_strip_bom;
+use wb2a_types::fs_util::{acquire_cross_process_file_lock, read_text_strip_bom};
 
 pub const BILLING_SUMMARY_PATH: &str = "/billing/meter/get-user-resource-summary";
 
@@ -163,6 +163,8 @@ fn load_active_session_fallback(storage: &StorageService) -> Result<(String, Val
     if !acc_path.is_file() {
         return Err(format!("accounts.json 不存在: {}", acc_path.display()));
     }
+    let _flock = acquire_cross_process_file_lock(&acc_path)
+        .map_err(|e| format!("锁定活跃账号失败: {e}"))?;
     let raw = read_text_strip_bom(&acc_path).map_err(|e| format!("读取活跃账号失败: {e}"))?;
     let cfg: Value = serde_json::from_str(&raw).map_err(|e| format!("accounts.json 解析失败: {e}"))?;
     let active_uid = cfg

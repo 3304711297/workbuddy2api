@@ -15,7 +15,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-const BODY_LIMIT_PATHS: [&str; 3] = ["/v1/chat/completions", "/v1/messages", "/v1/responses"];
+const RESTRICTION_HOLD_PATHS: [&str; 3] =
+    ["/v1/chat/completions", "/v1/messages", "/v1/responses"];
+const BODY_LIMIT_PATHS: [&str; 4] = [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses",
+    "/api/desensitize_check",
+];
 const TAURI_ORIGIN_HOST: &str = "tauri.localhost";
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -171,20 +178,8 @@ pub async fn origin_guard_middleware(
     next.run(req).await
 }
 
-pub async fn restriction_hold_middleware(
-    State(state): State<Arc<crate::server::AppState>>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    let path = req.uri().path();
-    if !BODY_LIMIT_PATHS.contains(&path) {
-        return next.run(req).await;
-    }
-    let remain = state.rotator.store().restriction_hold_remaining();
-    if remain <= 0.0 {
-        return next.run(req).await;
-    }
-    let secs = (remain + 0.999) as u64;
+pub fn restriction_hold_response(path: &str, remain_secs: f64) -> Response {
+    let secs = (remain_secs + 0.999) as u64;
     let message = format!(
         "upstream restricted several accounts recently (code 11140); dispatch paused for {secs}s to avoid further bans — do not rotate accounts or retry in a loop"
     );
@@ -207,6 +202,22 @@ pub async fn restriction_hold_middleware(
             ("x-workbuddy-restriction-hold", "1".to_owned()),
         ],
     )
+}
+
+pub async fn restriction_hold_middleware(
+    State(state): State<Arc<crate::server::AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if !RESTRICTION_HOLD_PATHS.contains(&path) {
+        return next.run(req).await;
+    }
+    let remain = state.rotator.store().restriction_hold_remaining();
+    if remain <= 0.0 {
+        return next.run(req).await;
+    }
+    restriction_hold_response(path, remain)
 }
 
 pub async fn request_body_limit_middleware(
@@ -297,19 +308,21 @@ pub fn check_auth(headers: &HeaderMap, expected_key: Option<&str>) -> bool {
     let Some(key) = expected_key.filter(|s| !s.is_empty()) else {
         return true;
     };
-    let mut token = String::new();
+    let mut token: &[u8] = &[];
     if let Some(auth_val) = headers.get("authorization") {
-        let raw = String::from_utf8_lossy(auth_val.as_bytes());
-        if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
-            token = raw[7..].trim().to_owned();
+        let bytes = auth_val.as_bytes();
+        if bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"bearer ")) {
+            if let Some(rest) = bytes.get(7..).and_then(|r| std::str::from_utf8(r).ok()) {
+                token = rest.trim().as_bytes();
+            }
         }
     }
     if token.is_empty() {
         if let Some(xkey) = headers.get("x-api-key") {
-            token = String::from_utf8_lossy(xkey.as_bytes()).into_owned();
+            token = xkey.as_bytes();
         }
     }
-    bool::from(token.as_bytes().ct_eq(key.as_bytes()))
+    bool::from(token.ct_eq(key.as_bytes()))
 }
 
 pub fn auth_error_response(anthropic_shape: bool) -> (StatusCode, axum::Json<Value>) {
@@ -328,5 +341,35 @@ pub fn auth_error_response(anthropic_shape: bool) -> (StatusCode, axum::Json<Val
                 "detail": { "error": { "message": "invalid api key", "type": "auth_error" } }
             })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_auth_handles_non_utf8_headers_without_panicking() {
+        let mut h_split = HeaderMap::new();
+        h_split.insert(
+            "authorization",
+            HeaderValue::from_bytes(b"aaaaa\xffb").unwrap(),
+        );
+        assert!(!check_auth(&h_split, Some("secret-k")));
+
+        let mut h_bad_bearer = HeaderMap::new();
+        h_bad_bearer.insert(
+            "authorization",
+            HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap(),
+        );
+        assert!(!check_auth(&h_bad_bearer, Some("secret-k")));
+
+        let mut h_bad_xkey = HeaderMap::new();
+        h_bad_xkey.insert("x-api-key", HeaderValue::from_bytes(b"\xff\xfe").unwrap());
+        assert!(!check_auth(&h_bad_xkey, Some("secret-k")));
+
+        let mut h_ok = HeaderMap::new();
+        h_ok.insert("authorization", HeaderValue::from_static("bEaReR  secret-k "));
+        assert!(check_auth(&h_ok, Some("secret-k")));
     }
 }

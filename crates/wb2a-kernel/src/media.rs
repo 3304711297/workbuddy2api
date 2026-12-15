@@ -225,7 +225,7 @@ pub fn bmp_to_png(data: &[u8]) -> Result<Vec<u8>, String> {
 
     let (color_type, final_pixels) = if bpp == 32 && !alpha_used {
         let mut rgb = Vec::with_capacity(width_u * height * 3);
-        for chunk in pixels.chunks_exact(4) {
+        for chunk in pixels.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[..3]);
         }
         (png::ColorType::Rgb, rgb)

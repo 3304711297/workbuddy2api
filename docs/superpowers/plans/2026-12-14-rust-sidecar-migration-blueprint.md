@@ -1,6 +1,6 @@
 # WorkBuddy2API 反代内核 Rust Sidecar 重构架构蓝图与分阶段迁移计划
 
-> **状态**：Stage 0（只读基线盘点）+ Stage 1（六节架构蓝图）已完成，**尚未改动任何业务代码**；等待确认后按 TDD + A/B 差分对拍推进 Stage 2。  
+> **状态**：Stage 0（基线盘点）→ Stage 2（5-crate Safe Rust Sidecar 迁移、M4 双轨切换与 M5 遗留 Python 运行时退场）**已全部完成**；本文档保留作架构设计与基线归档参考。  
 > **遥测账本**：[`docs/superpowers/plans/2026-12-14-rust-sidecar-telemetry.json`](2026-12-14-rust-sidecar-telemetry.json)（已按 `--user 3304711297` 初始化并记录 `discovery` / `blueprint` 阶段、12 项审计发现与 `legacy_baseline` 实测基线）。  
 > **专项裁剪规则**：本项目为异步 HTTP/SSE 反向代理 I/O 场景，明确**跳过** `migrate-to-rust` 中的 `SoA`、`SIMD`、确定性 `PRNG` 与 `LLVM PGO`；仅保留 Stage 0 基线盘点 → Stage 1 六节架构蓝图 → Stage 2 分模块 TDD 迁移 + A/B 差分对拍 + `scripts/telemetry.py` 指标追踪（`legacy_baseline` → `safe_rust`）。
 

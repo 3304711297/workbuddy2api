@@ -453,7 +453,7 @@ pub fn load_app_config() -> AppConfig {
 pub fn save_app_config(cfg: &AppConfig) -> Result<(), String> {
     let p = config_file_path();
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    commands::shared::atomic_write_file(&p, &raw).map_err(|e| e.to_string())?;
+    commands::shared::atomic_write_secret_file(&p, &raw).map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -161,3 +161,16 @@ test('ci.yml 保持「只检查、不打包」', () => {
   assert.ok(!/bundle\/nsis/.test(ciCode), 'ci.yml 不应涉及 NSIS 产物路径');
   assert.ok(!/--no-bundle/.test(ciCode), 'ci.yml 不应出现打包相关参数');
 });
+
+test('release.yml 发版前必须经 ci.yml 测试与 clippy 门禁通过（needs: verify）', () => {
+  assert.match(
+    releaseCode,
+    /verify:\s*[\s\S]*?uses:\s*\.\/\.github\/workflows\/ci\.yml/,
+    'release.yml 缺少调用 ./.github/workflows/ci.yml 的 verify 门禁 job'
+  );
+  assert.match(
+    releaseCode,
+    /release:\s*[\s\S]*?needs:\s*verify/,
+    'release job 必须声明 needs: verify，测试不通过不得打包发版'
+  );
+});

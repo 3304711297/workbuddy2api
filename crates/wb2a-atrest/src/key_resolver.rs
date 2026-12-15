@@ -171,13 +171,6 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
                 out.push(base.join(exe));
             }
         }
-        for drive in ["C:", "D:", "E:", "F:"] {
-            for name in ["WorkBuddy", "workbuddy"] {
-                for exe in names {
-                    out.push(PathBuf::from(format!("{drive}\\{name}\\{exe}")));
-                }
-            }
-        }
         out
     }
 }
@@ -358,5 +351,31 @@ mod tests {
         assert_eq!(key_from_env(&raw_key_b64).unwrap().as_slice(), expected.as_slice());
 
         assert!(key_from_env("not-base64-at-all").is_err());
+    }
+
+    #[test]
+    fn desktop_candidates_omits_drive_root_scan_while_keeping_env_locations() {
+        let cands = desktop_candidates();
+        assert!(!cands.is_empty());
+        #[cfg(target_os = "windows")]
+        {
+            for p in &cands {
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                for drive in ["c:", "d:", "e:", "f:"] {
+                    let prefix = format!("{drive}\\workbuddy\\");
+                    assert!(
+                        !s.starts_with(&prefix),
+                        "drive-root candidate should be disabled by default: {s}"
+                    );
+                }
+            }
+            assert!(
+                cands.iter().any(|p| p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("WorkBuddy.exe"))),
+                "standard env-based desktop candidates should remain"
+            );
+        }
     }
 }
