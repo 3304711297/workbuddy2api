@@ -29,7 +29,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BILLING_RS = REPO_ROOT / "src-tauri" / "src" / "commands" / "billing.rs"
 MODELS_SVELTE = REPO_ROOT / "src" / "views" / "ModelsView.svelte"
 MODEL_EDIT_MODAL = REPO_ROOT / "src" / "components" / "ModelEditModal.svelte"
-CONVERTER_PY = REPO_ROOT / "converter.py"
+TYPES_MODELS_RS = REPO_ROOT / "crates" / "wb2a-types" / "src" / "models.rs"
+KERNEL_PREP_RS = REPO_ROOT / "crates" / "wb2a-kernel" / "src" / "upstream_prep.rs"
+KERNEL_SERVER_RS = REPO_ROOT / "crates" / "wb2a-kernel" / "src" / "server.rs"
 
 # 官方实测矩阵 CLOUD 源（cloud_product_config_cache，21 模型；2026-09-11 提取）
 CLOUD_MATRIX = {
@@ -225,25 +227,31 @@ def test_frontend_renders_all_catalog_efforts_and_disable():
 # ---------- D: 反代不拦截客户端的 reasoning_effort（ultra 透传） ----------
 
 
-def test_converter_only_overrides_when_user_sets_custom_effort():
-    """converter 仅在用户显式配置 custom_effort 时改写，否则原样透传客户端值。
+def test_kernel_only_overrides_when_user_sets_custom_effort():
+    """wb2a-kernel 仅在用户显式配置 custom_effort 时改写，否则原样透传客户端值。
 
     用户诉求：思考强度只由 Hermes 侧 agent.reasoning_effort=ultra 控制，
     控制台保持「默认」时反代不得拦截/改写。三条协议入口统一经共享辅助函数执行。
     """
-    py = _read(CONVERTER_PY)
-    assert py.count("_apply_custom_model_settings(body, model_name, mapped_model)") == 3
-    helper = py[py.index("def _apply_custom_model_settings"):]
-    helper = helper[:helper.index("\ndef ")]
-    assert 'custom_effort = custom_cfg.get("reasoning_effort")' in helper
-    assert "if custom_effort:" in helper
+    server_src = _read(KERNEL_SERVER_RS)
+    assert server_src.count("prepare_outbound_body(") == 3
+
+    prep_src = _read(KERNEL_PREP_RS)
+    assert "apply_custom_model_settings(&mut body, storage, &model_name, &mapped_model);" in prep_src
+    helper = prep_src[prep_src.index("pub fn apply_custom_model_settings("):]
+    helper = helper[:helper.index("\npub async fn prepare_outbound_body(")]
+    assert '.get("reasoning_effort")' in helper
+    assert 'if effort == "disable"' in helper
 
 
-def test_converter_passes_through_arbitrary_effort_values():
+def test_kernel_passes_through_arbitrary_effort_values():
     """reasoning_effort 必须在透传白名单里，超高档位（ultra/max/xhigh）不被过滤。"""
-    py = _read(CONVERTER_PY)
-    block = re.search(r"PASSTHROUGH_BODY_KEYS = \{(.*?)\}", py, re.S)
+    models_src = _read(TYPES_MODELS_RS)
+    block = re.search(r"pub const PASSTHROUGH_BODY_KEYS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", models_src, re.S)
     assert block, "未找到 PASSTHROUGH_BODY_KEYS"
-    assert "reasoning_effort" in block.group(1)
-    assert "EFFORT_WHITELIST" not in py
-    assert "SUPPORTED_EFFORTS" not in py
+    assert '"reasoning_effort"' in block.group(1)
+    assert "EFFORT_WHITELIST" not in models_src
+    assert "SUPPORTED_EFFORTS" not in models_src
+    prep_src = _read(KERNEL_PREP_RS)
+    assert "EFFORT_WHITELIST" not in prep_src
+    assert "SUPPORTED_EFFORTS" not in prep_src

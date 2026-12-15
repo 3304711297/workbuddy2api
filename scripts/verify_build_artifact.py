@@ -21,7 +21,7 @@ DEFAULT_MIN_SIZE = 10 * 1024 * 1024
 DEFAULT_NSIS_DIR = Path("src-tauri/target/release/bundle/nsis")
 # tauri-bundler 生成的 NSIS 脚本，7z 不可用时的兜底判据。
 NSIS_SCRIPT_DIR = Path("src-tauri/target/release/nsis")
-REQUIRED_PAYLOAD = ("converter.py", "runtime/python.exe")
+REQUIRED_PAYLOAD = ("turing_helper.cjs", "workbuddy2api-core.exe")
 
 
 class ArtifactError(RuntimeError):
@@ -104,8 +104,8 @@ def _entries_from_nsi(script_dir: Path) -> list[str] | None:
     """Fallback when 7z is unavailable: read the generated NSIS script.
 
     Returns the raw File-directive lines (quotes stripped). Matching is
-    substring-based, so both per-file ``File /oname=converter.py "..."`` and
-    directory recursion show up.
+    substring-based, so both per-file ``File /oname=turing_helper.cjs "..."``
+    and sidecar binary directives show up.
     """
     scripts = sorted(Path(script_dir).rglob("installer.nsi"))
     if not scripts:
@@ -114,13 +114,13 @@ def _entries_from_nsi(script_dir: Path) -> list[str] | None:
     lines = [
         line.strip().strip('"')
         for line in text.splitlines()
-        if "converter.py" in line or "runtime" in line
+        if "turing_helper.cjs" in line or "workbuddy2api-core" in line
     ]
     return lines or None
 
 
 def assert_payload_entries(entries: list[str]) -> None:
-    """Raise unless every required kernel/runtime path appears in the payload."""
+    """Raise unless every required helper/sidecar path appears in the payload."""
     normalized = [str(e).replace("/", "\\").lower() for e in entries]
     missing = [
         rel
@@ -131,17 +131,16 @@ def assert_payload_entries(entries: list[str]) -> None:
         raise ArtifactError(
             "installer payload missing "
             f"{', '.join(missing)} "
-            "(run: python scripts/prepare_bundle_runtime.py, then rebuild)"
+            "(run: npm run build:sidecar, then rebuild)"
         )
 
 
 def verify_installer_payload(bundle_dir: Path = DEFAULT_NSIS_DIR) -> None:
-    """Raise unless the produced NSIS installer really carries kernel + runtime.
+    """Raise unless the produced NSIS installer really carries sidecar + helper.
 
-    Issue #47 was exactly this: every build log green, the solver exe fine, yet the
-    installer shipped without converter.py or a Python runtime. Only the installer
-    payload proves what users get, because the NSIS bundler does not stage copies
-    under target/release/.
+    Issue #47 proved that checking the compressed setup size alone can miss
+    missing sidecar/helper resources inside bundle/nsis/ because the NSIS
+    bundler stages resources directly into the installer.
     """
     bundle_dir = Path(bundle_dir)
     installers = sorted(bundle_dir.glob("*.exe"))
@@ -171,7 +170,7 @@ def main() -> int:
     except ArtifactError as e:
         print(f"[FAIL] {e}", file=sys.stderr)
         return 1
-    print("[OK] artifact verified: size, frontend assets, build sha, installer payload (kernel+runtime)")
+    print("[OK] artifact verified: size, frontend assets, build sha, installer payload (sidecar+helper)")
     return 0
 
 

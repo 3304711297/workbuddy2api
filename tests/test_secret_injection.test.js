@@ -28,7 +28,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
-const CONVERTER = JS('converter.py');
+const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
 
 // 只看真实代码：去掉注释，避免「注释里写了 --api-key 说明」误判为仍在传参。
 //
@@ -59,13 +59,14 @@ test('B 密钥必须走 WORKBUDDY2API_KEY 环境变量注入子进程', () => {
   );
 });
 
-test('C 内核 --api-key 的默认值取自 _env_compat("KEY")（环境变量即真源）', () => {
-  // 内核零改动的前提：argparse 默认值读环境变量
-  const seg = CONVERTER.match(/"--api-key"[\s\S]{0,200}/)?.[0] || '';
-  assert.ok(seg.length > 0, 'converter.py 未定义 --api-key 参数');
+test('C 内核 api_key 以 env_compat_sidecar("KEY") 为兜底来源（环境变量即真源）', () => {
   assert.ok(
-    seg.includes('_env_compat("KEY"'),
-    'converter.py 的 --api-key 默认值必须取自 _env_compat("KEY")，否则环境变量注入无效'
+    SIDECAR_MAIN.includes('api_key: Option<String>'),
+    'wb2a-sidecar Cli 未定义 api_key: Option<String>'
+  );
+  assert.ok(
+    /args\s*\.api_key\s*\.or_else\(\|\|\s*env_compat_sidecar\("KEY"\)\)/.test(SIDECAR_MAIN),
+    'wb2a-sidecar 的 api_key 必须 fallback 到 env_compat_sidecar("KEY")，否则环境变量注入无效'
   );
 });
 

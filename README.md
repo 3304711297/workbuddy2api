@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/3304711297/workbuddy2api)
 [![Protocol](https://img.shields.io/badge/Protocol-OpenAI%20Chat%20%7C%20Anthropic%20Messages%20%7C%20Codex%20Responses-green.svg)](#-核心接口与协议速查)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8.svg?logo=tauri)](https://tauri.app/)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python)](https://www.python.org/)
+[![Rust Sidecar](https://img.shields.io/badge/Core-Safe%20Rust%20Sidecar-dea584.svg?logo=rust)](crates/)
 
 <p align="center">
   <b>无需下载或安装原版腾讯 WorkBuddy 客户端</b>，直接在浏览器中完成网页授权，<br/>
@@ -171,13 +171,12 @@ flowchart TD
         DB[("本地 accounts.json")]
     end
 
-    subgraph Proxy ["本地反代网关内核 (端口 8787)"]
-        Server["FastAPI / Uvicorn 调度层"]
-        AnthropicLayer["Anthropic 兼容层 (anthropic_compat.py + anthropic_stream.py)<br/>双向协议翻译 / SSE 事件状态机 / tool_use 映射"]
-        Desensitize["安全脱敏层 (desensitize.py)<br/>客户端指纹精准改写 / 敏感词过滤 / 11128 防御"]
-        Pacer["流量削峰平滑器 (request_pacer.py)<br/>并发槽位调度 / 防 6004 频控"]
-        Refresher["主动令牌续期器 (token_refresher.py)<br/>后台异步静默巡检 / 临期自动换票"]
-        Converter["核心网关转换器 (converter.py)<br/>模型透传 / 上下文注入 / 流式 tool_calls 损坏修复"]
+    subgraph Proxy ["本地反代网关内核 (workbuddy2api-core, 端口 8787)"]
+        Server["Axum / Tokio HTTP 服务与安全中间件 (wb2a-kernel::server)"]
+        Proto["三协议转换引擎 (wb2a-protocol)<br/>OpenAI / Anthropic / Responses 双向翻译与投影"]
+        Desensitize["安全脱敏与静默词防御 (wb2a-protocol::desensitize)<br/>客户端指纹精准改写 / 敏感词过滤 / 11128 防御"]
+        Pacer["流量削峰平滑器与账号调度 (pacer / rotator)<br/>并发槽位调度 / failover·roundrobin / 防 6004"]
+        Refresher["主动令牌续期与加解密存储 (auth / wb2a-atrest)<br/>后台异步静默巡检 / AES-256-GCM 信封解封"]
     end
 
     subgraph Remote [腾讯官方云端]
@@ -192,14 +191,12 @@ flowchart TD
 
     GUI <-->|Tauri IPC Invoke| Core
     Core <--> DB
-    Core -->|进程托管与健康探针| Server
+    Core -->|Sidecar 进程托管与健康探针| Server
     Core -->|OAuth 授权与积分直查| Auth
     Core -->|查询资源包额度与每日签到| Meter
 
-    Server --> AnthropicLayer
-    AnthropicLayer --> Converter
-    Server --> Converter
-    Converter --> Desensitize
+    Server --> Proto
+    Proto --> Desensitize
     Desensitize --> Pacer
     Pacer -->|原生 Bearer Token + X-Device-Token 转发| Copilot
 ```
@@ -212,10 +209,7 @@ flowchart TD
 
 ### 方式一：直接运行桌面客户端（推荐）
 
-> **安装包已自带内核与 Python 运行时**：NSIS 安装包（`workbuddy2api_x.y.z_x64-setup.exe`）内置了
-> `converter.py` 及其全部依赖模块，以及一套 Python 3.12 运行时（`runtime/python.exe`）。
-> 因此在**没有源码、没有安装 Python** 的干净 Windows 机器上，装完直接点「启动服务」即可，
-> 无需另行 `pip install`。
+> **零 Python 运行时依赖的原生 Rust 内核**：NSIS 安装包（`workbuddy2api_x.y.z_x64-setup.exe`）直接内置静态编译的 Safe Rust 边车可执行文件（`workbuddy2api-core.exe`）及轻量辅助脚本 `turing_helper.cjs`。**无需安装 Python 或任何第三方依赖包**，装完直接点击「启动服务」即可启动。
 
 双击桌面生成的 **`WorkBuddy2API`** 快捷方式，或直接运行编译产物：
 ```bash
@@ -232,8 +226,7 @@ src-tauri/target/release/workbuddy2api.exe
 
 #### 环境要求
 - Node.js 20+（推荐 LTS 20 或 22+）与 npm
-- Rust 1.77+ 与 Cargo
-- Python 3.10+（需安装依赖 `httpx fastapi uvicorn[standard]`；仅**源码调试**需要，构建安装包时代码会改用内置运行时）
+- Rust 1.85+ 与 Cargo（Workspace 包含宿主 `src-tauri` 与边车 `crates/wb2a-*`）
 
 ```bash
 # 1. 克隆本项目
@@ -243,9 +236,8 @@ cd workbuddy2api
 # 2. 安装前端依赖
 npm install
 
-# 3. 准备安装包内置的 Python 运行时（只有要打 NSIS 安装包时才必须；
-#    运行时约 80MB、不入库，脚本钉版下载 + sha256 校验 + 装运行期依赖，可重复执行）
-python scripts/prepare_bundle_runtime.py
+# 3. 编译并放置 Rust 反代边车（workbuddy2api-core -> src-tauri/binaries/）
+npm run build:sidecar                    # Release 边车（打包前必须执行；调试可用 node scripts/build-sidecar.mjs --dev）
 
 # 4. 运行 Tauri 开发模式或构建 Release 版本（走已内置的 @tauri-apps/cli）
 npm run tauri -- dev                     # 调试模式（自动编译并拉起桌面窗口）
@@ -256,10 +248,8 @@ npm run tauri build                      # 完整构建（含 NSIS 独立安装�
 .\build.cmd                              # 或 PowerShell 执行 .\build.ps1
 ```
 
-> **打安装包前必须先跑准备脚本**：`tauri.conf.json` 的 `bundle.resources` 会把
-> `src-tauri/runtime/` 整体打进安装包；跳过第 3 步虽然仍能构建成功，但安装包里只有占位说明、
-> 没有 `python.exe`，用户装完点「启动服务」会失败。
-> 只做源码调试（`dev` / `--no-bundle`）可以跳过它 —— 内核会优先用仓库根的 `.venv`。
+> **打安装包前需先就位边车二进制**：`tauri.conf.json` 的 `bundle.externalBin` 会把
+> `src-tauri/binaries/workbuddy2api-core-<triple>.exe` 打进安装包；请先执行 `npm run build:sidecar`（或 `node scripts/build-sidecar.mjs --dev`）。
 
 > **提示**：若习惯使用 Cargo 原生 CLI，需先执行 `cargo install tauri-cli --version "^2"`，随后可在 `src-tauri` 目录下执行 `cargo tauri dev` 或 `cargo tauri build --no-bundle`。
 

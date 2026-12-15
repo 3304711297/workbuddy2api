@@ -1,0 +1,55 @@
+[workspace]
+members = [
+    "crates/wb2a-types",
+    "crates/wb2a-atrest",
+    "crates/wb2a-protocol",
+    "crates/wb2a-kernel",
+    "crates/wb2a-sidecar",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.4.2"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+arc-swap = "1"
+axum = { version = "0.8", features = ["http1", "http2", "json"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures-util = "0.3"
+http = "1"
+hyper = "1"
+parking_lot = "0.12"
+png = "0.18"
+proptest = "1"
+rand = "0.10"
+regex = "1"
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "stream", "charset", "http2", "native-tls", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "signal", "fs", "io-util"] }
+tokio-util = "0.7"
+tower = "0.5"
+tower-http = "0.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = "thin"
+codegen-units = 16
+incremental = true

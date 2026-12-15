@@ -37,14 +37,17 @@ const PROXY_RS = fs.readFileSync(
   'utf-8'
 );
 const LIB_RS = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'lib.rs'), 'utf-8');
-const CONVERTER_PY = fs.readFileSync(path.join(REPO_ROOT, 'converter.py'), 'utf-8');
+const SERVER_RS = fs.readFileSync(
+  path.join(REPO_ROOT, 'crates', 'wb2a-kernel', 'src', 'server.rs'),
+  'utf-8'
+);
 
 // ==================== A. 签到状态查询 ====================
 
 test('A 内核提供 checkin/status 端点的前置事实未漂移', () => {
   assert.ok(
-    CONVERTER_PY.includes('/api/checkin/status'),
-    'converter.py 未提供 /api/checkin/status（本测试的前提）'
+    SERVER_RS.includes('/api/checkin/status'),
+    'crates/wb2a-kernel/src/server.rs 未提供 /api/checkin/status（本测试的前提）'
   );
 });
 

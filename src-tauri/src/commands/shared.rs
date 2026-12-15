@@ -1,9 +1,7 @@
 //! 跨域共享工具：路径与环境变量解析、多账号状态持久化。
 //! 供 auth/billing/agents/proxy 等子模块复用；对兄弟子模块以 pub(super) 暴露，不对 crate 其他部分泄露。
 
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -12,16 +10,14 @@ use std::path::{Path, PathBuf};
 // ---------------------------------------------------------------------------
 
 /// 读取环境变量，未设置或为空时返回 None
-pub(super) fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.is_empty())
-}
+pub(super) use wb2a_types::fs_util::env_nonempty;
 
 /// 读取环境变量（带项目改名兼容）：新名 `WORKBUDDY2API_<suffix>` 优先，
 /// 回退旧名 `C2O_<suffix>`（CodeBuddy2OpenAI 时代前缀）。
 ///
 /// 项目更名后保留旧前缀，避免既有用户环境行为静默失效。
 pub(super) fn env_compat(suffix: &str) -> Option<String> {
-    env_nonempty(&format!("WORKBUDDY2API_{suffix}")).or_else(|| env_nonempty(&format!("C2O_{suffix}")))
+    wb2a_types::fs_util::env_compat_host(suffix)
 }
 
 // ---------------------------------------------------------------------------
@@ -55,95 +51,28 @@ pub(super) fn upstream_client(timeout_secs: u64) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// 上游出口基址：国内站（copilot.tencent.com）与国际版（www.workbuddy.ai）。
-///
-/// 国际版 token 打国内站会被边缘直接 401；凡带账号凭据的上游请求都必须按账号区域选基址。
-pub(super) const UPSTREAM_BASE_CN: &str = "https://copilot.tencent.com";
-pub(super) const UPSTREAM_BASE_INTL: &str = "https://www.workbuddy.ai";
+/// 上游出口基址与区域选择委托 `wb2a_types::accounts`（避免桌面端与 sidecar 漂移）。
+pub(super) use wb2a_types::accounts::upstream_base_for;
 
-fn is_intl_domain(domain: &str) -> bool {
-    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let host = host.split(':').next().unwrap_or("");
-    ["workbuddy.ai", "codebuddy.ai"].iter().any(|base| {
-        host == *base
-            || host
-                .strip_suffix(*base)
-                .map_or(false, |prefix| prefix.ends_with('.'))
-    })
-}
-
-/// 按账号凭据选上游出口：显式 `realm == "global"` 优先，缺 realm 时回退
-/// `domain` 是否落在 workbuddy.ai / codebuddy.ai 家族；两者都缺 → 国内站（老凭据零回归）。
-pub(super) fn upstream_base_for(auth: &serde_json::Value) -> &'static str {
-    let realm = auth
-        .get("realm")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if !realm.is_empty() {
-        return if realm == "global" {
-            UPSTREAM_BASE_INTL
-        } else {
-            UPSTREAM_BASE_CN
-        };
-    }
-    match auth.get("domain").and_then(|v| v.as_str()) {
-        Some(d) if is_intl_domain(d) => UPSTREAM_BASE_INTL,
-        _ => UPSTREAM_BASE_CN,
-    }
-}
-
-/// %LOCALAPPDATA%（优先环境变量；缺省时从 USERPROFILE 派生；最终回退系统已知目录，不再硬编码用户目录）
+/// %LOCALAPPDATA%（委托 `wb2a_types::fs_util`）
 pub(crate) fn local_appdata() -> PathBuf {
-    if let Some(v) = env_nonempty("LOCALAPPDATA") {
-        return PathBuf::from(v);
-    }
-    if let Some(home) = env_nonempty("USERPROFILE") {
-        return Path::new(&home).join("AppData\\Local");
-    }
-    // 通用回退：读取系统已知目录 FOLDERID_LocalAppData；再失败则退到临时目录保证有可写路径
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir)
+    wb2a_types::fs_util::local_appdata()
 }
 
-/// 用户主目录（优先 USERPROFILE 环境变量 → 系统已知主目录 → 当前工作目录，不再硬编码用户目录）
+/// 用户主目录（委托 `wb2a_types::fs_util`）
 pub(super) fn user_home() -> PathBuf {
-    env_nonempty("USERPROFILE")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    wb2a_types::fs_util::user_home()
 }
 
 pub(crate) fn local_app_dir() -> PathBuf {
-    let p = local_appdata().join("workbuddy2api");
-    if !p.exists() {
-        let legacy = local_appdata().join("codebuddy2openai");
-        if legacy.exists() {
-            let _ = std::fs::create_dir_all(&p);
-            if let Ok(entries) = std::fs::read_dir(&legacy) {
-                for entry in entries.flatten() {
-                    let dest = p.join(entry.file_name());
-                    if !dest.exists() {
-                        let _ = std::fs::copy(entry.path(), dest);
-                    }
-                }
-            }
-            return p;
-        }
-    }
-    let _ = std::fs::create_dir_all(&p);
-    p
+    wb2a_types::fs_util::local_app_dir()
 }
 
 // ---------------------------------------------------------------------------
 // 多账号存取与持久化逻辑
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct AccountsState {
-    pub active_uid: String,
-    pub accounts: HashMap<String, serde_json::Value>, // uid -> full session object
-}
+pub use wb2a_types::accounts::AccountsState;
 
 fn accounts_db_path() -> PathBuf {
     local_app_dir().join("accounts.json")
@@ -153,11 +82,28 @@ fn desktop_auth_info_path() -> PathBuf {
     local_appdata().join("CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.info")
 }
 
+pub(super) fn ensure_session_decrypted(session: &mut serde_json::Value) -> Result<(), String> {
+    wb2a_atrest::decrypt_session_secrets(session, None).map_err(|e| e.to_string())
+}
+
+pub(super) fn decode_desktop_info_session(
+    raw: &str,
+    key_override: Option<&[u8; 32]>,
+) -> Option<(String, serde_json::Value, bool)> {
+    let mut val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let uid = val.pointer("/account/uid").and_then(|v| v.as_str())?.to_string();
+    let decrypted_ok = wb2a_atrest::decrypt_session_secrets(&mut val, key_override).is_ok();
+    Some((uid, val, decrypted_ok))
+}
+
 pub(super) fn load_accounts_state() -> AccountsState {
     let p = accounts_db_path();
     if p.exists() {
         if let Ok(raw) = read_text_strip_bom(&p) {
-            if let Ok(st) = serde_json::from_str::<AccountsState>(&raw) {
+            if let Ok(mut st) = serde_json::from_str::<AccountsState>(&raw) {
+                for val in st.accounts.values_mut() {
+                    let _ = ensure_session_decrypted(val);
+                }
                 return st;
             }
         }
@@ -172,11 +118,10 @@ pub(super) fn load_accounts_state() -> AccountsState {
     let desktop_info = desktop_auth_info_path();
     if desktop_info.exists() {
         if let Ok(raw) = read_text_strip_bom(&desktop_info) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(uid) = val.pointer("/account/uid").and_then(|v| v.as_str()) {
-                    let uid_str = uid.to_string();
-                    state.active_uid = uid_str.clone();
-                    state.accounts.insert(uid_str, val);
+            if let Some((uid_str, val, decrypted_ok)) = decode_desktop_info_session(&raw, None) {
+                state.active_uid = uid_str.clone();
+                state.accounts.insert(uid_str, val);
+                if decrypted_ok {
                     save_accounts_state(&state).ok();
                 }
             }
@@ -186,49 +131,15 @@ pub(super) fn load_accounts_state() -> AccountsState {
     state
 }
 
-/// 安全原子写入文件（Windows 平台安全替换）：
-/// 1. 先写入进程与序号隔离的临时文件（`<file_name>.<pid>.<seq>.tmp`）；
-/// 2. sync_all 确保数据完全刷入磁盘介质后关闭文件句柄；
-/// 3. rename 原子替换目标文件（Windows 上目标文件已存在时会安全覆盖）；
-/// 4. 若写入或替换失败，自动清理临时文件，确保原文件保留完整且无 .tmp 残留。
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ACCOUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(super) fn lock_accounts() -> std::sync::MutexGuard<'static, ()> {
     ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 安全原子写入文件（委托 `wb2a_types::fs_util`）。
 pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = target.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-
-    // 1. 完整写入临时文件并落盘
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    } // 离开作用域关闭文件句柄，Windows 下释放锁后方可执行 rename
-
-    // 2. 将临时文件替换到目标文件
-    // 若 rename 失败，立即清理临时文件并向上抛错，原文件完好无损
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(())
+    wb2a_types::fs_util::atomic_write_file(target, content)
 }
 
 pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
@@ -249,26 +160,15 @@ pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
     Ok(())
 }
 
-/// 读取文本文件并剥掉**一个**前导 UTF-8 BOM（`EF BB BF` → `\u{feff}`）。
-///
-/// Windows 记事本「UTF-8 带 BOM」另存、Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` /
-/// `Out-File`（默认带 BOM）手改过的 JSON 以 `\u{feff}` 开头，`serde_json::from_str` 直接失败——
-/// 而本仓各读取点失败后都是**静默回退默认值**：settings.json 回退 `AppConfig::default()`
-/// （界面显示默认值，用户随手一保存就把 port / api_key / 调度策略整对象抹回默认），
-/// accounts.json 回退空表（=「没有账号」）。用户手改得到的文件统一在读取边界剥 BOM
-/// （借鉴 misakano7545/workbuddy2api-panel `ede60451` 的 safefile.stripBOM）。
-/// `update.rs` 的更新状态文件读取有自己的同款兜底（历史原因，不在此合并）。
+/// 读取文本文件并剥掉**一个**前导 UTF-8 BOM（委托 `wb2a_types::fs_util`）。
 pub(crate) fn read_text_strip_bom(path: &Path) -> std::io::Result<String> {
-    let raw = std::fs::read_to_string(path)?;
-    Ok(match raw.strip_prefix('\u{feff}') {
-        Some(rest) => rest.to_owned(),
-        None => raw,
-    })
+    wb2a_types::fs_util::read_text_strip_bom(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wb2a_types::accounts::{UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL};
 
     #[test]
     fn strips_leading_bom_and_leaves_bomless_text_untouched() {
@@ -399,5 +299,42 @@ mod tests {
         assert!(!has_any_tmp_file(&dir), "失败时临时文件必须被清理");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_info_import_decrypts_wb_encrypted_session_with_key() {
+        let secret_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let key = wb2a_atrest::key_from_secret_text(secret_b64).unwrap();
+        let enc_at = wb2a_atrest::seal_frame(&key, b"tk-secret-access", wb2a_atrest::Framing::Field).unwrap();
+        let enc_rt = wb2a_atrest::seal_frame(&key, b"tk-secret-refresh", wb2a_atrest::Framing::Field).unwrap();
+        let enc_nick = wb2a_atrest::seal_frame(&key, "测试桌面账号".as_bytes(), wb2a_atrest::Framing::Field).unwrap();
+        let raw = serde_json::json!({
+            "account": { "uid": "u-enc", "nickname": enc_nick },
+            "auth": { "accessToken": enc_at, "refreshToken": enc_rt }
+        })
+        .to_string();
+
+        let (uid, session, decrypted_ok) = decode_desktop_info_session(&raw, Some(&key)).unwrap();
+        assert_eq!(uid, "u-enc");
+        assert!(decrypted_ok);
+        assert_eq!(session.pointer("/auth/accessToken").and_then(|v| v.as_str()), Some("tk-secret-access"));
+        assert_eq!(session.pointer("/auth/refreshToken").and_then(|v| v.as_str()), Some("tk-secret-refresh"));
+        assert_eq!(session.pointer("/account/nickname").and_then(|v| v.as_str()), Some("测试桌面账号"));
+    }
+
+    #[test]
+    fn load_accounts_state_and_ensure_decrypted_preserves_plaintext_and_rejects_unreadable_envelopes() {
+        let mut plaintext = serde_json::json!({
+            "account": { "uid": "u-plain", "nickname": "plain" },
+            "auth": { "accessToken": "plain-at", "refreshToken": "plain-rt" }
+        });
+        assert!(ensure_session_decrypted(&mut plaintext).is_ok());
+
+        let fake_env = serde_json::json!({ "$wbEncrypted": 1, "envelope": "invalid-b64" });
+        let mut encrypted = serde_json::json!({
+            "account": { "uid": "u-bad" },
+            "auth": { "accessToken": fake_env }
+        });
+        assert!(ensure_session_decrypted(&mut encrypted).is_err());
     }
 }

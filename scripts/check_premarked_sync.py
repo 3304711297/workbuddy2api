@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""三真源同步校验：converter.py GPT_FALLBACK_MAP ↔ billing.rs GPT_PREMARKED。
+"""三真源同步校验：models.rs (GPT_FALLBACK_MAP / GPT_PREMARKED) ↔ billing.rs GPT_PREMARKED。
 
 AGENTS.md「模型可用性三真源同步铁律」的自动执行器：
-  ① converter.py 的 GPT_FALLBACK_MAP 键（运行时降级判定 + 预标记）
+  ① crates/wb2a-types/src/models.rs 的 GPT_FALLBACK_MAP 键与 GPT_PREMARKED
   ② src-tauri/src/commands/billing.rs 的 GPT_PREMARKED（控制台模型表）
 两侧键集必须完全一致（集合等价，不比顺序）。
 
@@ -24,14 +24,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CONVERTER_PY = ROOT / "converter.py"
+MODELS_RS = ROOT / "crates" / "wb2a-types" / "src" / "models.rs"
 BILLING_RS = ROOT / "src-tauri" / "src" / "commands" / "billing.rs"
 
-# GPT_FALLBACK_MAP = { ... }  —— 非贪婪取到行首闭合 }（条目均为单行字符串键值对）
-_PY_BLOCK = re.compile(r"^GPT_FALLBACK_MAP\s*=\s*\{(.*?)^\}", re.M | re.S)
-_PY_KEY = re.compile(r'"([^"]+)"\s*:')
+# pub const GPT_FALLBACK_MAP: &[(&str, &str)] = &[ ... ];
+_MODELS_FALLBACK_BLOCK = re.compile(
+    r"pub\s+const\s+GPT_FALLBACK_MAP\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\];",
+    re.S,
+)
+_MODELS_FALLBACK_KEY = re.compile(r'\(\s*"([^"]+)"\s*,')
 
-# const GPT_PREMARKED: &[&str] = &[ ... ];
+# [pub] const GPT_PREMARKED: &[&str] = &[ ... ];
 _RS_BLOCK = re.compile(r"const\s+GPT_PREMARKED\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)
 _RS_KEY = re.compile(r'"([^"]+)"')
 
@@ -43,9 +46,14 @@ def _extract(block_re: re.Pattern, key_re: re.Pattern, text: str, what: str) -> 
     return key_re.findall(m.group(1))
 
 
-def extract_py_fallback_keys(text: str) -> list[str]:
-    """从 converter.py 源码提取 GPT_FALLBACK_MAP 键。"""
-    return _extract(_PY_BLOCK, _PY_KEY, text, "converter.py GPT_FALLBACK_MAP")
+def extract_models_fallback_keys(text: str) -> list[str]:
+    """从 crates/wb2a-types/src/models.rs 提取 GPT_FALLBACK_MAP 键。"""
+    return _extract(_MODELS_FALLBACK_BLOCK, _MODELS_FALLBACK_KEY, text, "models.rs GPT_FALLBACK_MAP")
+
+
+def extract_models_premarked_keys(text: str) -> list[str]:
+    """从 crates/wb2a-types/src/models.rs 提取 GPT_PREMARKED 键。"""
+    return _extract(_RS_BLOCK, _RS_KEY, text, "models.rs GPT_PREMARKED")
 
 
 def extract_rs_premarked_keys(text: str) -> list[str]:
@@ -53,18 +61,23 @@ def extract_rs_premarked_keys(text: str) -> list[str]:
     return _extract(_RS_BLOCK, _RS_KEY, text, "billing.rs GPT_PREMARKED")
 
 
-def collect_problems(py_text: str, rs_text: str) -> list[str]:
+def collect_problems(models_text: str, billing_text: str) -> list[str]:
     """核心纯函数：返回漂移问题描述列表，空列表 = 两侧同步。"""
     try:
-        py_keys = set(extract_py_fallback_keys(py_text))
-        rs_keys = set(extract_rs_premarked_keys(rs_text))
+        fb_keys = set(extract_models_fallback_keys(models_text))
+        model_pm_keys = set(extract_models_premarked_keys(models_text))
+        rs_keys = set(extract_rs_premarked_keys(billing_text))
     except LookupError as e:
         return [str(e)]
     problems: list[str] = []
-    for k in sorted(py_keys - rs_keys):
-        problems.append(f"billing.rs GPT_PREMARKED 缺少 {k!r}（converter.py GPT_FALLBACK_MAP 已有）")
-    for k in sorted(rs_keys - py_keys):
-        problems.append(f"converter.py GPT_FALLBACK_MAP 缺少 {k!r}（billing.rs GPT_PREMARKED 已有）")
+    for k in sorted(fb_keys - model_pm_keys):
+        problems.append(f"models.rs GPT_PREMARKED 缺少 {k!r}（GPT_FALLBACK_MAP 已有）")
+    for k in sorted(model_pm_keys - fb_keys):
+        problems.append(f"models.rs GPT_FALLBACK_MAP 缺少 {k!r}（GPT_PREMARKED 已有）")
+    for k in sorted(fb_keys - rs_keys):
+        problems.append(f"billing.rs GPT_PREMARKED 缺少 {k!r}（models.rs GPT_FALLBACK_MAP 已有）")
+    for k in sorted(rs_keys - fb_keys):
+        problems.append(f"models.rs GPT_FALLBACK_MAP 缺少 {k!r}（billing.rs GPT_PREMARKED 已有）")
     return problems
 
 
@@ -76,14 +89,14 @@ def main() -> int:
         if reconfigure:
             reconfigure(encoding="utf-8", errors="replace")
     problems = collect_problems(
-        CONVERTER_PY.read_text(encoding="utf-8"),
+        MODELS_RS.read_text(encoding="utf-8"),
         BILLING_RS.read_text(encoding="utf-8"),
     )
     if problems:
-        print("✗ 三真源不同步（converter.py GPT_FALLBACK_MAP ↔ billing.rs GPT_PREMARKED）：")
+        print("✗ 三真源不同步（models.rs GPT_FALLBACK_MAP/GPT_PREMARKED ↔ billing.rs GPT_PREMARKED）：")
         for p in problems:
             print(f"  - {p}")
-        print("修复：新增/删除需授权模型时三处一起改（见 AGENTS.md「模型可用性感知」）。")
+        print("修复：新增/删除需授权模型时多处一起改（见 AGENTS.md「模型可用性感知」）。")
         return 1
     print("✓ GPT_FALLBACK_MAP 与 GPT_PREMARKED 键集一致")
     return 0

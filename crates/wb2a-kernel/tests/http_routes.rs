@@ -1,0 +1,395 @@
+//! End-to-end black-box HTTP tests for security middlewares, routes, failover, and streaming.
+
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::Router;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+use wb2a_kernel::auth::CredentialManager;
+use wb2a_kernel::models::ModelRegistry;
+use wb2a_kernel::pacer::RequestPacer;
+use wb2a_kernel::rotator::{AccountRotator, RateLimitStore};
+use wb2a_kernel::server::{build_app_router, AppState, KernelConfig};
+use wb2a_kernel::storage::{KernelPaths, StorageService};
+use wb2a_kernel::turing::TuringTokenProvider;
+use wb2a_kernel::upstream_prep::{build_streaming_http_client, KernelUpstreamConfig};
+
+async fn spawn_mock_upstream() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let tool_try = Arc::new(AtomicUsize::new(0));
+    let tool_try_c = Arc::clone(&tool_try);
+
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let tc_hits = Arc::clone(&tool_try_c);
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                let has_tools = body.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+
+                if auth == "Bearer tok-429" {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!({ "code": 6004, "msg": "请求频率过高，请稍后再试" })),
+                    )
+                        .into_response_bytes();
+                }
+                if model == "gpt-5.4" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "code": 11102, "msg": "this model is only available for authorized users" })),
+                    )
+                        .into_response_bytes();
+                }
+                if has_tools {
+                    let n = tc_hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let bad_sse = concat!(
+                            "data: {\"id\":\"c1\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{bad\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return sse_ok(bad_sse);
+                    }
+                    let good_sse = concat!(
+                        "data: {\"id\":\"c1\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    return sse_ok(good_sse);
+                }
+                let ok_sse = format!(
+                    "data: {{\"id\":\"c1\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"plan\",\"content\":\"Hello world\"}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"id\":\"c1\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                sse_ok(&ok_sse)
+            }
+        }),
+    )
+    .route(
+        "/billing/meter/get-user-resource-summary",
+        post(|| async {
+            axum::Json(json!({
+                "code": 0,
+                "data": { "IsPaidUser": true, "Packages": [{ "PackageCode": "pro", "CycleTotalCapacity": "100", "CycleRemainCapacity": "80", "CycleUsedCapacity": "20" }] }
+            }))
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    (format!("http://{addr}"), tool_try, h)
+}
+
+trait IntoRespBytes {
+    fn into_response_bytes(self) -> axum::response::Response;
+}
+
+impl IntoRespBytes for (StatusCode, axum::Json<Value>) {
+    fn into_response_bytes(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self)
+    }
+}
+
+fn sse_ok(text: &str) -> axum::response::Response {
+    axum::response::IntoResponse::into_response((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/event-stream; charset=utf-8",
+        )],
+        text.to_owned(),
+    ))
+}
+
+async fn start_kernel(
+    mock_base: &str,
+    max_body_bytes: usize,
+) -> (String, std::path::PathBuf, Arc<AppState>, tokio::task::JoinHandle<()>) {
+    let dir = std::env::temp_dir().join(format!("wb2a_http_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let accounts = json!({
+        "active_uid": "u1_bad",
+        "accounts": {
+            "u1_bad": {
+                "auth": { "accessToken": "tok-429", "expiresAt": exp },
+                "account": { "uid": "u1_bad", "nickname": "Bad", "expireAt": "2099-01-01" }
+            },
+            "u2_good": {
+                "auth": { "accessToken": "tok-ok", "expiresAt": exp },
+                "account": { "uid": "u2_good", "nickname": "Good", "expireAt": "2099-01-01" }
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), accounts.to_string()).unwrap();
+
+    let paths = KernelPaths {
+        app_dir: dir.clone(),
+        usage_log: Some(dir.join("usage.jsonl")),
+        snapshots_log: Some(dir.join("snapshots.jsonl")),
+        snapshots_enabled: true,
+        snapshots_keep: 50,
+        ..Default::default()
+    };
+    let storage = Arc::new(StorageService::new(paths));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { Some("v3:dev".into()) })));
+    let cred = Arc::new(CredentialManager::new(Arc::clone(&storage), turing, None));
+    let store = Arc::new(RateLimitStore::new());
+    let rotator = Arc::new(AccountRotator::new(
+        Some(Arc::clone(&cred)),
+        Some(Arc::clone(&storage)),
+        store,
+        "failover",
+        1,
+    ));
+    let models = Arc::new(ModelRegistry::new(Arc::clone(&storage), Arc::clone(&cred)));
+    let pacer = Arc::new(RequestPacer::new(4, 0.0, true));
+
+    let cfg = KernelConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        api_key: Some("secret-k".to_owned()),
+        model_list_mode: "all".to_owned(),
+        max_body_mb: 1.0,
+        max_body_bytes,
+        rotate_mode: "failover".to_owned(),
+        rotate_count: 1,
+        allowed_origins_raw: "https://trusted.example".to_owned(),
+        upstream_override: Some(mock_base.to_owned()),
+        ua_override: None,
+        upstream: KernelUpstreamConfig {
+            upstream_override: Some(mock_base.to_owned()),
+            failover_jitter: false,
+            ..Default::default()
+        },
+    };
+    let state = AppState::new(
+        cfg,
+        build_streaming_http_client(30.0),
+        storage,
+        cred,
+        rotator,
+        models,
+        pacer,
+    );
+    let app = build_app_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), dir, state, h)
+}
+
+#[tokio::test]
+async fn security_middlewares_enforce_origin_host_body_limit_hold_and_auth() {
+    let (mock_base, _, mock_h) = spawn_mock_upstream().await;
+    let (base, dir, state, h) = start_kernel(&mock_base, 128).await;
+    let client = reqwest::Client::new();
+
+    // 1. /health no auth required
+    let r_health = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(r_health.status(), 200);
+    let h_json: Value = r_health.json().await.unwrap();
+    assert_eq!(h_json["status"], "ok");
+    assert_eq!(h_json["authenticated"], true);
+
+    // 2. Evil Origin rejected before body parsing
+    let r_evil = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("origin", "https://evil.com")
+        .body("not-even-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_evil.status(), 403);
+    assert_eq!(r_evil.json::<Value>().await.unwrap()["error"]["type"], "invalid_origin");
+
+    // 3. Trusted & Tauri origins pass OriginGuard (hit auth 401)
+    let r_tauri = client
+        .get(format!("{base}/v1/models"))
+        .header("origin", "http://tauri.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tauri.status(), 401);
+
+    // 4. LocalHostOnly rejects spoofed Host
+    let r_host = client
+        .get(format!("{base}/health"))
+        .header("host", "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_host.status(), 403);
+    assert_eq!(r_host.json::<Value>().await.unwrap()["error"]["type"], "invalid_host");
+
+    // 5. RequestBodyLimit returns 413 in OpenAI vs Anthropic shape
+    let big_body = "x".repeat(256);
+    let r_413_anth = client
+        .post(format!("{base}/v1/messages"))
+        .header("authorization", "Bearer secret-k")
+        .body(big_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_413_anth.status(), 413);
+    assert_eq!(r_413_anth.json::<Value>().await.unwrap()["type"], "error");
+
+    // 6. Restriction hold triggers 503 + Retry-After on /v1/* only
+    state.rotator.store().note_account_restriction("u1", "cn", Some(2), None);
+    state.rotator.store().note_account_restriction("u2", "cn", Some(2), None);
+    let r_hold = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"model":"auto","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hold.status(), 503);
+    assert_eq!(r_hold.headers().get("x-workbuddy-restriction-hold").unwrap(), "1");
+    state.rotator.store().reset_restriction_state();
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn endpoints_support_failover_fallback_safe_tools_anthropic_responses_and_apis() {
+    let (mock_base, tool_hits, mock_h) = spawn_mock_upstream().await;
+    let (base, dir, _state, h) = start_kernel(&mock_base, 1024 * 1024).await;
+    let client = reqwest::Client::new();
+
+    // 1. Streaming /v1/chat/completions failovers from u1_bad (429) -> u2_good BEFORE committing header!
+    let r_stream = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"model": "glm-5.3", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stream.status(), 200);
+    assert_eq!(r_stream.headers().get("x-workbuddy-active-account").unwrap(), "u2_good");
+    let sse_text = r_stream.text().await.unwrap();
+    assert!(sse_text.contains("Hello world"));
+    assert!(sse_text.contains("[DONE]"));
+
+    // 2. Non-stream /v1/chat/completions with gpt-5.4 triggers 11102 fallback -> deepseek-v4-pro
+    let r_fb = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"model": "gpt-5.4", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fb.status(), 200);
+    assert_eq!(r_fb.headers().get("x-actual-model").unwrap(), "deepseek-v4-pro");
+    assert_eq!(r_fb.headers().get("x-fallback-reason").unwrap(), "11102 unauthorized");
+    let fb_json: Value = r_fb.json().await.unwrap();
+    assert_eq!(fb_json["choices"][0]["message"]["content"], "Hello world");
+
+    // 3. Safe tool-call stream repairs truncated JSON from first upstream hit via retry
+    let r_safe = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "glm-5.3",
+            "stream": true,
+            "messages": [{"role": "user", "content": "run ls"}],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_safe.status(), 200);
+    let safe_text = r_safe.text().await.unwrap();
+    assert!(safe_text.contains("bash"));
+    assert!(safe_text.contains("ls"));
+    assert!(tool_hits.load(Ordering::SeqCst) >= 2);
+
+    // 4. Anthropic /v1/messages non-stream + Responses /v1/responses multi-turn chain
+    let r_anth = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "secret-k")
+        .json(&json!({"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_anth.status(), 200);
+    let anth_json: Value = r_anth.json().await.unwrap();
+    assert_eq!(anth_json["type"], "message");
+    assert_eq!(anth_json["model"], "claude-sonnet");
+
+    let r_resp1 = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"model": "glm-5.3", "input": "turn 1", "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_resp1.status(), 200);
+    let resp1_id = r_resp1.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+
+    let r_resp2 = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"model": "glm-5.3", "previous_response_id": resp1_id, "input": "turn 2", "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_resp2.status(), 200);
+
+    // 5. Management endpoints: /api/desensitize_check, /api/rate_limit, /api/snapshots, /api/usage_summary
+    let r_des = client
+        .post(format!("{base}/api/desensitize_check"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({"messages": [{"role": "system", "content": "Avoid SQL injection"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_des.status(), 200);
+    assert_eq!(r_des.json::<Value>().await.unwrap()["poisoned"], true);
+
+    let r_rl = client
+        .get(format!("{base}/api/rate_limit"))
+        .header("authorization", "Bearer secret-k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rl.status(), 200);
+    let rl_json: Value = r_rl.json().await.unwrap();
+    assert!(rl_json["models"].get("glm-5.3").is_some());
+    assert!(rl_json["fallbacks"].get("gpt-5.4").is_some());
+
+    let r_snaps = client
+        .get(format!("{base}/api/snapshots?limit=10"))
+        .header("authorization", "Bearer secret-k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_snaps.status(), 200);
+    assert!(r_snaps.json::<Value>().await.unwrap()["total"].as_u64().unwrap() >= 3);
+
+    let r_bill = client
+        .get(format!("{base}/api/usage_summary"))
+        .header("authorization", "Bearer secret-k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bill.status(), 200);
+    assert_eq!(r_bill.json::<Value>().await.unwrap()["remain"], 80.0);
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

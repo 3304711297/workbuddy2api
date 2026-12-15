@@ -8,6 +8,8 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+wb2a-types = { path = "../crates/wb2a-types" }
+wb2a-atrest = { path = "../crates/wb2a-atrest" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
@@ -39,9 +41,3 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
-[profile.release]
-opt-level = 3
-strip = true
-lto = "thin"
-codegen-units = 16
-incremental = true

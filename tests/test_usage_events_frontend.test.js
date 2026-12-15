@@ -22,11 +22,11 @@ const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
 
 test('前置事实：内核 usage.jsonl 已写 model/error/fallback 等明细字段', () => {
-  const CONVERTER = JS('converter.py');
+  const STORAGE = JS('crates/wb2a-kernel/src/storage.rs');
   for (const field of ['"model"', '"error"', '"retry_count"', 'fallback_reason', 'requested_model']) {
     assert.ok(
-      CONVERTER.includes(field),
-      `converter.py 未写入 ${field} 字段，usage_events 明细将不完整`
+      STORAGE.includes(field),
+      `wb2a-kernel storage.rs 未写入 ${field} 字段，usage_events 明细将不完整`
     );
   }
 });

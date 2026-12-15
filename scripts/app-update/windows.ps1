@@ -20,7 +20,7 @@
 
     全程把阶段与进度写入 $StatePath（JSON），GUI 侧轮询显示，用户不会看到黑屏。
 
-    ⚠️ 关于反代：converter.py 是 GUI 的子进程，GUI 退出时它随之结束。
+    ⚠️ 关于反代：workbuddy2api-core 边车是 GUI 的子进程，GUI 退出时它随之结束。
     这是本机 Hermes 会话链路所依赖的服务，因此更新必然中断当前会话——
     更新完成后脚本会拉起新 GUI，服务随 GUI 启动恢复。
 
@@ -571,10 +571,10 @@ $exePath = Join-Path $InstallRoot 'src-tauri\target\release\workbuddy2api.exe'
 # 产物完整性基准尺寸下限（10MB，native-tls 优化后产物约 13.6MB）：防范编译产物残损或空壳 stub；真伪由后续的前端资源内嵌校验（index-*.js）做决定性拦截
 $SHELL_BASELINE_BYTES = 10485760
 # 反代探活地址：端口由 GUI 传入（配置真源 load_app_config().port），**不写死**。
-# GUI 起来后会拉起 converter.py，该端口通即证明整条链路活着。
+# GUI 起来后会拉起 workbuddy2api-core 边车，该端口通即证明整条链路活着。
 #
 # ⚠️ 必须探 **/health**（免鉴权），不能探 /v1/models：
-# /v1/models 走 converter.py 的 `_check_auth`，配了密钥后无认证请求一律 401。
+# /v1/models 走内核的 auth 中间件，配了密钥后无认证请求一律 401。
 # 实测（模拟「密钥已配」的内核）：探 /v1/models 时 Wait-PortReleased 在 0.1s 内
 # 就因 401 误判「端口已释放」（内核其实还活着），且 90s 健康检查必然全 401 →
 # 误判 startup-unhealthy → **把正常的新版回滚掉**。与端口写死是同一类错误。
@@ -600,20 +600,19 @@ function Start-WorkBuddy {
 <#
     启动确认（借鉴 EasyCLIProxyAPI 的 ack 等待 + 时序判据）：
     拉起后必须确认「进程活着」且「反代端口可用」。仅确认进程存在是不够的——
-    本项目 GUI 启动后要拉起 Python 内核，内核起不来时 GUI 进程仍在但不提供服务，
+    本项目 GUI 启动后要拉起反代边车，内核起不来时 GUI 进程仍在但不提供服务，
     用户看到的仍是坏掉的应用。
 
     ⚠️ 为什么必须要求「端口先消失再出现」而不是只看「最终可用」：
-    converter.py 没有父进程退出检测（实测：GUI 退出后它变孤儿继续存活），
+    workbuddy2api-core 没有父进程退出检测（GUI 异常退出后它可能变孤儿继续存活），
     因此旧内核可能一直占着该端口。若只判「最终可用」，就会出现
     「新版 GUI 启动即崩 → 旧内核仍在响应 → 健康检查拿到 2xx → 误判成功」，
     把崩溃版本当成更新成功留在盘上。先等端口消失，可证明旧内核确实退了，
     此后端口上的 2xx 必然来自新启动的进程。
 
     ⚠️ 旧内核超时未释放时的处理（外部评审定级 P1，采纳）：等不到端口释放就**不允许
-    进入健康确认**。uvicorn 对端口被占的行为是实测确认的：`loop.create_server` 抛
-    `OSError`（WinError 10048）→ uvicorn 记日志后 `sys.exit(STARTUP_FAILURE=3)`
-    —— 即新版内核**必然起不来**，此后端口上的任何 2xx 都来自残留旧内核，
+    进入健康确认**。内核绑定端口失败（WinError 10048）后会记录日志并以非零状态
+    退出——即新版内核**必然起不来**，此后端口上的任何 2xx 都来自残留旧内核，
     健康检查只会产生「假成功」。所以超时 = 直接 Throw-Failure 'port-not-released'，
     进入回滚（回滚前会先终止本次拉起的新版 GUI，见 catch 分支），绝不接受
     来源可疑的 2xx。原则：**「把坏版本宣布成功」比「更新失败并回滚」危险得多**。
@@ -709,7 +708,7 @@ Write-Log '============================================================'
 Write-Log "更新开始：branch=$Branch root=$InstallRoot guiPid=$GuiPid"
 
 # ── 1. 等 GUI 退出 ──────────────────────────────────────────────────────────
-# 必须先等它消失：GUI 是 converter.py 的父进程且持有 exe 文件锁，
+# 必须先等它消失：GUI 是 workbuddy2api-core 的父进程且持有 exe 文件锁，
 # 未退出就重建会因文件占用失败，且工作树仍在被读取。
 if ($GuiPid -gt 0) {
     $deadline = (Get-Date).AddMinutes(3)
@@ -725,7 +724,7 @@ if ($GuiPid -gt 0) {
         exit 1
     }
     Write-Log 'GUI 已退出'
-    # 给 converter.py 收尾时间：释放监听端口与文件句柄，否则重建会撞占用
+    # 给边车内核收尾时间：释放监听端口与文件句柄，否则重建会撞占用
     Start-Sleep -Seconds 2
 }
 
@@ -862,6 +861,13 @@ try {
     $env:CARGO_TERM_PROGRESS_WIDTH = '80'
     $env:CARGO_TERM_COLOR = 'always'
     $env:CARGO_INCREMENTAL = '1'
+    $sidecarScript = Join-Path $InstallRoot 'scripts\build-sidecar.mjs'
+    if (Test-Path $sidecarScript) {
+        Write-Log '正在编译并放置 Rust 边车（workbuddy2api-core）'
+        if ((Invoke-Logged -FilePath 'node' -Arguments @($sidecarScript, '--release') -What 'Rust 边车构建') -ne 0) {
+            Throw-Failure 'rust-build-failed' 'node scripts/build-sidecar.mjs --release 失败（Rust 边车编译未通过）'
+        }
+    }
     $tauriRunner = Resolve-TauriRunner
     Write-Log "使用 Tauri CLI 执行器：$tauriRunner"
     Push-Location (Join-Path $InstallRoot 'src-tauri')
@@ -1006,7 +1012,14 @@ catch {
             Write-State -Phase 'rolling-back' -Message '正在重新构建回滚后的版本'
             Push-Location $InstallRoot
             $npmCode = Invoke-Logged -FilePath 'npm' -Arguments @('run', 'build') -What '回滚后前端构建'
+            $sidecarCode = 0
             if ($npmCode -eq 0) {
+                $sidecarScript = Join-Path $InstallRoot 'scripts\build-sidecar.mjs'
+                if (Test-Path $sidecarScript) {
+                    $sidecarCode = Invoke-Logged -FilePath 'node' -Arguments @($sidecarScript, '--release') -What '回滚后 Rust 边车构建'
+                }
+            }
+            if ($npmCode -eq 0 -and $sidecarCode -eq 0) {
                 Push-Location (Join-Path $InstallRoot 'src-tauri')
                 try {
                     $env:CARGO_TERM_PROGRESS_WHEN = 'always'
@@ -1022,8 +1035,10 @@ catch {
                 } finally {
                     Pop-Location
                 }
-            } else {
+            } elseif ($npmCode -ne 0) {
                 Write-Log "回滚后前端构建失败（退出码 $npmCode）" 'ERROR'
+            } else {
+                Write-Log "回滚后 Rust 边车构建失败（退出码 $sidecarCode）" 'ERROR'
             }
         } catch {
             Write-Log "回滚后重建失败：$_" 'ERROR'

@@ -12,7 +12,14 @@ const SETTINGS_JS = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'stores',
 const ACCOUNTS_VIEW = fs.readFileSync(path.join(REPO_ROOT, 'src', 'views', 'AccountsView.svelte'), 'utf-8');
 const ROTATION_DOMAIN = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'domain', 'rotation.ts'), 'utf-8');
 const LIB_RS = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'lib.rs'), 'utf-8');
-const CONVERTER_PY = fs.readFileSync(path.join(REPO_ROOT, 'converter.py'), 'utf-8');
+const STORAGE_RS = fs.readFileSync(
+  path.join(REPO_ROOT, 'crates', 'wb2a-kernel', 'src', 'storage.rs'),
+  'utf-8'
+);
+const ROTATOR_RS = fs.readFileSync(
+  path.join(REPO_ROOT, 'crates', 'wb2a-kernel', 'src', 'rotator.rs'),
+  'utf-8'
+);
 
 // 从 Rust AppConfig 中提取所有字段名（pub xxx:），作为前端 payload 必须覆盖的契约集
 function extractAppConfigFields() {
@@ -117,17 +124,17 @@ test('保存策略后不再声称需要重启（热读契约）', () => {
   );
 });
 
-test('converter.py 实现 settings.json 热读（免重启生效）', () => {
-  assert.ok(CONVERTER_PY.includes('def load_app_settings('), '缺少 load_app_settings 热读函数');
-  assert.ok(CONVERTER_PY.includes('_settings_sig'), '缺少 mtime+size 签名缓存机制');
+test('wb2a-kernel 实现 settings.json 热读（免重启生效）', () => {
+  assert.ok(STORAGE_RS.includes('pub fn load_app_settings('), '缺少 load_app_settings 热读函数');
+  assert.ok(STORAGE_RS.includes('pub fn file_sig('), '缺少 mtime+size 签名缓存机制');
   // rotator 必须以磁盘配置为准，CLI 仅兜底
-  const start = CONVERTER_PY.indexOf('def _get_rotator()');
-  assert.ok(start > -1, '未找到 _get_rotator');
-  const block = CONVERTER_PY.slice(start, start + 1200);
-  assert.ok(block.includes('load_app_settings()'), '_get_rotator 必须热读 settings.json');
+  const start = ROTATOR_RS.indexOf('pub fn sync_config(');
+  assert.ok(start > -1, '未找到 AccountRotator::sync_config');
+  const block = ROTATOR_RS.slice(start, start + 1200);
+  assert.ok(block.includes('load_app_settings('), 'sync_config 必须热读 settings.json');
   assert.ok(
-    block.indexOf('load_app_settings()') < block.indexOf('CONFIG.get("rotate_mode")'),
-    'settings.json 必须优先于 CLI 参数（顺序反了会退回需重启的旧行为）'
+    block.includes('disk_mode.unwrap_or(default_mode)'),
+    'settings.json 必须优先于 CLI 默认参数（顺序反了会退回需重启的旧行为）'
   );
 });
 

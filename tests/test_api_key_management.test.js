@@ -18,7 +18,8 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const CONVERTER = JS('converter.py');
+const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
+const MIDDLEWARE_RS = JS('crates/wb2a-kernel/src/middleware.rs');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
 const SETTINGS_JS = JS('src/lib/stores/settings.svelte.ts');
@@ -26,17 +27,17 @@ const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('A 前置事实：内核支持 --api-key 与 --unsafe-expose（非回环强制鉴权）', () => {
   assert.ok(
-    CONVERTER.includes('"--api-key"'),
-    'converter.py 未定义 --api-key 参数'
+    /api_key:\s*Option<String>/.test(SIDECAR_MAIN),
+    'wb2a-sidecar 未定义 --api-key 参数'
   );
   assert.ok(
-    CONVERTER.includes('"--unsafe-expose"'),
-    'converter.py 未定义 --unsafe-expose 参数（非回环无鉴权需显式确认）'
+    /unsafe_expose:\s*bool/.test(SIDECAR_MAIN),
+    'wb2a-sidecar 未定义 --unsafe-expose 参数（非回环无鉴权需显式确认）'
   );
-  // 内核确实会校验（_check_auth）
+  // 内核确实会校验（check_auth）
   assert.ok(
-    CONVERTER.includes('def _check_auth('),
-    'converter.py 缺少 _check_auth 校验函数'
+    MIDDLEWARE_RS.includes('pub fn check_auth('),
+    'wb2a-kernel middleware.rs 缺少 pub fn check_auth 校验函数'
   );
 });
 

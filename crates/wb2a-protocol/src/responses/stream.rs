@@ -1,0 +1,490 @@
+use crate::chat::{normalize_tool_call_index, resolve_tool_slot_key};
+use crate::responses::req::rand_id;
+use crate::usage::build_responses_usage;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+struct ToolCallSlot {
+    id: String,
+    name: String,
+    args: String,
+    fc_id: String,
+    output_idx: usize,
+    emitted: bool,
+}
+
+/// Real-time Chat Completions SSE -> OpenAI Responses SSE event stream converter.
+pub struct ResponsesStreamConverter {
+    pub resp_id: String,
+    pub msg_id: String,
+    pub model: String,
+    pub created_at: i64,
+    pub sequence_number: u64,
+    emitted_created: bool,
+    emitted_msg_item: bool,
+    emitted_content_part: bool,
+    content: String,
+    reasoning_content: String,
+    tool_calls: BTreeMap<usize, ToolCallSlot>,
+    usage: Option<Value>,
+    failed: bool,
+    saw_terminal: bool,
+    next_output_index: usize,
+    msg_output_idx: Option<usize>,
+}
+
+impl ResponsesStreamConverter {
+    pub fn new(model: &str, created_at: i64) -> Self {
+        Self {
+            resp_id: rand_id("resp_"),
+            msg_id: rand_id("msg_"),
+            model: model.to_string(),
+            created_at,
+            sequence_number: 0,
+            emitted_created: false,
+            emitted_msg_item: false,
+            emitted_content_part: false,
+            content: String::new(),
+            reasoning_content: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: None,
+            failed: false,
+            saw_terminal: false,
+            next_output_index: 0,
+            msg_output_idx: None,
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn alloc_output_index(&mut self) -> usize {
+        let idx = self.next_output_index;
+        self.next_output_index += 1;
+        idx
+    }
+
+    fn fmt(&mut self, event_type: &str, mut data: Map<String, Value>) -> String {
+        let seq = self.sequence_number;
+        self.sequence_number += 1;
+        data.insert("type".into(), json!(event_type));
+        data.insert("sequence_number".into(), json!(seq));
+        let serialized = serde_json::to_string(&Value::Object(data)).unwrap_or_else(|_| "{}".to_string());
+        format!("data: {serialized}\n\n")
+    }
+
+    fn build_msg_item(&self, status: &str, empty: bool) -> Value {
+        let content = if empty {
+            json!([])
+        } else {
+            json!([{ "type": "output_text", "text": self.content, "annotations": [] }])
+        };
+        json!({
+            "type": "message",
+            "id": self.msg_id,
+            "status": status,
+            "role": "assistant",
+            "content": content
+        })
+    }
+
+    fn build_fc_item(tc: &ToolCallSlot, status: &str) -> Value {
+        json!({
+            "type": "function_call",
+            "id": tc.fc_id,
+            "call_id": tc.id,
+            "name": tc.name,
+            "arguments": tc.args,
+            "status": status
+        })
+    }
+
+    fn build_response_obj(&self, status: &str) -> Value {
+        let mut items: Vec<(usize, Value)> = Vec::new();
+        if self.emitted_msg_item || !self.content.is_empty() {
+            let oi = self.msg_output_idx.unwrap_or(0);
+            items.push((oi, self.build_msg_item(status, false)));
+        }
+        for tc in self.tool_calls.values() {
+            if tc.emitted {
+                items.push((tc.output_idx, Self::build_fc_item(tc, status)));
+            }
+        }
+        items.sort_by_key(|(oi, _)| *oi);
+        let output: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+        let usage = build_responses_usage(self.usage.as_ref());
+        json!({
+            "id": self.resp_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "model": self.model,
+            "output": output,
+            "usage": usage
+        })
+    }
+
+    pub fn feed_chunk(&mut self, chunk: &Value) -> String {
+        if self.failed {
+            return String::new();
+        }
+        let mut events = String::new();
+
+        if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+            for ch in choices {
+                if ch
+                    .get("finish_reason")
+                    .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
+                {
+                    self.saw_terminal = true;
+                }
+            }
+        }
+
+        if let Some(err_data) = chunk.get("error").and_then(Value::as_object) {
+            self.failed = true;
+            let err_msg = err_data
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream error");
+            let err_code = err_data
+                .get("code")
+                .map(|c| match c {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "502".to_string());
+            if !self.emitted_created {
+                let resp = self.build_response_obj("in_progress");
+                let mut m = Map::new();
+                m.insert("response".into(), resp);
+                events.push_str(&self.fmt("response.created", m));
+                self.emitted_created = true;
+            }
+            let mut resp_failed = self.build_response_obj("failed");
+            if let Some(obj) = resp_failed.as_object_mut() {
+                obj.insert("error".into(), json!({ "message": err_msg, "code": err_code }));
+            }
+            let mut m = Map::new();
+            m.insert("response".into(), resp_failed);
+            events.push_str(&self.fmt("response.failed", m));
+            return events;
+        }
+
+        if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.model = model.to_string();
+        }
+        if !self.emitted_created {
+            let resp = self.build_response_obj("in_progress");
+            let mut m1 = Map::new();
+            m1.insert("response".into(), resp.clone());
+            events.push_str(&self.fmt("response.created", m1));
+            let mut m2 = Map::new();
+            m2.insert("response".into(), resp);
+            events.push_str(&self.fmt("response.in_progress", m2));
+            self.emitted_created = true;
+        }
+        if let Some(u) = chunk.get("usage").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            self.usage = Some(u.clone());
+        }
+
+        let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+            return events;
+        };
+
+        for choice in choices {
+            let delta = choice.get("delta").and_then(Value::as_object);
+            if let Some(rc) = delta
+                .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.reasoning_content.push_str(rc);
+            }
+
+            if let Some(content) = delta.and_then(|d| d.get("content")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if !self.emitted_msg_item {
+                    let oi = self.alloc_output_index();
+                    self.msg_output_idx = Some(oi);
+                    let mut m = Map::new();
+                    m.insert("response_id".into(), json!(self.resp_id));
+                    m.insert("output_index".into(), json!(oi));
+                    m.insert("item".into(), self.build_msg_item("in_progress", true));
+                    events.push_str(&self.fmt("response.output_item.added", m));
+                    self.emitted_msg_item = true;
+                }
+                if !self.emitted_content_part {
+                    let oi = self.msg_output_idx.unwrap_or(0);
+                    let mut m = Map::new();
+                    m.insert("response_id".into(), json!(self.resp_id));
+                    m.insert("item_id".into(), json!(self.msg_id));
+                    m.insert("output_index".into(), json!(oi));
+                    m.insert("content_index".into(), json!(0));
+                    m.insert("part".into(), json!({ "type": "output_text", "text": "", "annotations": [] }));
+                    events.push_str(&self.fmt("response.content_part.added", m));
+                    self.emitted_content_part = true;
+                }
+                self.content.push_str(content);
+                let oi = self.msg_output_idx.unwrap_or(0);
+                let mut m = Map::new();
+                m.insert("response_id".into(), json!(self.resp_id));
+                m.insert("item_id".into(), json!(self.msg_id));
+                m.insert("output_index".into(), json!(oi));
+                m.insert("content_index".into(), json!(0));
+                m.insert("delta".into(), json!(content));
+                events.push_str(&self.fmt("response.output_text.delta", m));
+            }
+
+            if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = if tc.get("index").is_some_and(|v| !v.is_null()) {
+                        normalize_tool_call_index(tc.get("index"))
+                    } else {
+                        resolve_tool_slot_key(
+                            &self.tool_calls,
+                            |s| (!s.id.is_empty()).then_some(s.id.as_str()),
+                            tc,
+                        )
+                    };
+                    if !self.tool_calls.contains_key(&idx) {
+                        let oi = self.alloc_output_index();
+                        self.tool_calls.insert(
+                            idx,
+                            ToolCallSlot {
+                                id: tc.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                                name: String::new(),
+                                args: String::new(),
+                                fc_id: rand_id("fc_"),
+                                output_idx: oi,
+                                emitted: false,
+                            },
+                        );
+                    }
+                    let fn_obj = tc.get("function").and_then(Value::as_object);
+                    let (oi, fc_id, slot_id, need_emit_added, fc_item_opt, arg_delta_opt) = {
+                        let slot = self.tool_calls.get_mut(&idx).expect("slot inserted");
+                        if slot.id.is_empty() {
+                            if let Some(id) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                slot.id = id.to_string();
+                            }
+                        }
+                        if slot.name.is_empty() {
+                            if let Some(name) = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                slot.name = name.to_string();
+                            }
+                        }
+                        let mut emit_item = None;
+                        let need_add = !slot.emitted;
+                        if need_add {
+                            slot.emitted = true;
+                            emit_item = Some(Self::build_fc_item(slot, "in_progress"));
+                        }
+                        let args_piece = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if let Some(ref a) = args_piece {
+                            slot.args.push_str(a);
+                        }
+                        (
+                            slot.output_idx,
+                            slot.fc_id.clone(),
+                            slot.id.clone(),
+                            need_add,
+                            emit_item,
+                            args_piece,
+                        )
+                    };
+
+                    if need_emit_added {
+                        let mut m = Map::new();
+                        m.insert("response_id".into(), json!(self.resp_id));
+                        m.insert("output_index".into(), json!(oi));
+                        m.insert("item".into(), fc_item_opt.expect("item set"));
+                        events.push_str(&self.fmt("response.output_item.added", m));
+                    }
+                    if let Some(piece) = arg_delta_opt {
+                        let mut m = Map::new();
+                        m.insert("response_id".into(), json!(self.resp_id));
+                        m.insert("item_id".into(), json!(fc_id));
+                        m.insert("call_id".into(), json!(slot_id));
+                        m.insert("output_index".into(), json!(oi));
+                        m.insert("delta".into(), json!(piece));
+                        events.push_str(&self.fmt("response.function_call_arguments.delta", m));
+                    }
+                }
+            }
+        }
+
+        events
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.failed {
+            return String::new();
+        }
+        if !self.saw_terminal && (!self.content.is_empty() || !self.tool_calls.is_empty() || self.emitted_msg_item) {
+            let mut events = String::new();
+            if !self.emitted_created {
+                let resp = self.build_response_obj("in_progress");
+                let mut m = Map::new();
+                m.insert("response".into(), resp);
+                events.push_str(&self.fmt("response.created", m));
+                self.emitted_created = true;
+            }
+            let mut resp_failed = self.build_response_obj("failed");
+            if let Some(obj) = resp_failed.as_object_mut() {
+                obj.insert(
+                    "error".into(),
+                    json!({
+                        "message": "upstream stream interrupted before a completion marker; the answer may be truncated",
+                        "code": "upstream_stream_interrupted"
+                    }),
+                );
+            }
+            let mut m = Map::new();
+            m.insert("response".into(), resp_failed);
+            events.push_str(&self.fmt("response.failed", m));
+            self.failed = true;
+            return events;
+        }
+
+        let mut events = String::new();
+        if self.emitted_content_part {
+            let oi = self.msg_output_idx.unwrap_or(0);
+            let mut m1 = Map::new();
+            m1.insert("response_id".into(), json!(self.resp_id));
+            m1.insert("item_id".into(), json!(self.msg_id));
+            m1.insert("output_index".into(), json!(oi));
+            m1.insert("content_index".into(), json!(0));
+            m1.insert("text".into(), json!(self.content));
+            events.push_str(&self.fmt("response.output_text.done", m1));
+
+            let mut m2 = Map::new();
+            m2.insert("response_id".into(), json!(self.resp_id));
+            m2.insert("item_id".into(), json!(self.msg_id));
+            m2.insert("output_index".into(), json!(oi));
+            m2.insert("content_index".into(), json!(0));
+            m2.insert("part".into(), json!({ "type": "output_text", "text": self.content, "annotations": [] }));
+            events.push_str(&self.fmt("response.content_part.done", m2));
+        }
+
+        if self.emitted_msg_item {
+            let oi = self.msg_output_idx.unwrap_or(0);
+            let mut m = Map::new();
+            m.insert("response_id".into(), json!(self.resp_id));
+            m.insert("output_index".into(), json!(oi));
+            m.insert("item".into(), self.build_msg_item("completed", false));
+            events.push_str(&self.fmt("response.output_item.done", m));
+        }
+
+        let emitted_tools: Vec<(usize, String, String, String, Value)> = self
+            .tool_calls
+            .values()
+            .filter(|tc| tc.emitted)
+            .map(|tc| {
+                (
+                    tc.output_idx,
+                    tc.fc_id.clone(),
+                    tc.id.clone(),
+                    tc.args.clone(),
+                    Self::build_fc_item(tc, "completed"),
+                )
+            })
+            .collect();
+
+        for (oi, fc_id, call_id, args, completed_item) in emitted_tools {
+            let mut m1 = Map::new();
+            m1.insert("response_id".into(), json!(self.resp_id));
+            m1.insert("item_id".into(), json!(fc_id));
+            m1.insert("call_id".into(), json!(call_id));
+            m1.insert("output_index".into(), json!(oi));
+            m1.insert("arguments".into(), json!(args));
+            events.push_str(&self.fmt("response.function_call_arguments.done", m1));
+
+            let mut m2 = Map::new();
+            m2.insert("response_id".into(), json!(self.resp_id));
+            m2.insert("output_index".into(), json!(oi));
+            m2.insert("item".into(), completed_item);
+            events.push_str(&self.fmt("response.output_item.done", m2));
+        }
+
+        let mut m = Map::new();
+        m.insert("response".into(), self.build_response_obj("completed"));
+        events.push_str(&self.fmt("response.completed", m));
+        events
+    }
+
+    pub fn build_assistant_message(&self) -> Value {
+        let mut msg = Map::new();
+        msg.insert("role".into(), json!("assistant"));
+        msg.insert("content".into(), json!(self.content));
+        if !self.reasoning_content.is_empty() {
+            msg.insert("reasoning_content".into(), json!(self.reasoning_content));
+        }
+        if !self.tool_calls.is_empty() {
+            let tcs: Vec<Value> = self
+                .tool_calls
+                .values()
+                .map(|tc| {
+                    let id = if !tc.id.is_empty() {
+                        tc.id.clone()
+                    } else if !tc.fc_id.is_empty() {
+                        tc.fc_id.clone()
+                    } else {
+                        rand_id("call_")
+                    };
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.args
+                        }
+                    })
+                })
+                .collect();
+            msg.insert("tool_calls".into(), Value::Array(tcs));
+        }
+        Value::Object(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_monotonic_sequence_and_numeric_tool_order_and_truncation_sentinel() {
+        let mut conv = ResponsesStreamConverter::new("gpt-5", 1700000000);
+        let s1 = conv.feed_chunk(&json!({
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "plan",
+                    "content": "hi",
+                    "tool_calls": [
+                        { "index": "10", "id": "c10", "function": { "name": "t10", "arguments": "{}" } },
+                        { "index": "2", "id": "c2", "function": { "name": "t2", "arguments": "{}" } }
+                    ]
+                },
+                "finish_reason": null
+            }]
+        }));
+        assert!(s1.contains("response.created"));
+        assert!(s1.contains("response.output_text.delta"));
+        assert!(s1.contains("\"sequence_number\":0"));
+        assert!(s1.contains("\"sequence_number\":1"));
+
+        let truncated_end = conv.finish();
+        assert!(truncated_end.contains("response.failed"));
+        assert!(truncated_end.contains("upstream_stream_interrupted"));
+        assert!(conv.is_failed());
+
+        let replay = conv.build_assistant_message();
+        assert_eq!(replay["reasoning_content"], "plan");
+        assert_eq!(replay["tool_calls"][0]["id"], "c2");
+        assert_eq!(replay["tool_calls"][1]["id"], "c10");
+    }
+}

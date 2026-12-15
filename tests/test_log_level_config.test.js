@@ -18,7 +18,8 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const CONVERTER = JS('converter.py');
+const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
+const STORAGE_RS = JS('crates/wb2a-kernel/src/storage.rs');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
 const SETTINGS_JS = [
@@ -28,18 +29,18 @@ const SETTINGS_JS = [
 const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('前置事实：内核支持 --log / --log-level / --log-payloads 且 payload 需 trace 级', () => {
-  for (const flag of ['"--log"', '"--log-level"', '"--log-payloads"']) {
-    assert.ok(CONVERTER.includes(flag), `converter.py 缺少 ${flag} 参数`);
+  for (const field of ['log: Option<PathBuf>', 'log_level: Option<String>', 'log_payloads: bool']) {
+    assert.ok(SIDECAR_MAIN.includes(field), `wb2a-sidecar 缺少 ${field} CLI 参数`);
   }
   // payload 落盘必须同时要求 log_payloads 且级别为 trace（双闸门）
   assert.ok(
-    CONVERTER.includes('def _log_payload('),
-    'converter.py 缺少 _log_payload 函数'
+    STORAGE_RS.includes('pub fn write_payload_log('),
+    'wb2a-kernel storage.rs 缺少 write_payload_log 函数'
   );
-  const fn = CONVERTER.match(/def _log_payload[\s\S]{0,500}/)?.[0] || '';
+  const fn = STORAGE_RS.match(/pub fn write_payload_log[\s\S]{0,300}/)?.[0] || '';
   assert.ok(
-    fn.includes('log_payloads') && fn.includes('trace'),
-    '_log_payload 须同时受 log_payloads 与 trace 级约束（防 Prompt 正文意外落盘）'
+    fn.includes('log_payloads') && fn.includes('LogLevel::Trace'),
+    'write_payload_log 须同时受 log_payloads 与 Trace 级约束（防 Prompt 正文意外落盘）'
   );
 });
 

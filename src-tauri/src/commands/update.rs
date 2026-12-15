@@ -163,7 +163,7 @@ fn parse_latest_release(payload: &serde_json::Value) -> Option<LatestRelease> {
     }
     let tag = payload.get("tag_name")?.as_str()?.trim();
     let version = tag
-        .trim_start_matches(|c| c == 'v' || c == 'V')
+        .trim_start_matches(['v', 'V'])
         .trim()
         .to_string();
     let html_url = payload.get("html_url")?.as_str()?.trim().to_string();
@@ -257,6 +257,7 @@ fn parse_rfc3339_secs(value: &str) -> Option<i64> {
 /// - 「有更新」可缓存较久（24h）：用户下一步是点「立即更新」，不会反复实查；
 /// - 「无更新」只缓存 10 分钟：它是「不需要动作」的答案，过期代价只是多一次 API；
 /// - 失败缓存 1h：失败重试更勤。
+///
 /// 前端入口点击另传 `force: true` 实时实查，双保险（见 update-check.js onClick）。
 fn cache_is_fresh(cached: &AppUpdateInfo, current_sha: &str, branch: &str, now: i64) -> bool {
     if cached.current_sha != current_sha || cached.branch != branch {
@@ -823,7 +824,7 @@ fn phase_is_handoff_ready_or_later(phase: &str) -> bool {
 
 /// 退出前停掉反代内核。
 ///
-/// `converter.py` **没有父进程退出检测**（全仓无 getppid 判据，proxy.rs 的孤儿清理
+/// 边车内核（`workbuddy2api-core`）没有父进程退出检测（proxy.rs 的孤儿清理
 /// 注释也确认了这点）：GUI 进程消失后它会变孤儿继续监听端口，而更新脚本第 7 步的
 /// `Wait-PortReleased` 依赖「端口先消失再出现」来证明新版确实起来了 —— 孤儿占着端口
 /// 会让这步 30s 超时并 `Throw-Failure 'port-not-released'` 中止更新。
@@ -984,7 +985,7 @@ pub fn apply_app_update(app: tauri::AppHandle) -> Result<String, String> {
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
             if ready {
-                // ⚠️ 退出前必须显式停掉反代内核。converter.py 没有父进程退出检测：
+                // ⚠️ 退出前必须显式停掉反代内核。边车内核没有父进程退出检测：
                 // 只 handle.exit(0) 会让它变孤儿继续占着端口，脚本随后的
                 // Wait-PortReleased 会判「端口未释放」并中止更新（30s 后报 port-not-released）。
                 // 与托盘「退出」同口径（lib.rs 的 "quit" 分支）。

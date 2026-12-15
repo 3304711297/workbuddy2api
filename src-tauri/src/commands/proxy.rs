@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::{Manager, State};
 
-use super::shared::{env_compat, local_app_dir, user_home};
+use super::shared::{env_compat, local_app_dir};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TestChatResult {
@@ -23,121 +23,109 @@ pub struct TestChatResult {
     pub protocol: String,
 }
 
-/// Python 解释器定位（顺序即契约，改动必须同步 `python_resolver_tests`）：
-///
-/// 1. `WORKBUDDY2API_PYTHON`（兼容旧名 `C2O_PYTHON`）环境变量显式指定优先
-/// 2. 候选目录下的 `.venv` 虚拟环境（**开发路径**：源码检出的仓库根 `.venv`）
-/// 3. 候选目录下的内置运行时 `runtime/python.exe`（**安装包路径**：`bundle.resources`
-///    把 `src-tauri/runtime` 放到资源根，Windows 下资源根 = converter.py 所在目录）
-/// 4. 用户主目录下 `.workbuddy` 的官方 Python（按 USERPROFILE 派生，保留官方安装兼容）
-/// 5. PATH 中的 python 兜底
-///
-/// 候选目录 = converter.py 所在目录、可执行文件祖先目录（≤6 层）、当前工作目录。
-///
-/// ⚠️ 为什么 `.venv` 要在**所有**候选目录里先扫一遍、再扫内置运行时：源码构建会把
-/// `runtime/` 一起拷进 `target/release/`，若按「每个目录内先 .venv 再 runtime」的
-/// 单遍顺序，`target/release/runtime` 会抢先命中，仓库根 `.venv`（跑测试的那套依赖）
-/// 就被绕过了 —— 开发时验证过的依赖与内核实际用的依赖分了家，症状是「单测全绿、
-/// 应用里 import/行为不对」。
-fn resolve_python_interpreter(script_dir: Option<&std::path::Path>) -> PathBuf {
-    if let Some(p) = env_compat("PYTHON").map(PathBuf::from).filter(|p| p.exists()) {
-        return p;
-    }
-
-    let mut search_dirs = Vec::new();
-    if let Some(dir) = script_dir {
-        search_dirs.push(dir.to_path_buf());
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for anc in exe_dir.ancestors().take(6) {
-                search_dirs.push(anc.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        search_dirs.push(cwd);
-    }
-
-    let home = user_home();
-    pick_python_interpreter(&search_dirs, Some(&home))
-}
-
-/// 按 [`resolve_python_interpreter`] 文档注释的顺序挑解释器；都没有时返回裸 `python`。
-///
-/// 与 `resolve_python_interpreter` 拆开是为了能用临时目录**锁死顺序**，
-/// 不依赖真实机器上是否装了 WorkBuddy 官方 Python。
-fn pick_python_interpreter(search_dirs: &[PathBuf], home: Option<&Path>) -> PathBuf {
-    for dir in search_dirs {
-        let venv_py = venv_python(dir);
-        if venv_py.exists() {
-            return venv_py;
-        }
-    }
-    for dir in search_dirs {
-        let runtime_py = bundled_runtime_python(dir);
-        if runtime_py.exists() {
-            return runtime_py;
-        }
-    }
-    if let Some(home) = home {
-        let official = official_runtime_python(home);
-        if official.exists() {
-            return official;
-        }
-    }
-    PathBuf::from("python")
-}
-
-#[cfg(target_os = "windows")]
-fn venv_python(dir: &Path) -> PathBuf {
-    dir.join(".venv").join("Scripts").join("python.exe")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn venv_python(dir: &Path) -> PathBuf {
-    dir.join(".venv").join("bin").join("python")
-}
-
-/// 安装包内置运行时的解释器（与 `src-tauri/runtime/README.md`、tauri.conf.json 的
-/// `bundle.resources` 三者必须一致）。
-#[cfg(target_os = "windows")]
-fn bundled_runtime_python(dir: &Path) -> PathBuf {
-    dir.join("runtime").join("python.exe")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn bundled_runtime_python(dir: &Path) -> PathBuf {
-    dir.join("runtime").join("bin").join("python3")
-}
-
-/// WorkBuddy 官方客户端自带的 Python。路径逐段 join：写成 `.workbuddy\\binaries\\...`
-/// 单段字面量在 POSIX 上会拼出一个带反斜杠的假文件名（单测会因此永远命中不了）。
-#[cfg(target_os = "windows")]
-fn official_runtime_python(home: &Path) -> PathBuf {
-    home.join(".workbuddy")
-        .join("binaries")
-        .join("python")
-        .join("envs")
-        .join("default")
-        .join("Scripts")
-        .join("python.exe")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn official_runtime_python(home: &Path) -> PathBuf {
-    home.join(".workbuddy")
-        .join("binaries")
-        .join("python")
-        .join("envs")
-        .join("default")
-        .join("bin")
-        .join("python")
-}
-
 // ---------------------------------------------------------------------------
 // 反代控制与测试
 // ---------------------------------------------------------------------------
+
+/// 返回边车可执行文件名 `(plain_name, target_triple_name)`。
+fn sidecar_binary_names() -> (&'static str, &'static str) {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return (
+        "workbuddy2api-core.exe",
+        "workbuddy2api-core-x86_64-pc-windows-msvc.exe",
+    );
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    return (
+        "workbuddy2api-core.exe",
+        "workbuddy2api-core-aarch64-pc-windows-msvc.exe",
+    );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return (
+        "workbuddy2api-core",
+        "workbuddy2api-core-x86_64-unknown-linux-gnu",
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return (
+        "workbuddy2api-core",
+        "workbuddy2api-core-aarch64-unknown-linux-gnu",
+    );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return (
+        "workbuddy2api-core",
+        "workbuddy2api-core-aarch64-apple-darwin",
+    );
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return (
+        "workbuddy2api-core",
+        "workbuddy2api-core-x86_64-apple-darwin",
+    );
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+    )))]
+    return ("workbuddy2api-core", "workbuddy2api-core");
+}
+
+/// 按既定优先级寻找 `workbuddy2api-core` 边车二进制（不读环境变量，便于单测隔离）：
+/// 1. 主程序同目录（NSIS/便携安装包 externalBin 落地位置及 cargo build 同级产出）
+/// 2. Tauri `resource_dir`（直接或 `binaries/` 子目录）
+/// 3. 主程序向上 ≤6 层祖先目录中的 `binaries/<triple>`、`src-tauri/binaries/<triple>`、`target/{release,debug}/<plain>`
+/// 4. 当前工作目录及其 `src-tauri/binaries/<triple>`、`binaries/<triple>`
+fn pick_sidecar_binary(
+    exe_path: Option<&Path>,
+    resource_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let (plain_name, triple_name) = sidecar_binary_names();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        candidates.push(exe_dir.join(plain_name));
+        candidates.push(exe_dir.join(triple_name));
+    }
+    if let Some(res_dir) = resource_dir {
+        candidates.push(res_dir.join(plain_name));
+        candidates.push(res_dir.join("binaries").join(triple_name));
+        candidates.push(res_dir.join("binaries").join(plain_name));
+    }
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        for anc in exe_dir.ancestors().take(6) {
+            candidates.push(anc.join("binaries").join(triple_name));
+            candidates.push(anc.join("src-tauri").join("binaries").join(triple_name));
+            candidates.push(anc.join("target").join("release").join(plain_name));
+            candidates.push(anc.join("target").join("debug").join(plain_name));
+        }
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.join(plain_name));
+        candidates.push(dir.join("src-tauri").join("binaries").join(triple_name));
+        candidates.push(dir.join("binaries").join(triple_name));
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Some(explicit) = env_compat("SIDECAR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return Some(explicit);
+    }
+    let exe_path = std::env::current_exe().ok();
+    let res_dir = app.path().resource_dir().ok();
+    let cwd = std::env::current_dir().ok();
+    pick_sidecar_binary(exe_path.as_deref(), res_dir.as_deref(), cwd.as_deref())
+}
+
+/// 判定系统进程命令行是否属于本应用的反代内核进程（Rust 边车）。
+fn is_proxy_kernel_cmdline(cmdline: &str) -> bool {
+    cmdline.contains("workbuddy2api-core")
+}
 
 fn active_child_port_or_reap(guard: &mut Option<crate::ProxyChild>) -> Result<Option<u16>, String> {
     if let Some(entry) = guard.as_mut() {
@@ -168,54 +156,11 @@ pub fn proxy_start(
         return Ok(format!("already-running(port {actual_port})"));
     }
 
-    // converter.py 定位：`WORKBUDDY2API_CONVERTER`（兼容旧名 `C2O_CONVERTER`）环境变量优先 → 资源目录 → 可执行文件目录逐级向上 → 当前工作目录兜底
-    let script = match env_compat("CONVERTER")
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-    {
-        Some(p) => p,
-        None => {
-            let resource_script = app
-                .path()
-                .resource_dir()
-                .map_err(|e| e.to_string())?
-                .join("converter.py");
-            if resource_script.exists() {
-                resource_script
-            } else {
-                // 通用回退：沿可执行文件所在目录逐级向上查找 converter.py
-                // （覆盖 target/debug 等开发布局与便携安装布局，不再硬编码开发机路径）
-                let exe_dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                    .unwrap_or_default();
-                let mut candidates: Vec<PathBuf> = exe_dir
-                    .ancestors()
-                    .take(6)
-                    .map(|dir| dir.join("converter.py"))
-                    .collect();
-                // 最终回退：当前工作目录下的 converter.py（不存在则由启动报错暴露，保持原语义）
-                if let Ok(cwd) = std::env::current_dir() {
-                    candidates.push(cwd.join("converter.py"));
-                }
-                candidates
-                    .into_iter()
-                    .find(|p| p.exists())
-                    .unwrap_or_else(|| {
-                        std::env::current_dir()
-                            .map(|d| d.join("converter.py"))
-                            .unwrap_or_else(|_| PathBuf::from("converter.py"))
-                    })
-            }
-        }
-    };
-
-    let python = resolve_python_interpreter(script.parent());
-
-    let mut cmd = Command::new(python);
-    cmd.env("PYTHONIOENCODING", "utf-8");
-    cmd.env("PYTHONUTF8", "1");
-    cmd.arg(script).arg("--port").arg(port.to_string());
+    let sidecar = resolve_sidecar_binary(&app).ok_or_else(|| {
+        "未找到 Rust 边车内核 workbuddy2api-core：可执行 node scripts/build-sidecar.mjs 构建。".to_string()
+    })?;
+    let mut cmd = Command::new(sidecar);
+    cmd.arg("--port").arg(port.to_string());
     // 监听地址：默认回环。非回环（如 0.0.0.0）时内核要求必须带 api_key，
     // 否则 exit 1 拒绝启动——此处提前守卫并给出可操作的错误信息，
     // 避免用户只看到「内核启动后立刻退出」而无从判断原因。
@@ -248,16 +193,16 @@ pub fn proxy_start(
     // ⚠️ 刻意不走 `cmd.arg("--api-key").arg(&api_key)`：密钥一旦进入子进程 argv，
     // 本机任意有足够权限的进程都能从任务管理器 / wmic / WMI Win32_Process.CommandLine
     // 读到明文（settings.json 已是明文，不该再开第二处暴露面）。
-    // 内核 argparse 的 --api-key 默认值本就取自 _env_compat("KEY", "")
-    // （即 WORKBUDDY2API_KEY / 旧名 CODEBUDDY2OPENAI_KEY），故内核零改动即可生效。
+    // 边车 `--api-key` 缺省时读取 env_compat_sidecar("KEY")
+    // （即 WORKBUDDY2API_KEY / 旧名 CODEBUDDY2OPENAI_KEY），无需通过 argv 传参。
     if !api_key.is_empty() {
         cmd.env("WORKBUDDY2API_KEY", &api_key);
     }
-    // 用量统计：每次聊天请求完成后由 converter 向该文件追加一行 JSONL，供 usage_summary 聚合
+    // 用量统计：每次聊天请求完成后由边车内核向该文件追加一行 JSONL，供 usage_summary 聚合
     let usage_dir = local_app_dir().join("usage");
     let _ = std::fs::create_dir_all(&usage_dir);
     cmd.arg("--usage-log").arg(usage_dir.join("usage.jsonl"));
-    // 请求快照（调试 Tab 数据源）：与用量文件同目录，converter 以 --snapshots-log 注入路径
+    // 请求快照（调试 Tab 数据源）：与用量文件同目录，经 --snapshots-log 注入路径
     cmd.arg("--snapshots-log").arg(usage_dir.join("snapshots.jsonl"));
     // 快照开关/保留条数：GUI 设置 → CLI → 内核 CONFIG（修改后重启内核生效）
     for a in snapshot_cli_args(cfg.snapshots, cfg.snapshots_keep) {
@@ -307,7 +252,6 @@ pub fn proxy_start(
     let log_path = log_file_path();
     let log_file = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&log_path)
         .map_err(|e| format!("无法创建日志文件: {e}"))?;
@@ -432,9 +376,9 @@ fn structured_log_path() -> PathBuf {
 #[tauri::command]
 pub fn proxy_get_logs() -> Result<String, String> {
     // 两级日志合并展示：
-    // 1) 结构化日志（converter.log）——内核 _log() 输出，受 --log-level 控制，
+    // 1) 结构化日志（converter.log）——边车内核 `--log` 输出，受 --log-level 控制，
     //    含请求摘要/耗时/错误详情，是调整级别后用户最需要看到的内容；
-    // 2) 原始 stdout（proxy_stdout.log）——uvicorn 启动信息与未被结构化捕获的输出。
+    // 2) 原始 stdout（proxy_stdout.log）——边车进程启动信息与未被结构化捕获的输出。
     // 各自配额（48KB / 32KB）防止其中一方把另一方挤出预算。
     const STRUCTURED_QUOTA: usize = 48_000;
     const STDOUT_QUOTA: usize = 32_000;
@@ -749,7 +693,7 @@ fn spawn_kill_tree(_pid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// 孤儿内核清理：找到监听指定端口、命令行含 converter.py、且父进程已死的 python
+/// 孤儿内核清理：找到监听指定端口、命令行含 workbuddy2api-core、且父进程已死的边车
 /// 进程并杀掉整个进程树。三重校验缺一不可——只按端口杀会误伤无辜监听者，
 /// 只按命令行杀会误杀别的 GUI 的正常子进程。
 mod orphan_killer {
@@ -845,8 +789,8 @@ mod orphan_killer {
         let Some(listener_pid) = find_listener_pid(port)? else {
             return Ok(None);
         };
-        // ⚠️ 从监听者向上爬祖先链，找「父已死」的最顶层 converter.py 进程——
-        // 那才是真正的孤儿根。实测链式孤儿：GUI 9284(死)→9180(converter.py 根孤儿)
+        // ⚠️ 从监听者向上爬祖先链，找「父已死」的最顶层 workbuddy2api-core 进程——
+        // 那才是真正的孤儿根。实测链式孤儿：GUI 9284(死)→9180(workbuddy2api-core 根孤儿)
         // →4344(子进程,父活着)。杀 4344 会被 taskkill 拦，且语义也不对——
         // 4344 只是子进程，根在 9180。taskkill /T 杀 9180 会连带 4344。
         let Some(orphan_root) = climb_to_orphan_root(listener_pid)? else {
@@ -858,7 +802,7 @@ mod orphan_killer {
         // 端口查询已换成原生 TCP 表读取（<1ms），轮询间隔缩到 100ms：
         // 原来的 10×500ms 里绝大部分时间是 shell 冷启动，不是真正的等待。
         for _ in 0..20 {
-            if matches!(find_listener_pid(port)?, None) {
+            if find_listener_pid(port)?.is_none() {
                 return Ok(Some(orphan_root));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -877,7 +821,7 @@ mod orphan_killer {
         QueryFailed(String),
     }
 
-    /// 沿祖先链向上爬，返回链顶「父进程已死」的 converter.py 进程 PID。
+    /// 沿祖先链向上爬，返回链顶「父进程已死」的 workbuddy2api-core 进程 PID。
     /// 若链顶父进程仍活着（= 有活 GUI 在管理），返回 Ok(None)。
     /// 若注入的 lookup 报 `QueryFailed`（快照读取异常等），严格 Fail-Closed 返回 Err，绝不误杀。
     pub(crate) fn climb_to_orphan_root_with<F>(start_pid: u32, mut lookup: F) -> Result<Option<u32>, String>
@@ -893,7 +837,7 @@ mod orphan_killer {
             }
         };
 
-        if !current_cmdline.contains("converter.py") {
+        if !super::is_proxy_kernel_cmdline(&current_cmdline) {
             return Ok(None);
         }
 
@@ -905,19 +849,19 @@ mod orphan_killer {
 
             match lookup(pp) {
                 ProcessLookup::NotFound => {
-                    // 父进程已死：current 自身已验证是 converter.py 且父已死 → current 即孤儿根
+                    // 父进程已死：current 自身已验证是反代内核且父已死 → current 即孤儿根
                     return Ok(Some(current));
                 }
                 ProcessLookup::QueryFailed(e) => {
                     return Err(format!("查询父进程 {pp} 失败，为防误杀已中止孤儿清理: {e}"));
                 }
                 ProcessLookup::Alive { cmdline: parent_cmdline, parent_pid: grand_parent } => {
-                    if parent_cmdline.contains("converter.py") {
+                    if super::is_proxy_kernel_cmdline(&parent_cmdline) {
                         current = pp;
                         parent_opt = grand_parent;
                         continue;
                     }
-                    // 父进程存活且非 converter.py（= GUI 或其他管理进程），属正常管理，非孤儿
+                    // 父进程存活且非反代内核（= GUI 或其他管理进程），属正常管理，非孤儿
                     return Ok(None);
                 }
             }
@@ -955,7 +899,7 @@ mod orphan_killer {
 
         let mut sys = sysinfo::System::new().map_err(|e| format!("初始化进程快照失败: {e}"))?;
         // ⚠️ refresh_processes 的默认 kind **不含命令行**，必须显式 with_cmd，
-        // 否则 cmd() 恒为空、判据全部落空（会把真孤儿判成「不是 converter」而漏清理）
+        // 否则 cmd() 恒为空、判据全部落空（会把真孤儿判成非边车进程而漏清理）
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -964,7 +908,7 @@ mod orphan_killer {
 
         let mut table = std::collections::HashMap::with_capacity(sys.processes().len());
         for (pid, entry) in sys.processes() {
-            // 空格拼接即可：上层判据只做 `contains("converter.py")` 子串匹配
+            // 空格拼接即可：上层判据只做 `is_proxy_kernel_cmdline` 匹配
             let cmdline = entry
                 .cmd()
                 .iter()
@@ -1100,13 +1044,13 @@ fn api_key_of(raw: &str) -> Option<String> {
 /// 解析转发命令应携带的客户端密钥（每次现读）。
 ///
 /// 优先级必须与内核真源一致：**GUI 显式配置 > 继承环境变量 > 无鉴权**。
-/// 内核的 `api_key` 取自 `_env_compat("KEY")`（即 `WORKBUDDY2API_KEY`，回退
+/// 内核的 `api_key` 取自 `env_compat_sidecar("KEY")`（即 `WORKBUDDY2API_KEY`，回退
 /// `CODEBUDDY2OPENAI_KEY`），而 `proxy_start` 仅在 GUI 密钥非空时才注入该环境变量、
 /// 否则**不清除**父进程的 —— 所以「GUI 里没填密钥、但父进程设了环境变量」时内核
 /// 会启用鉴权。只读 GUI 配置会让转发命令在该路径下 401（与本次修复的缺陷同源）。
 ///
-/// ⚠️ 环境变量旧名以 Python 侧 `_env_compat` 为准（`CODEBUDDY2OPENAI_KEY`，
-/// 由 tests/test_env_compat.py 锁定）。shared.rs 的 `env_compat` 用的是 Go 时代
+/// ⚠️ 环境变量旧名以边车内核 `env_compat_sidecar` 为准（`CODEBUDDY2OPENAI_KEY`，
+/// `crates/wb2a-types/src/fs_util.rs`）。shared.rs 的 `env_compat` 用的是 Go 时代
 /// 遗留的 `C2O_` 前缀，与内核不一致，此处不采用（避免又一处静默偏差）。
 fn resolve_api_key(gui_key: &str, env_key: Option<String>) -> Option<String> {
     api_key_of(gui_key).or_else(|| env_key.and_then(|v| api_key_of(&v)))
@@ -1488,15 +1432,15 @@ pub async fn proxy_test_chat(
 }
 
 // ---------------------------------------------------------------------------
-// 用量统计（usage_summary）：聚合 converter 每请求写出的 JSONL 用量文件
+// 用量统计（usage_summary）：聚合边车内核每请求写出的 JSONL 用量文件
 // ---------------------------------------------------------------------------
 
-/// 用量统计文件路径：%LOCALAPPDATA%\workbuddy2api\usage\usage.jsonl（proxy_start 传给 converter）
+/// 用量统计文件路径：%LOCALAPPDATA%\workbuddy2api\usage\usage.jsonl（proxy_start 传给边车）
 fn usage_log_path() -> PathBuf {
     local_app_dir().join("usage").join("usage.jsonl")
 }
 
-/// 单行用量记录（与 converter.py `_record_usage` 的 JSONL 字段一一对应）
+/// 单行用量记录（与 `wb2a-kernel::storage::record_usage` 的 JSONL 字段一一对应）
 #[derive(Deserialize, Debug, Default, Clone)]
 struct UsageRecord {
     ts: i64,
@@ -1649,7 +1593,7 @@ fn group_usage_by_model(records: &[UsageRecord]) -> Vec<serde_json::Value> {
 /// 分析基于**过滤后全集**（不受分页影响），使前端筛选与分组口径一致。
 fn query_usage_events(records: &[UsageRecord], q: &UsageQuery) -> serde_json::Value {
     let mut filtered: Vec<&UsageRecord> = filter_usage_records(records, q);
-    filtered.sort_by(|a, b| b.ts.cmp(&a.ts)); // 最新在前
+    filtered.sort_by_key(|a| std::cmp::Reverse(a.ts)); // 最新在前
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).max(1); // 默认 50/页（对齐 EasyCLIProxyAPI）
     let (items, total, total_pages) = paginate_usage_refs(&filtered, page, page_size);
@@ -1738,13 +1682,9 @@ fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: 
         t_in += i;
         t_out += o;
         lat_sum += r.latency_ms;
-        if r.ok
-            && r.ttft_ms.is_some()
-            && r.latency_ms > r.ttft_ms.unwrap()
-            && r.output_tokens.is_some()
-        {
+        if let Some(ttft) = r.ttft_ms.filter(|&t| r.ok && r.latency_ms > t && r.output_tokens.is_some()) {
             tps_out_sum += o;
-            tps_dur_sum += r.latency_ms - r.ttft_ms.unwrap();
+            tps_dur_sum += r.latency_ms - ttft;
             tps_samples += 1;
         }
         if r.ts >= local_midnight_ms {
@@ -1841,7 +1781,7 @@ pub fn usage_events(
 // ---------------------------------------------------------------------------
 
 /// 快照文件路径：%LOCALAPPDATA%\workbuddy2api\usage\snapshots.jsonl
-///（proxy_start 以 --snapshots-log 传给 converter，与用量文件同目录）
+///（proxy_start 以 --snapshots-log 传给边车，与用量文件同目录）
 fn snapshots_log_path() -> PathBuf {
     local_app_dir().join("usage").join("snapshots.jsonl")
 }
@@ -2016,7 +1956,7 @@ mod test_chat_probe_tests {
     #[test]
     fn api_key_resolution_matches_documented_precedence() {
         // 密钥优先级（AGENTS.md 明示且有既有测试锁定）：GUI 显式配置 > 继承环境变量 > 无鉴权。
-        // 内核真源是 WORKBUDDY2API_KEY（`--api-key` 的默认值取自 _env_compat("KEY")），
+        // 内核真源是 WORKBUDDY2API_KEY（`--api-key` 缺省时读取 env_compat_sidecar("KEY")），
         // 且 GUI 在密钥为空时**不清除**父进程环境变量 → 「GUI 里没填密钥却要求鉴权」是既有语义。
         // 若只读 GUI 配置，这条路径下转发命令仍会 401 —— 与已修复的同类缺陷同源。
         // GUI 配置胜出（即便环境也设了）
@@ -2397,13 +2337,51 @@ mod usage_tests {
         assert!(res.is_ok());
     }
 
+    fn spawn_test_sleep_child(seconds: u32, hide_window: bool) -> std::process::Child {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if hide_window {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn().expect("failed to spawn test sleep process")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = hide_window;
+            Command::new("sleep")
+                .arg(seconds.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn test sleep process")
+        }
+    }
+
+    fn spawn_test_exit_child() -> std::process::Child {
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = Command::new("true");
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn test exit process")
+    }
+
     #[test]
     fn test_kill_process_tree_by_pid_real_process() {
         // 启动一个休眠 10 秒的独立子进程
-        let mut child = Command::new("python")
-            .args(["-c", "import time; time.sleep(10)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let mut child = spawn_test_sleep_child(10, false);
         let pid = child.id();
         assert!(pid > 0);
 
@@ -2431,7 +2409,7 @@ mod usage_tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn test_stop_for_exit_reaps_already_exited_child() {
-        let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let mut child = spawn_test_exit_child();
         assert!(wait_timeout(
             &mut child,
             std::time::Duration::from_millis(3000)
@@ -2450,13 +2428,7 @@ mod usage_tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn test_stop_for_exit_kills_running_child_without_blocking() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let child = Command::new("python")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-c", "import time; time.sleep(30)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let child = spawn_test_sleep_child(30, true);
         let pid = child.id();
         let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
             child,
@@ -2492,10 +2464,7 @@ mod usage_tests {
     #[test]
     fn test_wait_timeout_does_not_block_forever() {
         // 验证即使子进程未退出，wait_timeout 也会在限定时间内返回 false，绝不无限挂起
-        let mut child = Command::new("python")
-            .args(["-c", "import time; time.sleep(5)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let mut child = spawn_test_sleep_child(5, false);
 
         let start = std::time::Instant::now();
         let exited = wait_timeout(&mut child, std::time::Duration::from_millis(60));
@@ -2513,10 +2482,7 @@ mod usage_tests {
     fn test_proxy_stop_lifecycle_state_consistency() {
         // 验证 Child/PID 状态自洽：
         // 1. 已提前退出的进程能被检测到退出并安全 take 释放句柄
-        let mut child = Command::new("python")
-            .args(["-c", "import sys; sys.exit(0)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let mut child = spawn_test_exit_child();
         let _ = child.wait(); // 确保已经退出
 
         let handle = ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
@@ -2540,10 +2506,7 @@ mod usage_tests {
 
     #[test]
     fn test_active_child_port_or_reap_returns_actual_port_and_reaps_exited() {
-        let child = Command::new("python")
-            .args(["-c", "import time; time.sleep(10)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let child = spawn_test_sleep_child(10, false);
         let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
             child,
             port: 8787,
@@ -2595,10 +2558,7 @@ mod usage_tests {
 
     #[test]
     fn test_reap_exited_child_collects_dead_entry_port_and_hint_for_orphan_scan() {
-        let mut child = Command::new("python")
-            .args(["-c", "import sys; sys.exit(0)"])
-            .spawn()
-            .expect("failed to spawn test python process");
+        let mut child = spawn_test_exit_child();
         let _ = child.wait();
 
         let handle = crate::ProxyHandle(std::sync::Mutex::new(Some(crate::ProxyChild {
@@ -2900,15 +2860,15 @@ mod orphan_climb_tests {
 
     #[test]
     fn test_climb_real_world_chain_4344_9180_9284_dead() {
-        // 4344(converter.py) -> 9180(converter.py) -> 9284(dead)
-        // 预期返回孤儿根 9180（9180 是 converter 且父已死）
+        // 4344(workbuddy2api-core) -> 9180(workbuddy2api-core) -> 9284(dead)
+        // 预期返回孤儿根 9180（9180 是边车内核且父已死）
         let mut map = HashMap::new();
         map.insert(4344, ProcessLookup::Alive {
-            cmdline: "python.exe converter.py --usage-log".into(),
+            cmdline: "C:\\app\\workbuddy2api-core.exe --usage-log".into(),
             parent_pid: Some(9180),
         });
         map.insert(9180, ProcessLookup::Alive {
-            cmdline: "python.exe converter.py --desensitize".into(),
+            cmdline: "C:\\app\\workbuddy2api-core.exe --desensitize".into(),
             parent_pid: Some(9284),
         });
         map.insert(9284, ProcessLookup::NotFound);
@@ -2921,15 +2881,15 @@ mod orphan_climb_tests {
 
     #[test]
     fn test_climb_chain_with_alive_gui_is_not_orphan() {
-        // 4344(converter) -> 9180(converter) -> 9284(活 GUI workbuddy2api.exe)
+        // 4344(workbuddy2api-core) -> 9180(workbuddy2api-core) -> 9284(活 GUI workbuddy2api.exe)
         // 链路顶端有活着的 GUI 管理，不是孤儿，不杀
         let mut map = HashMap::new();
         map.insert(4344, ProcessLookup::Alive {
-            cmdline: "python.exe converter.py".into(),
+            cmdline: "C:\\app\\workbuddy2api-core.exe".into(),
             parent_pid: Some(9180),
         });
         map.insert(9180, ProcessLookup::Alive {
-            cmdline: "python.exe converter.py".into(),
+            cmdline: "C:\\app\\workbuddy2api-core.exe".into(),
             parent_pid: Some(9284),
         });
         map.insert(9284, ProcessLookup::Alive {
@@ -2960,7 +2920,7 @@ mod orphan_climb_tests {
         let res = climb_to_orphan_root_with(4344, |pid| {
             if pid == 4344 {
                 ProcessLookup::Alive {
-                    cmdline: "python.exe converter.py".into(),
+                    cmdline: "C:\\app\\workbuddy2api-core.exe".into(),
                     parent_pid: Some(9180),
                 }
             } else {
@@ -2974,7 +2934,7 @@ mod orphan_climb_tests {
 
     #[test]
     fn test_climb_returns_none_for_non_converter_process() {
-        // 8787 端口被 nginx.exe 占用：不是 converter.py，直接放行不杀
+        // 8787 端口被 nginx.exe 占用：不是反代内核，直接放行不杀
         let res = climb_to_orphan_root_with(5000, |_| {
             ProcessLookup::Alive {
                 cmdline: "nginx.exe -g daemon off;".into(),
@@ -2993,11 +2953,11 @@ mod orphan_climb_tests {
 
     #[test]
     fn test_climb_single_level_orphan() {
-        // 9180(converter) -> 9284(dead)
+        // 9180(workbuddy2api-core) -> 9284(dead)
         let res = climb_to_orphan_root_with(9180, |pid| {
             if pid == 9180 {
                 ProcessLookup::Alive {
-                    cmdline: "python.exe converter.py".into(),
+                    cmdline: "C:\\app\\workbuddy2api-core.exe".into(),
                     parent_pid: Some(9284),
                 }
             } else {
@@ -3013,12 +2973,12 @@ mod orphan_climb_tests {
         let res = climb_to_orphan_root_with(100, |pid| {
             if pid == 100 {
                 ProcessLookup::Alive {
-                    cmdline: "converter.py".into(),
+                    cmdline: "workbuddy2api-core".into(),
                     parent_pid: Some(200),
                 }
             } else {
                 ProcessLookup::Alive {
-                    cmdline: "converter.py".into(),
+                    cmdline: "workbuddy2api-core".into(),
                     parent_pid: Some(100),
                 }
             }
@@ -3028,13 +2988,13 @@ mod orphan_climb_tests {
 }
 
 #[cfg(test)]
-mod python_resolver_tests {
+mod sidecar_resolver_tests {
     use super::*;
 
     /// 建一个本用例独占的临时目录（不碰真实用户目录，避免并行用例互相踩）。
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let unique = format!(
-            "wb2a_py_{}_{}_{}",
+            "wb2a_sidecar_{}_{}_{}",
             tag,
             std::process::id(),
             std::time::SystemTime::now()
@@ -3049,117 +3009,76 @@ mod python_resolver_tests {
 
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"fake-python").unwrap();
+        std::fs::write(path, b"fake-sidecar").unwrap();
     }
 
     #[test]
-    fn test_resolve_python_prefers_local_venv() {
-        let temp = unique_temp_dir("venv");
-        let venv_py = venv_python(&temp);
-        touch(&venv_py);
+    fn pick_sidecar_binary_follows_exe_dir_then_resource_then_repo_binaries() {
+        let root = unique_temp_dir("sidecar_pick");
+        let exe_dir = root.join("app").join("bin");
+        let exe_path = exe_dir.join("workbuddy2api.exe");
+        let res_dir = root.join("res");
+        let (plain_name, triple_name) = sidecar_binary_names();
 
-        let resolved = resolve_python_interpreter(Some(&temp));
-        assert_eq!(resolved, venv_py);
-
-        let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    /// 契约第 2→3 步：同一目录里 .venv 与内置运行时都在时，.venv（开发路径）胜出。
-    #[test]
-    fn venv_beats_bundled_runtime_in_the_same_dir() {
-        let temp = unique_temp_dir("venv_vs_runtime");
-        let venv_py = venv_python(&temp);
-        let runtime_py = bundled_runtime_python(&temp);
-        touch(&venv_py);
-        touch(&runtime_py);
-
-        let resolved = pick_python_interpreter(&[temp.clone()], None);
-        assert_eq!(resolved, venv_py, ".venv 是开发路径，必须优先于内置运行时");
-
-        let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    /// 契约第 3 步：没有 .venv 时，脚本目录下的 runtime/python.exe 就是安装包该用的解释器。
-    #[test]
-    fn bundled_runtime_is_used_when_no_venv_exists() {
-        let temp = unique_temp_dir("runtime_only");
-        let runtime_py = bundled_runtime_python(&temp);
-        touch(&runtime_py);
-
-        let resolved = pick_python_interpreter(&[temp.clone()], None);
-        assert_eq!(resolved, runtime_py);
-
-        let _ = std::fs::remove_dir_all(&temp);
-    }
-
-    /// 源码构建会把 runtime/ 拷进 target/release/：仓库根 .venv 仍必须胜出，
-    /// 否则「测试用的依赖」和「内核实际用的依赖」会分家（见 resolve 的文档注释）。
-    #[test]
-    fn repo_venv_beats_runtime_copied_into_build_output() {
-        let repo = unique_temp_dir("repo");
-        let build_dir = repo.join("src-tauri").join("target").join("release");
-        std::fs::create_dir_all(&build_dir).unwrap();
-
-        let venv_py = venv_python(&repo);
-        let runtime_py = bundled_runtime_python(&build_dir);
-        touch(&venv_py);
-        touch(&runtime_py);
-
-        // 候选目录顺序 = 脚本目录（build_dir）→ exe 祖先（repo 等）
-        let resolved = pick_python_interpreter(&[build_dir.clone(), repo.clone()], None);
+        // 3. Fallback to ancestor src-tauri/binaries/<triple>
+        let repo_bin = root
+            .join("app")
+            .join("src-tauri")
+            .join("binaries")
+            .join(triple_name);
+        touch(&repo_bin);
         assert_eq!(
-            resolved, venv_py,
-            "仓库根 .venv 必须优先于 target/release/runtime：源码构建不该悄悄改用内置运行时"
+            pick_sidecar_binary(Some(&exe_path), Some(&res_dir), None),
+            Some(repo_bin.clone())
         );
 
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    /// 契约第 3→4 步：内置运行时优先于 %USERPROFILE% 下 WorkBuddy 官方 Python。
-    #[test]
-    fn bundled_runtime_beats_user_home_official_python() {
-        let temp = unique_temp_dir("runtime_vs_home");
-        let home = unique_temp_dir("home");
-        let runtime_py = bundled_runtime_python(&temp);
-        let official = official_runtime_python(&home);
-        touch(&runtime_py);
-        touch(&official);
-
-        let resolved = pick_python_interpreter(&[temp.clone()], Some(&home));
+        // 2. resource_dir overrides ancestor fallback
+        let res_bin = res_dir.join(plain_name);
+        touch(&res_bin);
         assert_eq!(
-            resolved, runtime_py,
-            "安装包自带的运行时必须优先于官方客户端目录里的 Python"
+            pick_sidecar_binary(Some(&exe_path), Some(&res_dir), None),
+            Some(res_bin.clone())
         );
 
-        let _ = std::fs::remove_dir_all(&temp);
-        let _ = std::fs::remove_dir_all(&home);
+        // 1. exe sibling overrides everything
+        let exe_bin = exe_dir.join(plain_name);
+        touch(&exe_bin);
+        assert_eq!(
+            pick_sidecar_binary(Some(&exe_path), Some(&res_dir), None),
+            Some(exe_bin)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 契约第 4 步：本地什么都没有时回退到 %USERPROFILE% 官方 Python。
     #[test]
-    fn user_home_official_python_is_used_when_nothing_local_exists() {
-        let temp = unique_temp_dir("empty_dirs");
-        let home = unique_temp_dir("home_only");
-        let official = official_runtime_python(&home);
-        touch(&official);
+    fn orphan_climber_tracks_rust_sidecar_and_ignores_gui_exe() {
+        use super::orphan_killer::{climb_to_orphan_root_with, ProcessLookup};
+        use std::collections::HashMap;
 
-        let resolved = pick_python_interpreter(&[temp.clone()], Some(&home));
-        assert_eq!(resolved, official);
+        assert!(!is_proxy_kernel_cmdline("C:\\app\\workbuddy2api.exe --port 8787"));
+        assert!(is_proxy_kernel_cmdline("C:\\app\\workbuddy2api-core.exe --port 8787"));
 
-        let _ = std::fs::remove_dir_all(&temp);
-        let _ = std::fs::remove_dir_all(&home);
-    }
+        let mut table = HashMap::new();
+        table.insert(
+            7001,
+            ProcessLookup::Alive {
+                cmdline: "C:\\app\\workbuddy2api-core.exe --port 8787".into(),
+                parent_pid: Some(7000),
+            },
+        );
+        table.insert(
+            7000,
+            ProcessLookup::Alive {
+                cmdline: "C:\\app\\workbuddy2api.exe".into(),
+                parent_pid: Some(1),
+            },
+        );
+        let lookup = |pid: u32| table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound);
+        assert_eq!(climb_to_orphan_root_with(7001, lookup).unwrap(), None);
 
-    /// 契约第 5 步：全都找不到时返回裸 `python`（PATH 兜底）。
-    #[test]
-    fn bare_python_is_the_last_resort() {
-        let temp = unique_temp_dir("nothing");
-        let home = unique_temp_dir("empty_home");
-
-        let resolved = pick_python_interpreter(&[temp.clone()], Some(&home));
-        assert_eq!(resolved, PathBuf::from("python"));
-
-        let _ = std::fs::remove_dir_all(&temp);
-        let _ = std::fs::remove_dir_all(&home);
+        table.insert(7000, ProcessLookup::NotFound);
+        let lookup = |pid: u32| table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound);
+        assert_eq!(climb_to_orphan_root_with(7001, lookup).unwrap(), Some(7001));
     }
 }

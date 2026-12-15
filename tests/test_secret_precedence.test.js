@@ -23,7 +23,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
 const AGENTS = JS('AGENTS.md');
-const CONVERTER = JS('converter.py');
+const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
 
 test('AGENTS.md 必须写明密钥三档优先级（GUI > 环境变量 > 无）', () => {
   const i = AGENTS.indexOf('密钥注入方式');
@@ -48,21 +48,17 @@ test('AGENTS.md 须声明「父进程已设环境变量时 GUI 留空仍会鉴�
   );
 });
 
-test('内核仍以 _env_compat("KEY") 为 --api-key 默认值（继承行为的实现基础）', () => {
-  const seg = CONVERTER.match(/"--api-key"[\s\S]{0,200}/)?.[0] || '';
+test('内核仍以 env_compat_sidecar("KEY") 作为 api_key 环境变量来源', () => {
   assert.ok(
-    seg.includes('_env_compat("KEY"'),
-    '内核 --api-key 默认值必须取自 _env_compat("KEY")，否则环境变量链路失效'
+    SIDECAR_MAIN.includes('env_compat_sidecar("KEY")'),
+    '内核 api_key 必须回退读取 env_compat_sidecar("KEY")，否则环境变量链路失效'
   );
 });
 
-test('CLI 显式 --api-key 必须覆盖环境变量（优先级由 argparse 语义保证）', () => {
-  // argparse 的 default 仅在 CLI 未显式给值时生效——这是优先级「GUI > 环境」的
-  // 实现基础。此处锁定 default 形态为 _env_compat 调用（而非硬编码空串），
-  // 若日后被改成 default="" 则环境变量链路整体失效，测试转红。
-  const seg = CONVERTER.match(/"--api-key"[\s\S]{0,200}/)?.[0] || '';
+test('CLI 显式参数优先于环境变量（args.api_key.or_else 语义保证）', () => {
   assert.ok(
-    /default\s*=\s*_env_compat\("KEY"/.test(seg),
-    '--api-key 必须以 _env_compat("KEY") 作为 default，显式传参时自动覆盖之'
+    SIDECAR_MAIN.includes('api_key: Option<String>') &&
+      /args\s*\.api_key\s*\.or_else\(\|\|\s*env_compat_sidecar\("KEY"\)\)/.test(SIDECAR_MAIN),
+    '必须先检查 args.api_key，None 时才回退 env_compat_sidecar("KEY")，保证显式配置覆盖环境变量'
   );
 });

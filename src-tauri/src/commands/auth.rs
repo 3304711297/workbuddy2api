@@ -224,12 +224,22 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
             .get("auth")
             .map(|auth| auth_token_expiry(auth, now_ms))
             .unwrap_or((0, true));
-        let token_invalid_reason = val
+        let mut token_invalid_reason = val
             .pointer("/auth/invalidReason")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if token_invalid_reason.is_none()
+            && val
+                .pointer("/auth/accessToken")
+                .is_some_and(wb2a_atrest::is_envelope)
+        {
+            token_invalid_reason = Some(
+                "检测到 $wbEncrypted 加密凭据但无法解密，请确认 WorkBuddy 客户端已安装或设置 WORKBUDDY_AT_REST_KEY"
+                    .to_string(),
+            );
+        }
         let is_active = uid == &st.active_uid;
 
         list.push(AccountItem {
@@ -246,7 +256,7 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
     }
 
     // 活跃账号排在最前面
-    list.sort_by(|a, b| b.is_active.cmp(&a.is_active));
+    list.sort_by_key(|a| std::cmp::Reverse(a.is_active));
     Ok(list)
 }
 
@@ -347,10 +357,12 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
         let _guard = super::shared::lock_accounts();
         let st = load_accounts_state();
         let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
-        let session = st
+        let mut session = st
             .accounts
             .get(&target_uid)
+            .cloned()
             .ok_or_else(|| format!("未找到指定账号: {target_uid}"))?;
+        super::shared::ensure_session_decrypted(&mut session)?;
         let auth = session.get("auth").ok_or("缺少 auth 节点")?;
         let refresh_token = auth
             .get("refreshToken")

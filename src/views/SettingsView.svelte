@@ -499,7 +499,7 @@
       <div class="form-row">
         <label for="chk-debug-console" class="form-info">
           <div class="form-label">启动时弹出外部控制台窗口</div>
-          <div class="form-hint">仅用于 Windows 下排查 Python 内核启动阶段问题</div>
+          <div class="form-hint">仅用于 Windows 下排查边车内核启动阶段问题</div>
         </label>
         <label class="switch">
           <input

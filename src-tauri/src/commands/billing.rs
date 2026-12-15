@@ -251,7 +251,7 @@ pub fn save_model_settings(settings: &HashMap<String, serde_json::Value>) -> Res
 // 模型可用性：预标记（GPT_FALLBACK_MAP 键 = 需海外套餐）+ 运行时学习证据
 // ---------------------------------------------------------------------------
 
-/// GPT_FALLBACK_MAP 键（与 converter.py 同步维护）：需海外套餐授权的 GPT 模型。
+/// GPT_FALLBACK_MAP 键（与 wb2a-types::GPT_FALLBACK_MAP 同步维护）：需海外套餐授权的 GPT 模型。
 const GPT_PREMARKED: &[&str] = &[
     "gpt-6-astra",
     "gpt-5.6-sol",
@@ -364,14 +364,14 @@ pub fn parse_model_tags_and_badges(raw_tags: Option<&Vec<serde_json::Value>>, so
                             }
                         }
                     }
-                } else if ts_trimmed == "CodeBuddy" || ts_trimmed == "WorkBuddy" || ts_trimmed == "双端" {
-                    if ts_trimmed != source_tag && !tags.contains(&ts_trimmed.to_string()) {
-                        tags.push(ts_trimmed.to_string());
-                    }
-                } else if ts.to_lowercase() != "craft" && ts_trimmed.to_lowercase() != "craft" {
-                    if !tags.contains(&ts_trimmed.to_string()) && ts_trimmed != source_tag {
-                        tags.push(ts_trimmed.to_string());
-                    }
+                } else if (ts_trimmed == "CodeBuddy"
+                    || ts_trimmed == "WorkBuddy"
+                    || ts_trimmed == "双端"
+                    || (ts.to_lowercase() != "craft" && ts_trimmed.to_lowercase() != "craft"))
+                    && ts_trimmed != source_tag
+                    && !tags.contains(&ts_trimmed.to_string())
+                {
+                    tags.push(ts_trimmed.to_string());
                 }
             }
         }
@@ -386,7 +386,12 @@ pub fn parse_model_tags_and_badges(raw_tags: Option<&Vec<serde_json::Value>>, so
 #[tauri::command]
 pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
     let st = load_accounts_state();
-    let session = st.accounts.get(&st.active_uid).ok_or_else(|| "当前未登录任何账号".to_string())?;
+    let mut session = st
+        .accounts
+        .get(&st.active_uid)
+        .cloned()
+        .ok_or_else(|| "当前未登录任何账号".to_string())?;
+    super::shared::ensure_session_decrypted(&mut session)?;
     let auth = session.get("auth").ok_or("auth 数据不存在")?;
     let account = session.get("account").ok_or("account 数据不存在")?;
     let token = auth.get("accessToken").and_then(|v| v.as_str()).ok_or("缺少 accessToken")?;
@@ -497,7 +502,7 @@ pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
         //   max_input_tokens           = 客户端默认窗口（contextWindow.defaultLength 优先）
         //   upstream_max_input_tokens  = 上游硬上限（maxInputTokens / maxAllowedSize）
         // 旧实现只读后者当默认窗口上报，导致 12 个模型把默认 300000 谎报成 1000000。
-        let (max_input, upstream_max_input) = resolve_context_windows(&m);
+        let (max_input, upstream_max_input) = resolve_context_windows(m);
         let max_output = m.get("maxOutputTokens").and_then(|v| v.as_i64()).unwrap_or(32000);
 
         let reasoning_obj = m.get("reasoning");
@@ -633,7 +638,12 @@ fn parse_usage_query_response(status: u16, raw_text: &str) -> Result<serde_json:
 pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
     let st = load_accounts_state();
     let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
-    let session = st.accounts.get(&target_uid).ok_or_else(|| "当前未登录任何账号".to_string())?;
+    let mut session = st
+        .accounts
+        .get(&target_uid)
+        .cloned()
+        .ok_or_else(|| "当前未登录任何账号".to_string())?;
+    super::shared::ensure_session_decrypted(&mut session)?;
 
     let auth = session.get("auth").ok_or("auth 数据不存在")?;
     let account = session.get("account").ok_or("account 数据不存在")?;
@@ -962,5 +972,10 @@ mod reasoning_matrix_tests {
         .unwrap_err();
         assert!(err.contains("401"));
         assert!(err.contains("授权") || err.contains("登录"));
+    }
+
+    #[test]
+    fn gpt_premarked_matches_wb2a_types_registry() {
+        assert_eq!(GPT_PREMARKED, wb2a_types::GPT_PREMARKED);
     }
 }

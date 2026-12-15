@@ -62,7 +62,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: .
 
       - name: 解析并校验版本（tag 必须与 tauri.conf.json 一致）
         id: ver
@@ -91,18 +91,9 @@ jobs:
           echo "version=$CONF_VER" >> "$GITHUB_OUTPUT"
           echo "发版版本：$TAG（tauri.conf.json=$CONF_VER）"
 
-      - name: 准备内置 Python 运行时（仅 Windows）
-        # 安装包必须自带 runtime/python.exe 与内核依赖：v0.3.0 的包里只有 exe，
-        # 「无源码、无 Python」的机器装完点「启动服务」必然失败（issue #47）。
-        # 脚本钉版下载 python-build-standalone + sha256 校验 + pip 装依赖，
-        # 失败即中止 —— 绝不产出一个缺内核的安装包。
+      - name: 构建并放置 Rust 反代边车（workbuddy2api-core）
         if: runner.os == 'Windows'
-        shell: bash
-        env:
-          # Windows runner 的 bash 步骤 stdout 默认 cp1252，脚本内含中文日志，
-          # 不设 UTF-8 会在第一条打印处 UnicodeEncodeError（v0.3.1 首次发版实测）。
-          PYTHONIOENCODING: utf-8
-        run: python scripts/prepare_bundle_runtime.py
+        run: npm run build:sidecar
 
       - name: 构建安装包（NSIS，必须带 bundle）
         # 必须走 tauri CLI：裸 cargo build 会产出无前端的空壳 exe（见 AGENTS.md）

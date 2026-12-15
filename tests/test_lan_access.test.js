@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const CONVERTER = JS('converter.py');
+const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
 const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
 const LIB_RS = JS('src-tauri/src/lib.rs');
 const SETTINGS_JS = [
@@ -29,11 +29,12 @@ const SETTINGS_JS = [
 const INDEX_HTML = JS('src/views/SettingsView.svelte');
 
 test('前置事实：内核支持 --host 且非回环无密钥时拒绝启动', () => {
-  assert.ok(CONVERTER.includes('"--host"'), 'converter.py 缺少 --host 参数');
-  // 非回环 + 无 api_key + 无 unsafe_expose → sys.exit(1)
-  const seg = CONVERTER.match(/if not args\.api_key and not args\.unsafe_expose:[\s\S]{0,600}/)?.[0] || '';
+  assert.ok(/#\[arg\(long[^\n]*\)\]\s*host:\s*String/.test(SIDECAR_MAIN), 'wb2a-sidecar 缺少 --host 参数');
+  assert.ok(SIDECAR_MAIN.includes('unsafe_expose: bool'), 'wb2a-sidecar 缺少 --unsafe-expose 参数');
+  // 非回环 + 无 api_key + 无 unsafe_expose → std::process::exit(1)
+  const seg = SIDECAR_MAIN.match(/if !is_loopback_host\(&args\.host\)[\s\S]{0,600}/)?.[0] || '';
   assert.ok(
-    seg.includes('sys.exit(1)'),
+    seg.includes('api_key.is_none() && !args.unsafe_expose') && seg.includes('std::process::exit(1)'),
     '内核应在非回环且无鉴权时拒绝启动（安全拒绝），这是前端必须配合的前提'
   );
 });

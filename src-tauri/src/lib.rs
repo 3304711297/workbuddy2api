@@ -50,17 +50,12 @@ fn claim_initial_startup(state: State<'_, InitialStartupGate>) -> bool {
     state.claim()
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
     Quit,       // 关闭窗口退出程序并停止服务
+    #[default]
     HideToTray, // 关闭窗口不停用服务，隐藏至系统托盘后台运行
-}
-
-impl Default for CloseAction {
-    fn default() -> Self {
-        CloseAction::HideToTray
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1317,5 +1312,17 @@ mod window_resize_tests {
         );
         assert_eq!(res.unwrap(), "started(port 8787)");
         assert_eq!(*order.borrow(), vec!["stop", "sleep", "start"]);
+    }
+
+    #[test]
+    fn app_config_legacy_json_ignores_removed_kernel_engine_field() {
+        let legacy = r#"{"close_action":"hide_to_tray","auto_start_proxy":false,"show_debug_console":false}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.port, 8787);
+
+        let py = r#"{"close_action":"hide_to_tray","auto_start_proxy":false,"show_debug_console":false,"kernel_engine":"python"}"#;
+        let py_cfg: AppConfig = serde_json::from_str(py).unwrap();
+        assert_eq!(py_cfg.close_action, CloseAction::HideToTray);
+        assert_eq!(py_cfg.port, 8787);
     }
 }

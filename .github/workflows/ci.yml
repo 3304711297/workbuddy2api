@@ -46,6 +46,17 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Stage Rust sidecar for Tauri externalBin and pytest
+        run: node scripts/build-sidecar.mjs --dev
+
       - name: Run pytest
         run: pytest -q
 
@@ -55,21 +66,11 @@ jobs:
       - name: Run frontend unit tests
         run: npm test
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
       - name: Cargo check
-        run: cargo check --locked
-        working-directory: src-tauri
+        run: cargo check --workspace --locked
 
       - name: Cargo test
-        run: cargo test --locked
-        working-directory: src-tauri
+        run: cargo test --workspace --locked
 
   # 为什么必须有 Linux 一档（2026-09-18 补）：
   # Windows 检出是 CRLF、且 CI 机器有网络/DNS，于是下面两类缺陷在 Windows 上「全绿」：
@@ -100,6 +101,17 @@ jobs:
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Stage Rust sidecar for Linux tests
+        run: node scripts/build-sidecar.mjs --dev
 
       - name: Run pytest
         run: pytest -q

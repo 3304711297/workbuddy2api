@@ -30,34 +30,33 @@ def _make_artifact(tmp_path: Path, payload: bytes, asset_name: str = "index-ABC1
     return exe, assets
 
 
-def test_assert_payload_entries_accepts_kernel_and_runtime():
+def test_assert_payload_entries_accepts_sidecar_and_helper():
     module = _load_module()
     module.assert_payload_entries(
         [
             "workbuddy2api.exe",
-            "converter.py",
-            "runtime\\python.exe",
-            "runtime\\Lib\\site-packages\\fastapi\\__init__.py",
+            "turing_helper.cjs",
+            "workbuddy2api-core.exe",
         ]
     )
 
 
 def test_assert_payload_entries_accepts_forward_slashes():
     module = _load_module()
-    module.assert_payload_entries(["converter.py", "runtime/python.exe"])
+    module.assert_payload_entries(["turing_helper.cjs", "binaries/workbuddy2api-core.exe"])
 
 
-def test_assert_payload_entries_rejects_missing_kernel():
-    """v0.3.0 安装包的真实缺陷：exe 在、内核与运行时都不在。"""
+def test_assert_payload_entries_rejects_missing_helper():
+    """安装包缺 turing_helper.cjs 时必须失败。"""
     module = _load_module()
-    with pytest.raises(module.ArtifactError, match="converter.py"):
-        module.assert_payload_entries(["workbuddy2api.exe", "runtime\\python.exe"])
+    with pytest.raises(module.ArtifactError, match="turing_helper.cjs"):
+        module.assert_payload_entries(["workbuddy2api.exe", "workbuddy2api-core.exe"])
 
 
-def test_assert_payload_entries_rejects_missing_runtime():
+def test_assert_payload_entries_rejects_missing_sidecar():
     module = _load_module()
-    with pytest.raises(module.ArtifactError, match="runtime/python.exe"):
-        module.assert_payload_entries(["workbuddy2api.exe", "converter.py"])
+    with pytest.raises(module.ArtifactError, match="workbuddy2api-core.exe"):
+        module.assert_payload_entries(["workbuddy2api.exe", "turing_helper.cjs"])
 
 
 def test_verify_artifact_accepts_sized_binary_with_embedded_asset(tmp_path):
@@ -114,7 +113,7 @@ def test_main_uses_ascii_logs_and_exits_zero_for_good_artifact(monkeypatch, tmp_
     monkeypatch.setattr(module, "DEFAULT_EXE", exe)
     monkeypatch.setattr(module, "DEFAULT_ASSETS_DIR", assets)
     monkeypatch.setattr(module, "DEFAULT_MIN_SIZE", 128)
-    _patch_installer(module, monkeypatch, tmp_path, ["converter.py", "runtime\\python.exe"])
+    _patch_installer(module, monkeypatch, tmp_path, ["turing_helper.cjs", "workbuddy2api-core.exe"])
     monkeypatch.setattr(module, "_current_git_sha", lambda: None)
     assert module.main() == 0
     out = capsys.readouterr().out
@@ -128,7 +127,7 @@ def test_main_exits_nonzero_for_empty_shell(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(module, "DEFAULT_EXE", exe)
     monkeypatch.setattr(module, "DEFAULT_ASSETS_DIR", assets)
     monkeypatch.setattr(module, "DEFAULT_MIN_SIZE", 128)
-    _patch_installer(module, monkeypatch, tmp_path, ["converter.py", "runtime\\python.exe"])
+    _patch_installer(module, monkeypatch, tmp_path, ["turing_helper.cjs", "workbuddy2api-core.exe"])
     monkeypatch.setattr(module, "_current_git_sha", lambda: None)
     assert module.main() != 0
     err = capsys.readouterr().err
@@ -136,16 +135,16 @@ def test_main_exits_nonzero_for_empty_shell(monkeypatch, tmp_path, capsys):
     assert err.isascii(), "失败日志也必须纯 ASCII，避免 cp1252 把构建判死"
 
 
-def test_main_fails_when_kernel_or_runtime_is_missing_from_installer(monkeypatch, tmp_path, capsys):
-    """安装包里没有 converter.py / runtime 时，构建必须失败而不是静默发版。"""
+def test_main_fails_when_sidecar_or_helper_is_missing_from_installer(monkeypatch, tmp_path, capsys):
+    """安装包里没有 workbuddy2api-core.exe 或 turing_helper.cjs 时，构建必须失败而不是静默发版。"""
     module = _load_module()
     exe, assets = _make_artifact(tmp_path, b"x" * 256 + b"index-ABC123.js")
     monkeypatch.setattr(module, "DEFAULT_EXE", exe)
     monkeypatch.setattr(module, "DEFAULT_ASSETS_DIR", assets)
     monkeypatch.setattr(module, "DEFAULT_MIN_SIZE", 128)
-    _patch_installer(module, monkeypatch, tmp_path, ["workbuddy2api.exe", "converter.py"])
+    _patch_installer(module, monkeypatch, tmp_path, ["workbuddy2api.exe", "turing_helper.cjs"])
     monkeypatch.setattr(module, "_current_git_sha", lambda: None)
     assert module.main() != 0
     err = capsys.readouterr().err
-    assert "runtime/python.exe" in err
+    assert "workbuddy2api-core.exe" in err
     assert err.isascii()

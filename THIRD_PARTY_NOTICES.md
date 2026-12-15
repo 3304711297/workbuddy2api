@@ -77,21 +77,16 @@
 
 ---
 
-## 6. 随安装包分发的运行时与依赖（issue #47）
+## 6. 随安装包分发的边车二进制与辅助脚本
 
-NSIS 安装包内置 Python 运行时与内核依赖，使「没有源码、没有装 Python」的机器装完即可启动服务。
-运行时由 `scripts/prepare_bundle_runtime.py` 钉版拉取（tag 与 sha256 写死在脚本里），
-各组件的许可证原文随运行时一起分发，不改变本仓库的 MIT 许可：
+自 **M5 架构清理** 起，桌面端反代内核已由 Python（`converter.py` + `src-tauri/runtime/` 内置 CPython / FastAPI / Uvicorn / httpx）全面迁移为 **Safe Rust 独立边车二进制**（`workbuddy2api-core`）。NSIS 安装包仅随附：
 
-| 组件 | 版本 | 许可证 | 许可原文位置 |
+| 组件 | 说明 | 许可证 | 位置 |
 |---|---|---|---|
-| CPython（`astral-sh/python-build-standalone`，tag `20261110`，`x86_64-pc-windows-msvc-install_only_stripped`） | 3.12.16 | PSF-2.0 | `src-tauri/runtime/LICENSE.txt` |
-| fastapi | 0.142.4 | MIT | `src-tauri/runtime/Lib/site-packages/fastapi-*.dist-info/` |
-| starlette | 1.7.0 | BSD-3-Clause | 同上（`starlette-*.dist-info/`） |
-| uvicorn[standard]（含 httptools / watchfiles / websockets / python-dotenv / PyYAML / click 等 extras） | 0.54.0 | BSD-3-Clause / MIT / Apache-2.0 等 | 同上（各 `*.dist-info/`） |
-| httpx（含 httpcore / certifi / idna / anyio / h11 / sniffio） | 0.28.1 | BSD-3-Clause | 同上（各 `*.dist-info/`） |
+| `workbuddy2api-core` | Safe Rust 反代内核边车（`crates/wb2a-sidecar` 静态编译产物，依赖 `axum` / `tokio` / `reqwest` / `rustls` / `aes-gcm` 等纯 Rust crate，清单见根目录 `Cargo.lock`） | MIT / Apache-2.0（各依赖见 `Cargo.lock`） | `src-tauri/tauri.conf.json` `bundle.externalBin` |
+| `turing_helper.cjs` | 仅在调用本地 Turing Shield SDK 生成 `X-Device-Token` 时使用 | MIT（本仓库代码） | 安装资源根（`bundle.resources`） |
 
-> 这些文件位于 `src-tauri/runtime/`（被 `.gitignore` 排除、不入库），只在构建安装包时存在。
+> 安装包**不再包含任何 Python 运行时或 `.py` 内核文件**（历史 Python 运行时依赖说明自本节移除，完整 Rust 依赖谱系由 `Cargo.lock` 锁定）。
 
 ---
 

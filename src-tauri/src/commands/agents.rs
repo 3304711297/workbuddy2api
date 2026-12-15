@@ -165,8 +165,8 @@ fn is_our_proxy_url(raw: &str, our_port: Option<u16>) -> bool {
         return false;
     }
     // 路径需含 /v1（OpenAI 兼容端点惯例），排除同端口上的其它服务。
-    rest.splitn(2, '/')
-        .nth(1)
+    rest.split_once('/')
+        .map(|x| x.1)
         .is_some_and(|p| p.split('/').any(|seg| seg == "v1"))
 }
 

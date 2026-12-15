@@ -1,0 +1,18 @@
+[package]
+name = "wb2a-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+wb2a-types = { path = "../wb2a-types" }
+
+[dev-dependencies]
+proptest.workspace = true

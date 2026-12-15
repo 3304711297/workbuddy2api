@@ -14,7 +14,7 @@
 #     模型名 model     : glm-5.2 （或 kimi-k2.7 / deepseek-v4-pro / auto）
 #
 # 前提：转换器已在本地运行（见 README.md）
-#   python3 converter.py --port 8787
+#   workbuddy2api-core --port 8787  （或直接在桌面端点击「启动服务」）
 #
 # ⚠️ 本文件只是「示例」。若你的客户端需要合并配置，请【手动】把下面两段
 #    复制/合并进你自己的配置文件。本脚本绝不自动改写任何已有配置。

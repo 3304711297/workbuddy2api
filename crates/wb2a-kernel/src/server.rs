@@ -1,0 +1,750 @@
+//! Axum HTTP router and `/v1/chat/completions`, `/v1/messages`, `/v1/responses` protocol handlers.
+
+use crate::auth::CredentialManager;
+use crate::middleware::{
+    auth_error_response, body_limit_413_response, check_auth, local_host_only_middleware,
+    origin_guard_middleware, parse_allowed_origins, request_body_limit_middleware,
+    restriction_hold_middleware,
+};
+use crate::models::ModelRegistry;
+use crate::pacer::RequestPacer;
+use crate::rotator::{all_cooldown_response_parts, AccountRotator, RotatorError, SelectOutcome};
+use crate::routes_api::{
+    api_checkin_claim, api_checkin_status, api_desensitize_check, api_rate_limit, api_snapshots,
+    api_usage_summary, health, list_models,
+};
+use crate::storage::{now_epoch_secs_f64, truncate_text, LogLevel, SnapshotContext, StorageService};
+use crate::stream_sink::StreamTransform;
+use crate::upstream_collect::{execute_collected_completion, CollectedOutcome};
+use crate::upstream_prep::{
+    prepare_outbound_body, short_rid, KernelUpstreamConfig, ProtocolKind,
+};
+use crate::upstream_retry::UpstreamContext;
+use crate::upstream_safe::spawn_safe_stream_upstream;
+use crate::upstream_stream::{spawn_stream_upstream, StreamStart};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use wb2a_protocol::anthropic::req::translate_anthropic_request;
+use wb2a_protocol::anthropic::resp::translate_openai_response_to_anthropic;
+use wb2a_protocol::chat::resolve_chat_output_limit;
+use wb2a_protocol::error::ProtocolError;
+use wb2a_protocol::responses::projection::project_responses_chat_body;
+use wb2a_protocol::responses::req::{responses_request_to_chat_with_store, ResponseHistoryStore};
+use wb2a_protocol::responses::resp::chat_response_to_responses;
+
+#[derive(Clone, Debug)]
+pub struct KernelConfig {
+    pub host: String,
+    pub port: u16,
+    pub api_key: Option<String>,
+    pub model_list_mode: String,
+    pub max_body_mb: f64,
+    pub max_body_bytes: usize,
+    pub rotate_mode: String,
+    pub rotate_count: usize,
+    pub allowed_origins_raw: String,
+    pub upstream_override: Option<String>,
+    pub ua_override: Option<String>,
+    pub upstream: KernelUpstreamConfig,
+}
+
+impl Default for KernelConfig {
+    fn default() -> Self {
+        let mb = 16.0;
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 8787,
+            api_key: None,
+            model_list_mode: "all".to_owned(),
+            max_body_mb: mb,
+            max_body_bytes: (mb * 1024.0 * 1024.0) as usize,
+            rotate_mode: "off".to_owned(),
+            rotate_count: 1,
+            allowed_origins_raw: String::new(),
+            upstream_override: None,
+            ua_override: None,
+            upstream: KernelUpstreamConfig::default(),
+        }
+    }
+}
+
+pub struct AppState {
+    pub config: KernelConfig,
+    pub storage: Arc<StorageService>,
+    pub cred: Arc<CredentialManager>,
+    pub rotator: Arc<AccountRotator>,
+    pub models: Arc<ModelRegistry>,
+    pub pacer: Arc<RequestPacer>,
+    pub ctx: Arc<UpstreamContext>,
+    pub history_store: Arc<ResponseHistoryStore>,
+    pub allowed_origins: HashSet<String>,
+}
+
+impl AppState {
+    pub fn new(
+        config: KernelConfig,
+        http: reqwest::Client,
+        storage: Arc<StorageService>,
+        cred: Arc<CredentialManager>,
+        rotator: Arc<AccountRotator>,
+        models: Arc<ModelRegistry>,
+        pacer: Arc<RequestPacer>,
+    ) -> Arc<Self> {
+        let mut upstream_cfg = config.upstream.clone();
+        if config.upstream_override.is_some() {
+            upstream_cfg.upstream_override = config.upstream_override.clone();
+        }
+        if config.ua_override.is_some() {
+            upstream_cfg.ua_override = config.ua_override.clone();
+        }
+        let ctx = Arc::new(UpstreamContext {
+            http,
+            storage: Arc::clone(&storage),
+            cred: Arc::clone(&cred),
+            rotator: Arc::clone(&rotator),
+            pacer: Arc::clone(&pacer),
+            cfg: upstream_cfg,
+        });
+        let allowed_origins = parse_allowed_origins(&config.allowed_origins_raw);
+        Arc::new(Self {
+            config,
+            storage,
+            cred,
+            rotator,
+            models,
+            pacer,
+            ctx,
+            history_store: Arc::new(ResponseHistoryStore::default()),
+            allowed_origins,
+        })
+    }
+}
+
+pub fn has_any_credentials(cred: &CredentialManager) -> bool {
+    cred.peek_active_session().is_ok() || !cred.list_all_accounts().is_empty()
+}
+
+fn no_credentials_503() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "detail": {
+                "error": {
+                    "message": "未找到登录凭据，请先在桌面端登录 CodeBuddy/WorkBuddy",
+                    "type": "auth_error",
+                }
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn all_cooldown_response(protocol: &str, model_name: &str) -> Response {
+    let (status_u16, headers, body) = all_cooldown_response_parts(protocol, model_name);
+    let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+    (status, headers, Json(body)).into_response()
+}
+
+fn attach_meta_headers(
+    resp: &mut Response,
+    uid: &str,
+    requested_model: &str,
+    actual_model: &str,
+    fallback_reason: Option<&str>,
+) {
+    let hdrs = resp.headers_mut();
+    if !uid.is_empty() {
+        if let Ok(hv) = HeaderValue::from_str(uid) {
+            hdrs.insert(HeaderName::from_static("x-workbuddy-active-account"), hv);
+        }
+    }
+    if actual_model != requested_model {
+        if let Ok(hv) = HeaderValue::from_str(actual_model) {
+            hdrs.insert(HeaderName::from_static("x-actual-model"), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(requested_model) {
+            hdrs.insert(HeaderName::from_static("x-requested-model"), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(fallback_reason.unwrap_or("11102 unauthorized")) {
+            hdrs.insert(HeaderName::from_static("x-fallback-reason"), hv);
+        }
+    }
+}
+
+fn stream_start_to_response(start: StreamStart) -> Response {
+    (StatusCode::OK, start.headers, start.body).into_response()
+}
+
+fn parse_json_object(body: &[u8], anthropic_shape: bool) -> Result<Value, Box<Response>> {
+    let val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("bad json: {e}");
+            let payload = if anthropic_shape {
+                json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })
+            } else {
+                json!({ "detail": { "error": { "message": msg, "type": "invalid_request_error" } } })
+            };
+            return Err(Box::new((StatusCode::BAD_REQUEST, Json(payload)).into_response()));
+        }
+    };
+    if !val.is_object() {
+        let msg = "request body must be a JSON object";
+        let payload = if anthropic_shape {
+            json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })
+        } else {
+            json!({ "detail": { "error": { "message": msg, "type": "invalid_request_error" } } })
+        };
+        return Err(Box::new((StatusCode::BAD_REQUEST, Json(payload)).into_response()));
+    }
+    Ok(val)
+}
+
+async fn select_for_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    model_name: &str,
+    protocol: &str,
+) -> Result<(String, reqwest::header::HeaderMap, bool), Box<Response>> {
+    state
+        .rotator
+        .sync_config(&state.config.rotate_mode, state.config.rotate_count);
+    let req_acc = headers.get("x-workbuddy-account").and_then(|v| v.to_str().ok());
+    let req_strat = headers.get("x-workbuddy-strategy").and_then(|v| v.to_str().ok());
+    let (ov_uid, ov_strat) = state
+        .rotator
+        .resolve_header_overrides(model_name, req_acc, req_strat);
+
+    match state
+        .rotator
+        .select_account(model_name, ov_uid.as_deref(), ov_strat.as_deref())
+        .await
+    {
+        Ok(SelectOutcome::Selected {
+            uid,
+            headers,
+            probe_acquired,
+        }) => Ok((uid, headers, probe_acquired)),
+        Ok(SelectOutcome::AllCooldownBusy) => Err(Box::new(all_cooldown_response(protocol, model_name))),
+        Err(RotatorError::NoCredentials(_)) => Err(Box::new(no_credentials_503())),
+    }
+}
+
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_bytes: Bytes,
+) -> Response {
+    if !check_auth(&headers, state.config.api_key.as_deref()) {
+        return auth_error_response(false).into_response();
+    }
+    if !has_any_credentials(&state.cred) {
+        return no_credentials_503();
+    }
+    if raw_bytes.len() > state.config.max_body_bytes {
+        return body_limit_413_response(
+            "/v1/chat/completions",
+            raw_bytes.len(),
+            state.config.max_body_bytes,
+            state.config.max_body_mb,
+        );
+    }
+
+    let payload = match parse_json_object(&raw_bytes, false) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let snap_ctx = SnapshotContext {
+        endpoint: "/v1/chat/completions".to_owned(),
+        request_body: payload.clone(),
+    };
+    let messages_len = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if messages_len == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": { "error": { "message": "messages is required", "type": "invalid_request_error" } } })),
+        )
+            .into_response();
+    }
+
+    let client_wants_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let out_limit = match resolve_chat_output_limit(payload.as_object().expect("checked object")) {
+        Ok(lim) => lim,
+        Err(ProtocolError::Validation { param, message }) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": { "message": message, "type": "invalid_request_error", "param": param }
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": e.to_string(), "type": "invalid_request_error" } })),
+            )
+                .into_response();
+        }
+    };
+
+    let prep = prepare_outbound_body(
+        &payload,
+        None,
+        payload.get("model").and_then(Value::as_str),
+        out_limit,
+        false,
+        &state.ctx.cfg,
+        &state.storage,
+    )
+    .await;
+
+    let rid = short_rid();
+    let fast_tag = if prep.is_fast_mode { " | ⚡fast_mode" } else { "" };
+    let tool_tag = if prep.tool_names.is_empty() {
+        String::new()
+    } else {
+        format!(" | tools={:?}", prep.tool_names)
+    };
+    state.storage.write_log(
+        LogLevel::Info,
+        &format!(
+            "[{rid}] ▶ REQUEST {}{fast_tag} | stream={client_wants_stream} | msgs={messages_len}{tool_tag}",
+            prep.model_name
+        ),
+    );
+    state
+        .storage
+        .write_payload_log(&format!("[{rid}] ── REQUEST BODY (发往后端) ──\n{}", prep.body));
+
+    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "openai").await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    let t0 = now_epoch_secs_f64();
+    let need_tool_repair = client_wants_stream && prep.has_tools && state.ctx.cfg.repair_stream_tools;
+
+    if client_wants_stream && need_tool_repair {
+        let start = spawn_safe_stream_upstream(
+            Arc::clone(&state.ctx),
+            prep,
+            uid,
+            up_hdrs,
+            probe_acquired,
+            snap_ctx,
+            rid,
+            t0,
+        )
+        .await;
+        return stream_start_to_response(start);
+    }
+
+    if client_wants_stream {
+        let start = spawn_stream_upstream(
+            Arc::clone(&state.ctx),
+            prep,
+            uid,
+            up_hdrs,
+            probe_acquired,
+            snap_ctx,
+            rid,
+            t0,
+            true,
+            StreamTransform::OpenAiPassthrough,
+        )
+        .await;
+        return stream_start_to_response(start);
+    }
+
+    match execute_collected_completion(
+        &state.ctx,
+        ProtocolKind::OpenAi,
+        prep,
+        uid,
+        up_hdrs,
+        probe_acquired,
+        &snap_ctx,
+        &rid,
+        t0,
+    )
+    .await
+    {
+        CollectedOutcome::Success {
+            collected,
+            uid,
+            actual_model,
+            requested_model,
+            fallback_reason,
+        } => {
+            let mut resp = (StatusCode::OK, Json(collected)).into_response();
+            attach_meta_headers(
+                &mut resp,
+                &uid,
+                &requested_model,
+                &actual_model,
+                fallback_reason.as_deref(),
+            );
+            resp
+        }
+        CollectedOutcome::Error { status, body } => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (code, Json(body)).into_response()
+        }
+    }
+}
+
+pub async fn anthropic_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_bytes: Bytes,
+) -> Response {
+    if !check_auth(&headers, state.config.api_key.as_deref()) {
+        return auth_error_response(true).into_response();
+    }
+    if !has_any_credentials(&state.cred) {
+        return no_credentials_503();
+    }
+    if raw_bytes.len() > state.config.max_body_bytes {
+        return body_limit_413_response(
+            "/v1/messages",
+            raw_bytes.len(),
+            state.config.max_body_bytes,
+            state.config.max_body_mb,
+        );
+    }
+
+    let raw_body = match parse_json_object(&raw_bytes, true) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let snap_ctx = SnapshotContext {
+        endpoint: "/v1/messages".to_owned(),
+        request_body: raw_body.clone(),
+    };
+    let payload = match translate_anthropic_request(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e.to_string() } })),
+            )
+                .into_response();
+        }
+    };
+
+    let client_wants_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let prep = prepare_outbound_body(
+        &payload,
+        Some(&raw_body),
+        payload.get("model").and_then(Value::as_str),
+        None,
+        true,
+        &state.ctx.cfg,
+        &state.storage,
+    )
+    .await;
+
+    let rid = short_rid();
+    let fast_tag = if prep.is_fast_mode { " | ⚡fast_mode" } else { "" };
+    state.storage.write_log(
+        LogLevel::Info,
+        &format!(
+            "[{rid}] ▶ ANTHROPIC /v1/messages {}{fast_tag} | stream={client_wants_stream}",
+            prep.model_name
+        ),
+    );
+
+    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "anthropic").await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    let t0 = now_epoch_secs_f64();
+    if client_wants_stream {
+        let client_model = raw_body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| prep.model_name.clone());
+        let start = spawn_stream_upstream(
+            Arc::clone(&state.ctx),
+            prep,
+            uid,
+            up_hdrs,
+            probe_acquired,
+            snap_ctx,
+            rid,
+            t0,
+            true,
+            StreamTransform::Anthropic {
+                client_model,
+                input_tokens: 0,
+            },
+        )
+        .await;
+        return stream_start_to_response(start);
+    }
+
+    match execute_collected_completion(
+        &state.ctx,
+        ProtocolKind::Anthropic,
+        prep,
+        uid,
+        up_hdrs,
+        probe_acquired,
+        &snap_ctx,
+        &rid,
+        t0,
+    )
+    .await
+    {
+        CollectedOutcome::Success {
+            collected,
+            uid,
+            actual_model,
+            requested_model,
+            fallback_reason,
+        } => {
+            let mut anthropic_resp = translate_openai_response_to_anthropic(&collected);
+            if let Some(m) = raw_body.get("model").cloned() {
+                if let Some(obj) = anthropic_resp.as_object_mut() {
+                    obj.insert("model".into(), m);
+                }
+            }
+            let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
+            attach_meta_headers(
+                &mut resp,
+                &uid,
+                &requested_model,
+                &actual_model,
+                fallback_reason.as_deref(),
+            );
+            resp
+        }
+        CollectedOutcome::Error { status, body } => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (code, Json(body)).into_response()
+        }
+    }
+}
+
+pub async fn openai_responses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_bytes: Bytes,
+) -> Response {
+    if !check_auth(&headers, state.config.api_key.as_deref()) {
+        return auth_error_response(false).into_response();
+    }
+    if !has_any_credentials(&state.cred) {
+        return no_credentials_503();
+    }
+    if raw_bytes.len() > state.config.max_body_bytes {
+        return body_limit_413_response(
+            "/v1/responses",
+            raw_bytes.len(),
+            state.config.max_body_bytes,
+            state.config.max_body_mb,
+        );
+    }
+
+    let raw_body = match parse_json_object(&raw_bytes, false) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let snap_ctx = SnapshotContext {
+        endpoint: "/v1/responses".to_owned(),
+        request_body: raw_body.clone(),
+    };
+
+    let mut chat_payload = match responses_request_to_chat_with_store(&raw_body, &state.history_store) {
+        Ok(p) => p,
+        Err(ProtocolError::PreviousResponseNotFound { response_id }) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "message": format!("Previous response with id '{response_id}' was not found in the local response store. Start a new response chain, or resend the full conversation/input with previous_response_id omitted."),
+                        "type": "invalid_request_error",
+                        "code": "previous_response_not_found",
+                        "param": "previous_response_id",
+                    }
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "detail": { "error": { "message": format!("invalid responses request: {e}"), "type": "invalid_request_error" } }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let hdr_opt = headers
+        .get("x-optimize-context")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let body_opt = raw_body.get("optimize_context").and_then(Value::as_bool);
+    let should_opt = body_opt.unwrap_or_else(|| hdr_opt || state.ctx.cfg.optimize_context);
+    if should_opt {
+        let (projected, stats) = project_responses_chat_body(&chat_payload);
+        chat_payload = projected;
+        if stats.aggressive {
+            state.storage.write_log(
+                LogLevel::Info,
+                &format!(
+                    "✂️ [Codex投影压缩] 原消息 {}条({}字) → 投影后 {}条({}字), 剥离模板 {}条",
+                    stats.original_messages,
+                    stats.original_message_chars,
+                    stats.projected_messages,
+                    stats.projected_message_chars,
+                    stats.dropped_harness_messages
+                ),
+            );
+        }
+    }
+
+    let client_wants_stream = raw_body.get("stream").and_then(Value::as_bool).unwrap_or(true);
+    let prep = prepare_outbound_body(
+        &chat_payload,
+        None,
+        raw_body.get("model").and_then(Value::as_str),
+        None,
+        false,
+        &state.ctx.cfg,
+        &state.storage,
+    )
+    .await;
+
+    let rid = short_rid();
+    state.storage.write_log(
+        LogLevel::Info,
+        &format!(
+            "[{rid}] ▶ RESPONSES /v1/responses {} | stream={client_wants_stream}",
+            prep.model_name
+        ),
+    );
+
+    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "openai").await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+
+    let t0 = now_epoch_secs_f64();
+    let prompt_messages = prep
+        .body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if client_wants_stream {
+        let mapped_model = prep.mapped_model.clone();
+        let start = spawn_stream_upstream(
+            Arc::clone(&state.ctx),
+            prep,
+            uid,
+            up_hdrs,
+            probe_acquired,
+            snap_ctx,
+            rid,
+            t0,
+            false,
+            StreamTransform::Responses {
+                mapped_model,
+                prompt_messages,
+                history_store: Arc::clone(&state.history_store),
+            },
+        )
+        .await;
+        return stream_start_to_response(start);
+    }
+
+    match execute_collected_completion(
+        &state.ctx,
+        ProtocolKind::Responses,
+        prep,
+        uid,
+        up_hdrs,
+        probe_acquired,
+        &snap_ctx,
+        &rid,
+        t0,
+    )
+    .await
+    {
+        CollectedOutcome::Success {
+            collected,
+            uid,
+            actual_model: _,
+            requested_model,
+            fallback_reason: _,
+        } => {
+            let responses_obj = chat_response_to_responses(&collected, &requested_model, Utc::now().timestamp());
+            if let Some(resp_id) = responses_obj.get("id").and_then(Value::as_str) {
+                let mut hist = prompt_messages;
+                if let Some(out_msg) = collected.pointer("/choices/0/message") {
+                    if !out_msg.is_null() {
+                        hist.push(out_msg.clone());
+                    }
+                }
+                state.history_store.cache(resp_id, hist);
+            }
+            let _ = truncate_text("", 1);
+            let mut resp = (StatusCode::OK, Json(responses_obj)).into_response();
+            if !uid.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&uid) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-workbuddy-active-account"), hv);
+                }
+            }
+            resp
+        }
+        CollectedOutcome::Error { status, body } => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (code, Json(body)).into_response()
+        }
+    }
+}
+
+pub fn build_app_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/responses", post(openai_responses))
+        .route("/api/desensitize_check", post(api_desensitize_check))
+        .route("/api/rate_limit", get(api_rate_limit))
+        .route("/api/snapshots", get(api_snapshots))
+        .route("/api/usage_summary", get(api_usage_summary))
+        .route("/api/checkin/status", get(api_checkin_status))
+        .route("/api/checkin/claim", post(api_checkin_claim))
+        .method_not_allowed_fallback(|| async {
+            (StatusCode::METHOD_NOT_ALLOWED, Json(json!({ "detail": "Method Not Allowed" })))
+        })
+        .layer(DefaultBodyLimit::disable())
+        .layer(from_fn_with_state(Arc::clone(&state), local_host_only_middleware))
+        .layer(from_fn_with_state(Arc::clone(&state), request_body_limit_middleware))
+        .layer(from_fn_with_state(Arc::clone(&state), restriction_hold_middleware))
+        .layer(from_fn_with_state(Arc::clone(&state), origin_guard_middleware))
+        .with_state(state)
+}
