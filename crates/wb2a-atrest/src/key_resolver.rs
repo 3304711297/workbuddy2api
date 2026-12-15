@@ -128,7 +128,6 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
                 );
             }
         }
-        return out;
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -145,7 +144,6 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
                 }
             }
         }
-        return out;
     }
 
     #[cfg(target_os = "windows")]
@@ -171,8 +169,8 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
                 out.push(base.join(exe));
             }
         }
-        out
     }
+    out
 }
 
 /// Locate the installed WorkBuddy desktop executable if present.
