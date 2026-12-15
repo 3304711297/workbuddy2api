@@ -203,7 +203,11 @@ pub fn collect_candidate_dirs_with(env: &SdkSearchEnv) -> Vec<PathBuf> {
 
     if let Some(drives_raw) = env.drives.as_deref().filter(|s| !s.is_empty()) {
         for drive in parse_drive_letters(drives_raw) {
-            let root = PathBuf::from(format!("{drive}:\\"));
+            let root = if cfg!(windows) {
+                PathBuf::from(format!("{drive}:\\"))
+            } else {
+                PathBuf::from(format!("{drive}:/"))
+            };
             append_install_base_variants(&mut out, &mut seen, &root);
         }
     }
@@ -540,8 +544,8 @@ mod tests {
         assert_eq!(find_sdk_dir_with(&env).as_deref(), Some(regular.as_path()));
         let cands = collect_candidate_dirs_with(&env);
         assert!(!cands.iter().any(|p| {
-            let s = p.to_string_lossy().to_ascii_lowercase();
-            s.starts_with("z:\\")
+            let s = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            s.starts_with("z:/")
         }));
 
         let env_z = SdkSearchEnv {
