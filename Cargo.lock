@@ -133,15 +133,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5251,7 +5242,6 @@ dependencies = [
 name = "wb2a-kernel"
 version = "0.4.2"
 dependencies = [
- "arc-swap",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -5312,7 +5302,6 @@ dependencies = [
 name = "wb2a-types"
 version = "0.4.2"
 dependencies = [
- "chrono",
  "dirs",
  "serde",
  "serde_json",

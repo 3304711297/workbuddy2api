@@ -332,10 +332,7 @@ fn read_hermes_endpoint_from_mapping(root: &Mapping, our_port: Option<u16>) -> H
 /// 四个落点中任意一个，即视为已接入。
 fn hermes_is_configured(snapshot: &HermesEndpointSnapshot) -> bool {
     // 严格匹配（回环 + 本工具端口 + /v1）：顶层或任意落点命中即算接入
-    if snapshot.proxy_registered {
-        return true;
-    }
-    false
+    snapshot.proxy_registered
 }
 
 // ---------------------------------------------------------------------------
