@@ -110,6 +110,91 @@ fn zero_width_split(term: &str) -> String {
     format!("{first}{ZWSP}{rest}")
 }
 
+fn is_billing_metadata_key(raw_key: &str) -> bool {
+    let k = raw_key.trim();
+    if k.eq_ignore_ascii_case("cch") {
+        return true;
+    }
+    let lower = k.to_ascii_lowercase();
+    lower.starts_with("cc_")
+        && lower.len() > 3
+        && lower.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_identifier_key(raw_key: &str) -> bool {
+    let k = raw_key.trim();
+    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// If `line_no_cr` starts with `x-anthropic-billing-header:` followed by valid
+/// `cc_*/cch` metadata pairs and immediately glued non-metadata prose on the
+/// same line (within the 400-char prefix bound), return the trailing prose slice.
+fn glued_billing_prose_suffix(line_no_cr: &str) -> Option<&str> {
+    let trimmed = line_no_cr.trim_start();
+    let prefix = trimmed.get(..ATTRIBUTION_HEADER_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(ATTRIBUTION_HEADER_PREFIX) {
+        return None;
+    }
+    let payload = &trimmed[ATTRIBUTION_HEADER_PREFIX.len()..];
+    let mut pos = 0usize;
+    let mut valid_pairs = 0usize;
+
+    while pos < payload.len() {
+        let rest = &payload[pos..];
+        let seg_end = rest.find(';').map_or(payload.len(), |i| pos + i);
+        let pair = payload[pos..seg_end].trim();
+        if pair.is_empty() {
+            pos = if seg_end < payload.len() { seg_end + 1 } else { payload.len() };
+            continue;
+        }
+        let meta_prefix_bytes = ATTRIBUTION_HEADER_PREFIX.len() + pos;
+        if let Some((raw_k, raw_v)) = pair.split_once('=') {
+            if is_billing_metadata_key(raw_k) && !raw_v.trim().is_empty() {
+                valid_pairs += 1;
+                pos = if seg_end < payload.len() { seg_end + 1 } else { payload.len() };
+                continue;
+            }
+            if valid_pairs > 0
+                && !is_identifier_key(raw_k)
+                && trimmed[..meta_prefix_bytes].chars().count() <= 400
+            {
+                let prose = rest.trim_start();
+                return (!prose.is_empty()).then_some(prose);
+            }
+            return None;
+        }
+        if valid_pairs > 0 && trimmed[..meta_prefix_bytes].chars().count() <= 400 {
+            let prose = rest.trim_start();
+            return (!prose.is_empty()).then_some(prose);
+        }
+        return None;
+    }
+    None
+}
+
+/// Strip `x-anthropic-billing-header:` lines while keeping glued prose suffixes.
+pub fn strip_attribution_header_lines(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut kept = Vec::new();
+    for line in text.split('\n') {
+        let no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let is_billing = no_cr
+            .trim_start()
+            .get(..ATTRIBUTION_HEADER_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(ATTRIBUTION_HEADER_PREFIX));
+        if is_billing {
+            if let Some(prose) = glued_billing_prose_suffix(no_cr) {
+                kept.push(prose);
+            }
+        } else {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
+}
+
 /// Replace confirmed client identity fingerprints and drop attribution billing headers.
 pub fn rewrite_known_fingerprints(text: &str) -> String {
     let mut out = text
@@ -122,14 +207,7 @@ pub fn rewrite_known_fingerprints(text: &str) -> String {
         .replace(MAIN_BRANCH_FINGERPRINT, "Main branch:")
         .replace(MAIN_BRANCH_FINGERPRINT_NO_COLON, "Main branch");
 
-    if out.starts_with(ATTRIBUTION_HEADER_PREFIX) {
-        if let Some(pos) = out.find('\n') {
-            out = out[pos + 1..].to_string();
-        } else {
-            out.clear();
-        }
-    }
-    out
+    strip_attribution_header_lines(&out)
 }
 
 /// Rewrite known fingerprints then break sensitive terms with zero-width spaces.
@@ -335,5 +413,23 @@ mod tests {
         assert_eq!(findings[0].layers, vec!["term"]);
         assert_eq!(findings[0].preview.chars().count(), 80);
         assert_eq!(findings[1].layers, vec!["fingerprint"]);
+    }
+
+    #[test]
+    fn strips_glued_billing_header_prefix_and_preserves_prose() {
+        let glued_cli = "x-anthropic-billing-header: cc_version=2.1.345; cc_entrypoint=claude-desktop-3p;You are Claude Code, Anthropic's official CLI for Claude.";
+        let cleaned_cli = desensitize_text(glued_cli);
+        assert!(!cleaned_cli.contains("x-anthropic-billing-header"));
+        assert!(!cleaned_cli.contains("Claude Code"));
+        assert!(cleaned_cli.contains(NEUTRAL_CLI_IDENTITY));
+
+        let glued_multi = "x-anthropic-billing-header: cc_version=2.1.345; cch=00000; Keep this instruction.\nSecond line.";
+        assert_eq!(desensitize_text(glued_multi), "Keep this instruction.\nSecond line.");
+
+        assert_eq!(desensitize_text("x-anthropic-billing-header: abc"), "");
+        assert_eq!(
+            desensitize_text("x-anthropic-billing-header: cc_version=2.1.345; cch=abc12;"),
+            ""
+        );
     }
 }

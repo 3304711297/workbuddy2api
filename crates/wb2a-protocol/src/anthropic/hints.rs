@@ -1,8 +1,8 @@
+use crate::desensitize::strip_attribution_header_lines;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const ATTRIBUTION_PREFIX: &str = "x-anthropic-billing-header:";
 const TOTAL_TOKENS_COUNTDOWN: &str =
     r"<total_tokens>\s*-?[\d,._]+\s*tokens?\s+left\s*</total_tokens>";
 
@@ -41,11 +41,7 @@ pub fn strip_attribution(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let filtered: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().to_ascii_lowercase().starts_with(ATTRIBUTION_PREFIX))
-        .collect();
-    strip_client_usage_hints(&filtered.join("\n"))
+    strip_client_usage_hints(&strip_attribution_header_lines(text))
 }
 
 /// Extract sanitized `system` prompt text from string or text-block array.
@@ -82,5 +78,22 @@ pub fn extract_system_prompt(system_raw: Option<&Value>) -> Option<String> {
             (!joined.is_empty()).then_some(joined)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_attribution_preserves_glued_prose_and_drops_pure_headers() {
+        let glued = "x-anthropic-billing-header: cc_version=2.1.345; cc_entrypoint=claude-desktop-3p;Keep this instruction.";
+        assert_eq!(strip_attribution(glued), "Keep this instruction.");
+
+        let multi = "x-anthropic-billing-header: foo\nYou help users.";
+        assert_eq!(strip_attribution(multi), "You help users.");
+
+        let pure_meta = "x-anthropic-billing-header: cc_version=2.1.345; cch=deadbeef;";
+        assert_eq!(strip_attribution(pure_meta), "");
     }
 }

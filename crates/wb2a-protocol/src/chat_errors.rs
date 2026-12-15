@@ -1,3 +1,4 @@
+use crate::chat::{abnormal_finish_error_json, is_error_finish_reason};
 use crate::error::ProtocolError;
 use serde_json::{json, Map, Value};
 
@@ -113,11 +114,24 @@ pub fn parse_non_sse_body(text: &str, model: Option<&str>) -> Result<Value, Prot
             raw: snippet.to_string(),
         });
     };
-    let valid_choices = data
+    if let Some(choices) = data
         .get("choices")
         .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if valid_choices {
+        .filter(|a| !a.is_empty())
+    {
+        if let Some(abn) = choices
+            .iter()
+            .find(|c| is_error_finish_reason(c.get("finish_reason")))
+        {
+            let fr = abn
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            return Err(ProtocolError::UpstreamInBand {
+                status: 200,
+                raw: abnormal_finish_error_json(fr),
+            });
+        }
         if let Some(obj) = data.as_object_mut() {
             if !obj.contains_key("model") {
                 obj.insert(

@@ -18,13 +18,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use wb2a_protocol::chat::{
-    anthropic_error_body, extract_sse_error_frame, is_blank_refusal, normalize_finish_reason,
-    openai_error_body, parse_non_sse_body, resolve_tool_slot_key, safe_err_raw,
-    validate_tool_calls,
+    abnormal_finish_error_json, anthropic_error_body, extract_sse_error_frame, is_blank_refusal,
+    is_error_finish_reason, merge_usage_object, normalize_finish_reason, openai_error_body,
+    parse_non_sse_body, resolve_tool_slot_key, safe_err_raw, validate_tool_calls,
 };
 use wb2a_protocol::error::ProtocolError;
 use wb2a_protocol::sse::SseLineBuffer;
 use wb2a_protocol::usage::{usage_cache_counts, usage_int};
+
+const ABNORMAL_FINISH_DRAIN_FRAMES: u8 = 4;
 
 #[derive(Debug, Default)]
 pub struct ToolSlot {
@@ -36,6 +38,7 @@ pub struct ToolSlot {
 #[derive(Debug)]
 pub enum CollectError {
     InBand(String),
+    Aborted { raw: String, usage: Option<Value> },
     EmptyStream(Option<String>),
     Transport(String),
 }
@@ -43,7 +46,7 @@ pub enum CollectError {
 impl CollectError {
     pub fn display_msg(&self) -> String {
         match self {
-            Self::InBand(raw) => format!(
+            Self::InBand(raw) | Self::Aborted { raw, .. } => format!(
                 "upstream in-band error (HTTP 200): {}",
                 raw.chars().take(400).collect::<String>()
             ),
@@ -57,7 +60,7 @@ impl CollectError {
 
     pub fn raw_payload(&self) -> String {
         match self {
-            Self::InBand(raw) => raw.clone(),
+            Self::InBand(raw) | Self::Aborted { raw, .. } => raw.clone(),
             Self::EmptyStream(m) => format!(
                 "upstream returned an empty stream (model={})",
                 m.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown")
@@ -67,8 +70,29 @@ impl CollectError {
     }
 
     pub fn is_inband(&self) -> bool {
-        matches!(self, Self::InBand(_))
+        matches!(self, Self::InBand(_) | Self::Aborted { .. })
     }
+
+    pub fn usage(&self) -> Option<&Value> {
+        match self {
+            Self::Aborted { usage, .. } => usage.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn apply_usage_to_params(params: &mut UsageWriteParams, usage: Option<&Value>) {
+    let (cr, cw) = usage_cache_counts(usage);
+    params.input_tokens = usage
+        .and_then(|v| v.get("prompt_tokens"))
+        .and_then(|x| usage_int(Some(x)))
+        .map(|n| n.max(0) as u64);
+    params.output_tokens = usage
+        .and_then(|v| v.get("completion_tokens"))
+        .and_then(|x| usage_int(Some(x)))
+        .map(|n| n.max(0) as u64);
+    params.cache_read_tokens = cr.map(|n| n.max(0) as u64);
+    params.cache_write_tokens = cw.map(|n| n.max(0) as u64);
 }
 
 pub fn has_stream_payload(
@@ -106,11 +130,22 @@ pub async fn collect_stream(
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<Value> = None;
     let mut frame_err_raw: Option<String> = None;
+    let mut abnormal_finish_raw: Option<String> = None;
+    let mut abnormal_drain_left: u8 = 0;
 
     let mut saw_sse = false;
     let mut probe_buf = String::new();
     let mut line_buf = SseLineBuffer::default();
     let mut stream = resp.bytes_stream();
+
+    let merge_usage_value = |dst: &mut Option<Value>, candidate: Option<&Value>| {
+        let Some(src_map) = candidate.and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+            return;
+        };
+        let mut merged = dst.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+        merge_usage_object(&mut merged, src_map);
+        *dst = Some(Value::Object(merged));
+    };
 
     let mut process_line = |raw_line: &[u8]| {
         let line = String::from_utf8_lossy(raw_line);
@@ -126,6 +161,16 @@ pub async fn collect_stream(
             probe_buf.clear();
         }
         let data = trimmed[5..].trim();
+        if abnormal_finish_raw.is_some() {
+            if data == "[DONE]" {
+                return true;
+            }
+            if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                merge_usage_value(&mut usage, chunk.get("usage"));
+            }
+            abnormal_drain_left = abnormal_drain_left.saturating_sub(1);
+            return abnormal_drain_left == 0;
+        }
         if data == "[DONE]" {
             return true;
         }
@@ -138,10 +183,21 @@ pub async fn collect_stream(
         if let Some(m) = chunk.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             model = Some(m.to_owned());
         }
-        if let Some(u) = chunk.get("usage").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
-            usage = Some(u.clone());
-        }
+        merge_usage_value(&mut usage, chunk.get("usage"));
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+            if let Some(abn) = choices
+                .iter()
+                .find(|c| is_error_finish_reason(c.get("finish_reason")))
+            {
+                let fr = abn
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                abnormal_finish_raw = Some(abnormal_finish_error_json(fr));
+                abnormal_drain_left = ABNORMAL_FINISH_DRAIN_FRAMES;
+                finish_reason = None;
+                return false;
+            }
             for choice in choices {
                 if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     finish_reason = Some(fr.to_owned());
@@ -193,14 +249,25 @@ pub async fn collect_stream(
     };
 
     let mut done_early = false;
+    let mut read_err: Option<CollectError> = None;
     while !done_early {
-        let next_item = tokio::time::timeout(read_timeout, stream.next())
-            .await
-            .map_err(|_| CollectError::Transport("upstream read timeout".to_owned()))?;
+        let next_item = match tokio::time::timeout(read_timeout, stream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                read_err = Some(CollectError::Transport("upstream read timeout".to_owned()));
+                break;
+            }
+        };
         let Some(chunk_res) = next_item else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| CollectError::Transport(e.to_string()))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                read_err = Some(CollectError::Transport(e.to_string()));
+                break;
+            }
+        };
         for line in line_buf.feed(&chunk) {
             if process_line(&line) {
                 done_early = true;
@@ -215,13 +282,34 @@ pub async fn collect_stream(
             }
         }
     }
+    drop(process_line);
+
+    if abnormal_finish_raw.is_none() {
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+    }
 
     if !saw_sse {
         return match parse_non_sse_body(&probe_buf, model.as_deref()) {
             Ok(obj) => Ok((obj, ttft_ms)),
-            Err(ProtocolError::UpstreamInBand { raw, .. }) => Err(CollectError::InBand(raw)),
+            Err(ProtocolError::UpstreamInBand { raw, .. }) => {
+                let body_usage = serde_json::from_str::<Value>(probe_buf.trim())
+                    .ok()
+                    .and_then(|v| v.get("usage").cloned())
+                    .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+                if body_usage.is_some() {
+                    Err(CollectError::Aborted { raw, usage: body_usage })
+                } else {
+                    Err(CollectError::InBand(raw))
+                }
+            }
             Err(e) => Err(CollectError::InBand(e.to_string())),
         };
+    }
+
+    if let Some(raw) = abnormal_finish_raw {
+        return Err(CollectError::Aborted { raw, usage });
     }
 
     let has_deliverables = content_parts.iter().any(|s| !s.is_empty())
@@ -564,31 +652,18 @@ pub async fn execute_collected_completion(
                         .store()
                         .clear_account_cooldown(&st.uid, &model_name, Some(t0 * 1000.0));
                 }
-                let u = collected.get("usage");
-                let (cr, cw) = usage_cache_counts(u);
-                ctx.storage.record_usage(
-                    UsageWriteParams {
-                        model: st.actual_model.clone(),
-                        ok: true,
-                        started_at_secs: t0,
-                        input_tokens: u
-                            .and_then(|v| v.get("prompt_tokens"))
-                            .and_then(|x| usage_int(Some(x)))
-                            .map(|n| n.max(0) as u64),
-                        output_tokens: u
-                            .and_then(|v| v.get("completion_tokens"))
-                            .and_then(|x| usage_int(Some(x)))
-                            .map(|n| n.max(0) as u64),
-                        ttft_ms,
-                        requested_model: Some(model_name.clone()),
-                        fallback_reason: st.fallback_reason.clone(),
-                        cache_read_tokens: cr.map(|n| n.max(0) as u64),
-                        cache_write_tokens: cw.map(|n| n.max(0) as u64),
-                        snapshot_resp: snapshot_excerpt(&collected),
-                        ..Default::default()
-                    },
-                    Some(snap_ctx),
-                );
+                let mut params = UsageWriteParams {
+                    model: st.actual_model.clone(),
+                    ok: true,
+                    started_at_secs: t0,
+                    ttft_ms,
+                    requested_model: Some(model_name.clone()),
+                    fallback_reason: st.fallback_reason.clone(),
+                    snapshot_resp: snapshot_excerpt(&collected),
+                    ..Default::default()
+                };
+                apply_usage_to_params(&mut params, collected.get("usage"));
+                ctx.storage.record_usage(params, Some(snap_ctx));
                 return CollectedOutcome::Success {
                     collected,
                     uid: st.uid,
@@ -615,18 +690,17 @@ pub async fn execute_collected_completion(
                 {
                     RetryAction::RetrySameAccount | RetryAction::RetryNewAccount(_) => continue,
                     RetryAction::Terminal { status, raw, usage_error, is_content_rejected } => {
-                        ctx.storage.record_usage(
-                            UsageWriteParams {
-                                model: st.actual_model,
-                                ok: false,
-                                started_at_secs: t0,
-                                error: Some(usage_error.clone()),
-                                requested_model: Some(model_name),
-                                fallback_reason: st.fallback_reason,
-                                ..Default::default()
-                            },
-                            Some(snap_ctx),
-                        );
+                        let mut params = UsageWriteParams {
+                            model: st.actual_model,
+                            ok: false,
+                            started_at_secs: t0,
+                            error: Some(usage_error.clone()),
+                            requested_model: Some(model_name),
+                            fallback_reason: st.fallback_reason,
+                            ..Default::default()
+                        };
+                        apply_usage_to_params(&mut params, err.usage());
+                        ctx.storage.record_usage(params, Some(snap_ctx));
                         return CollectedOutcome::Error {
                             status,
                             body: format_terminal_error(protocol, status, &raw, is_content_rejected, &usage_error),

@@ -62,6 +62,46 @@ pub fn normalize_finish_reason(value: Option<&Value>) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+/// Return whether an upstream `finish_reason` signals abnormal termination.
+pub fn is_error_finish_reason(value: Option<&Value>) -> bool {
+    matches!(
+        normalize_finish_reason(value).as_str(),
+        "error" | "abort" | "aborted" | "network_error"
+    )
+}
+
+/// Build a canonical OpenAI-shaped in-band JSON error payload for abnormal `finish_reason`.
+pub fn abnormal_finish_error_json(reason: &str) -> String {
+    let label: String = reason.trim().chars().take(64).collect();
+    let label = if label.is_empty() { "error" } else { label.as_str() };
+    json!({
+        "error": {
+            "message": format!("upstream stream aborted (finish_reason={label})"),
+            "type": "upstream_error",
+            "code": "upstream_aborted",
+        }
+    })
+    .to_string()
+}
+
+/// Merge cumulative upstream `usage` fields without letting lower/empty totals clobber tokens.
+pub fn merge_usage_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    if src.is_empty() {
+        return;
+    }
+    let new_total = usage_int(src.get("total_tokens"));
+    let old_total = usage_int(dst.get("total_tokens"));
+    let should_merge = match (old_total, new_total) {
+        (_, None) | (None, Some(_)) => true,
+        (Some(old), Some(new)) => new >= old,
+    };
+    if should_merge {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 /// Detect empty/false content-filter refusals eligible for single same-account retry.
 pub fn is_blank_refusal(result: &Value) -> bool {
     let Some(choices) = result.get("choices").and_then(Value::as_array) else {
@@ -344,5 +384,10 @@ mod tests {
         ])))
         .is_ok());
         assert!(parse_non_sse_body(r#"{"code":11102,"msg":"bad"}"#, Some("auto")).is_err());
+        assert!(parse_non_sse_body(
+            r#"{"choices":[{"message":{"role":"assistant","content":"partial"},"finish_reason":"abort"}]}"#,
+            Some("auto")
+        )
+        .is_err());
     }
 }

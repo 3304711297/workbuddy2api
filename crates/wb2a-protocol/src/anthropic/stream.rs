@@ -1,5 +1,5 @@
 use crate::anthropic::resp::map_anthropic_id;
-use crate::chat::{normalize_tool_call_index, resolve_tool_slot_key};
+use crate::chat::{is_error_finish_reason, normalize_tool_call_index, resolve_tool_slot_key};
 use crate::usage::{translate_usage_to_anthropic, usage_int};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -51,6 +51,9 @@ fn format_sse(event: &str, data: Value) -> String {
 }
 
 fn is_terminal_finish_reason(reason: Option<&Value>) -> bool {
+    if is_error_finish_reason(reason) {
+        return false;
+    }
     let Some(r) = reason else {
         return false;
     };
@@ -258,6 +261,24 @@ impl AnthropicStreamTranslator {
 
         let delta = choice.get("delta");
         let finish_reason = choice.get("finish_reason");
+        if is_error_finish_reason(finish_reason) {
+            let fr = finish_reason
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("error");
+            self.finished = true;
+            return vec![format_sse(
+                "error",
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": format!("upstream stream aborted (finish_reason={fr})")
+                    }
+                }),
+            )];
+        }
 
         if let Some(reasoning) = delta
             .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
@@ -527,5 +548,24 @@ mod tests {
         assert!(all_end.contains("tool_use"));
         assert!(all_end.contains("cache_read_input_tokens"));
         assert!(all_end.contains("message_stop"));
+    }
+
+    #[test]
+    fn abnormal_finish_reason_emits_error_and_blocks_message_stop() {
+        for reason in ["abort", "aborted", "ABORT", "network_error", "error"] {
+            let mut tr = AnthropicStreamTranslator::new(Some("claude-sonnet"), Some("chatcmpl-abort"), 0);
+            let _ = tr.feed_chunk(&json!({
+                "choices": [{ "delta": { "content": "partial" }, "finish_reason": null }]
+            }));
+            let err_ev = tr.feed_chunk(&json!({
+                "choices": [{ "delta": {}, "finish_reason": reason }]
+            }));
+            let done_ev = tr.feed_line("data: [DONE]");
+            let fin_ev = tr.finalize();
+            let tail = [err_ev, done_ev, fin_ev].concat().join("");
+            assert!(tail.contains("event: error"), "reason={reason} tail={tail}");
+            assert!(!tail.contains("message_stop"), "reason={reason} tail={tail}");
+            assert!(!tail.contains("end_turn"), "reason={reason} tail={tail}");
+        }
     }
 }

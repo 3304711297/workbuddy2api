@@ -1,4 +1,4 @@
-use crate::chat::{normalize_tool_call_index, resolve_tool_slot_key};
+use crate::chat::{is_error_finish_reason, normalize_tool_call_index, resolve_tool_slot_key};
 use crate::responses::req::rand_id;
 use crate::usage::build_responses_usage;
 use serde_json::{json, Map, Value};
@@ -125,25 +125,35 @@ impl ResponsesStreamConverter {
         })
     }
 
+    fn emit_failed(&mut self, msg: &str, code: &str) -> String {
+        let mut events = String::new();
+        self.failed = true;
+        if !self.emitted_created {
+            let resp = self.build_response_obj("in_progress");
+            let mut m = Map::new();
+            m.insert("response".into(), resp);
+            events.push_str(&self.fmt("response.created", m));
+            self.emitted_created = true;
+        }
+        let mut resp_failed = self.build_response_obj("failed");
+        if let Some(obj) = resp_failed.as_object_mut() {
+            obj.insert("error".into(), json!({ "message": msg, "code": code }));
+        }
+        let mut m = Map::new();
+        m.insert("response".into(), resp_failed);
+        events.push_str(&self.fmt("response.failed", m));
+        events
+    }
+
     pub fn feed_chunk(&mut self, chunk: &Value) -> String {
         if self.failed {
             return String::new();
         }
-        let mut events = String::new();
-
-        if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
-            for ch in choices {
-                if ch
-                    .get("finish_reason")
-                    .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
-                {
-                    self.saw_terminal = true;
-                }
-            }
+        if let Some(u) = chunk.get("usage").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            self.usage = Some(u.clone());
         }
 
         if let Some(err_data) = chunk.get("error").and_then(Value::as_object) {
-            self.failed = true;
             let err_msg = err_data
                 .get("message")
                 .and_then(Value::as_str)
@@ -155,23 +165,26 @@ impl ResponsesStreamConverter {
                     other => other.to_string(),
                 })
                 .unwrap_or_else(|| "502".to_string());
-            if !self.emitted_created {
-                let resp = self.build_response_obj("in_progress");
-                let mut m = Map::new();
-                m.insert("response".into(), resp);
-                events.push_str(&self.fmt("response.created", m));
-                self.emitted_created = true;
-            }
-            let mut resp_failed = self.build_response_obj("failed");
-            if let Some(obj) = resp_failed.as_object_mut() {
-                obj.insert("error".into(), json!({ "message": err_msg, "code": err_code }));
-            }
-            let mut m = Map::new();
-            m.insert("response".into(), resp_failed);
-            events.push_str(&self.fmt("response.failed", m));
-            return events;
+            return self.emit_failed(err_msg, &err_code);
         }
 
+        if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+            for ch in choices {
+                let fr = ch.get("finish_reason");
+                if is_error_finish_reason(fr) {
+                    let reason = fr.and_then(Value::as_str).map(str::trim).unwrap_or("error");
+                    return self.emit_failed(
+                        &format!("upstream stream aborted (finish_reason={reason})"),
+                        "upstream_aborted",
+                    );
+                }
+                if fr.is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty)) {
+                    self.saw_terminal = true;
+                }
+            }
+        }
+
+        let mut events = String::new();
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.model = model.to_string();
         }
@@ -184,9 +197,6 @@ impl ResponsesStreamConverter {
             m2.insert("response".into(), resp);
             events.push_str(&self.fmt("response.in_progress", m2));
             self.emitted_created = true;
-        }
-        if let Some(u) = chunk.get("usage").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
-            self.usage = Some(u.clone());
         }
 
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
@@ -486,5 +496,23 @@ mod tests {
         assert_eq!(replay["reasoning_content"], "plan");
         assert_eq!(replay["tool_calls"][0]["id"], "c2");
         assert_eq!(replay["tool_calls"][1]["id"], "c10");
+    }
+
+    #[test]
+    fn abnormal_finish_reason_emits_response_failed_not_completed() {
+        for reason in ["abort", "aborted", "ABORT", "network_error", "error"] {
+            let mut conv = ResponsesStreamConverter::new("gpt-5", 1700000000);
+            let _ = conv.feed_chunk(&json!({
+                "choices": [{ "delta": { "content": "partial" }, "finish_reason": null }]
+            }));
+            let err_ev = conv.feed_chunk(&json!({
+                "choices": [{ "delta": {}, "finish_reason": reason }]
+            }));
+            let fin_ev = conv.finish();
+            let tail = format!("{err_ev}{fin_ev}");
+            assert!(conv.is_failed(), "reason={reason}");
+            assert!(tail.contains("response.failed"), "reason={reason} tail={tail}");
+            assert!(!tail.contains("response.completed"), "reason={reason} tail={tail}");
+        }
     }
 }

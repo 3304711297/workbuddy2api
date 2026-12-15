@@ -393,3 +393,157 @@ async fn endpoints_support_failover_fallback_safe_tools_anthropic_responses_and_
     mock_h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn abnormal_finish_reason_drains_usage_and_fails_cleanly() {
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+            if model == "abort-stream" {
+                let sse = concat!(
+                    "data: {\"id\":\"c1\",\"model\":\"abort-stream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial \"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c1\",\"model\":\"abort-stream\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"abort\"}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return sse_ok(sse);
+            }
+            if model == "aborted-same-chunk" {
+                let sse = concat!(
+                    "data: {\"id\":\"c2\",\"model\":\"aborted-same-chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"aborted\"}]}\n\n",
+                    "data: {\"id\":\"c2\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return sse_ok(sse);
+            }
+            if model == "neterr-after-progress" {
+                let long_prefix = "x".repeat(220);
+                let sse = format!(
+                    "data: {{\"id\":\"c3\",\"model\":\"neterr-after-progress\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{long_prefix}\"}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"id\":\"c3\",\"model\":\"neterr-after-progress\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"network_error\"}}]}}\n\n\
+                     data: {{\"id\":\"c3\",\"choices\":[],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                return sse_ok(&sse);
+            }
+            let ok_sse = concat!(
+                "data: {\"id\":\"c4\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello world\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c4\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sse_ok(ok_sse)
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_h = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base = format!("http://{mock_addr}");
+
+    let (base, dir, _state, h) = start_kernel(&mock_base, 4096).await;
+    let client = reqwest::Client::new();
+
+    // 1. Streaming OpenAI chat abort before threshold progress
+    let r_stream = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "abort-stream",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let stream_text = r_stream.text().await.unwrap();
+    assert!(stream_text.contains("upstream_error"), "stream_text={stream_text}");
+    assert!(!stream_text.contains("[DONE]"), "stream_text={stream_text}");
+    assert!(!stream_text.contains("\"finish_reason\":\"abort\""), "stream_text={stream_text}");
+
+    // 2. Non-streaming OpenAI chat aborted -> HTTP 502 error (never HTTP 200 truncated)
+    let r_nonstream = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "aborted-same-chunk",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nonstream.status(), 502);
+    let ns_json: Value = r_nonstream.json().await.unwrap();
+    assert!(ns_json.get("error").is_some(), "ns_json={ns_json}");
+
+    // 3. Streaming Anthropic Messages midstream network_error -> event: error, no message_stop/end_turn
+    let r_anth = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "secret-k")
+        .json(&json!({
+            "model": "neterr-after-progress",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let anth_text = r_anth.text().await.unwrap();
+    assert!(anth_text.contains("event: error"), "anth_text={anth_text}");
+    assert!(!anth_text.contains("message_stop"), "anth_text={anth_text}");
+    assert!(!anth_text.contains("end_turn"), "anth_text={anth_text}");
+
+    // 4. Streaming Responses midstream network_error -> response.failed, no response.completed
+    let r_resp = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "neterr-after-progress",
+            "stream": true,
+            "input": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let resp_text = r_resp.text().await.unwrap();
+    assert!(resp_text.contains("response.failed"), "resp_text={resp_text}");
+    assert!(!resp_text.contains("response.completed"), "resp_text={resp_text}");
+
+    // 5. Subsequent normal request still succeeds
+    let r_ok = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "glm-5.3",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let ok_json: Value = r_ok.json().await.unwrap();
+    assert_eq!(ok_json["choices"][0]["message"]["content"], "Hello world");
+
+    // 6. Verify usage ledger captured ok=false and trailing input/output tokens on all 4 aborted calls
+    let usage_raw = std::fs::read_to_string(dir.join("usage.jsonl")).unwrap();
+    let rows: Vec<Value> = usage_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5, "rows={rows:?}");
+    for row in &rows[..4] {
+        assert_eq!(row["ok"], json!(false), "row={row}");
+        assert_eq!(row["input_tokens"], json!(100), "row={row}");
+        assert_eq!(row["output_tokens"], json!(20), "row={row}");
+    }
+    assert_eq!(rows[4]["ok"], json!(true));
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

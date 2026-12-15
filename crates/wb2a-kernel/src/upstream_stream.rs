@@ -23,13 +23,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use wb2a_protocol::chat::{
-    extract_sse_error_frame, is_blank_refusal, normalize_finish_reason, openai_error_body,
+    abnormal_finish_error_json, extract_sse_error_frame, is_blank_refusal,
+    is_error_finish_reason, merge_usage_object, normalize_finish_reason, openai_error_body,
     sse_error_event,
 };
 use wb2a_protocol::sse::{
     encode_sse_chunk, reasoning_text, sanitize_delta_obj, ReasoningCoalescer, SseLineBuffer,
 };
 use wb2a_protocol::usage::{has_usage_payload, usage_cache_counts, usage_int, usage_requested};
+
+const ABNORMAL_FINISH_DRAIN_FRAMES: u8 = 4;
 
 pub struct StreamStart {
     pub headers: HeaderMap,
@@ -170,6 +173,9 @@ struct AttemptObs {
     saw_done: bool,
     saw_tool_calls: bool,
     inband_err_raw: Option<String>,
+    abnormal_finish_raw: Option<String>,
+    abnormal_drain_left: u8,
+    abnormal_drain_done: bool,
 }
 
 impl AttemptObs {
@@ -181,12 +187,56 @@ impl AttemptObs {
         guard.finish_reason = None;
     }
 
+    fn drain_complete(&self) -> bool {
+        self.inband_err_raw.is_some() || self.abnormal_drain_done
+    }
+
+    fn finalize_abnormal(&mut self) {
+        if self.abnormal_finish_raw.is_some() {
+            self.abnormal_drain_done = true;
+            if self.inband_err_raw.is_none() {
+                self.inband_err_raw = self.abnormal_finish_raw.take();
+            }
+        }
+    }
+
+    fn drain_abnormal_event(&mut self, evt: &[u8], guard: &mut UsageRecordGuard) {
+        for ln in evt.split(|&b| b == b'\n') {
+            if ln.is_empty() {
+                continue;
+            }
+            let start = ln.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(ln.len());
+            let s = &ln[start..];
+            if !s.starts_with(b"data:") {
+                continue;
+            }
+            let raw_p = &s[5..];
+            let ps = raw_p.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(raw_p.len());
+            let pe = raw_p.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(ps, |i| i + 1);
+            let payload = &raw_p[ps..pe];
+            if payload.is_empty() || payload.eq_ignore_ascii_case(b"[DONE]") {
+                self.finalize_abnormal();
+                return;
+            }
+            if let Ok(obj) = serde_json::from_slice::<Value>(payload) {
+                if let Some(u) = obj.get("usage").and_then(Value::as_object) {
+                    merge_usage_object(&mut guard.usage_map, u);
+                }
+            }
+        }
+        self.abnormal_drain_left = self.abnormal_drain_left.saturating_sub(1);
+        if self.abnormal_drain_left == 0 {
+            self.finalize_abnormal();
+        }
+    }
+
     fn progress_reached(&self, finish_reason: Option<&str>, usage: &Map<String, Value>) -> bool {
         if self.attempt_saw_progress || !self.tool_names.is_empty() {
             return true;
         }
-        let fr = normalize_finish_reason(finish_reason.map(|s| Value::String(s.to_owned())).as_ref());
-        if !fr.is_empty() && fr != "content_filter" {
+        let fr_val = finish_reason.map(|s| Value::String(s.to_owned()));
+        let fr = normalize_finish_reason(fr_val.as_ref());
+        if !fr.is_empty() && fr != "content_filter" && !is_error_finish_reason(fr_val.as_ref()) {
             return true;
         }
         if usage.values().any(|v| usage_int(Some(v)).is_some_and(|n| n > 0)) {
@@ -270,6 +320,13 @@ impl AttemptObs {
 
         let mut out = Vec::new();
         for evt in events {
+            if self.abnormal_finish_raw.is_some() {
+                self.drain_abnormal_event(&evt, guard);
+                if self.drain_complete() {
+                    break;
+                }
+                continue;
+            }
             if evt.starts_with(b":") {
                 let mut e = evt;
                 e.extend_from_slice(b"\n\n");
@@ -278,6 +335,7 @@ impl AttemptObs {
             }
             let mut cleaned_lines: Vec<Vec<u8>> = Vec::new();
             let mut any_changed = false;
+            let mut drop_evt = false;
 
             for ln in evt.split(|&b| b == b'\n') {
                 if ln.is_empty() {
@@ -308,14 +366,27 @@ impl AttemptObs {
                         self.inband_err_raw = Some(err_raw);
                     }
                     any_changed = true;
+                    drop_evt = true;
                     break;
                 }
                 if let Some(u) = obj.get("usage").and_then(Value::as_object) {
-                    for (k, v) in u {
-                        guard.usage_map.insert(k.clone(), v.clone());
-                    }
+                    merge_usage_object(&mut guard.usage_map, u);
                 }
                 if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+                    if let Some(abn) = choices
+                        .iter()
+                        .find(|c| is_error_finish_reason(c.get("finish_reason")))
+                    {
+                        let fr = abn
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error");
+                        self.abnormal_finish_raw = Some(abnormal_finish_error_json(fr));
+                        self.abnormal_drain_left = ABNORMAL_FINISH_DRAIN_FRAMES;
+                        guard.finish_reason = None;
+                        drop_evt = true;
+                        break;
+                    }
                     for ch in choices {
                         if let Some(fr) = ch.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             guard.finish_reason = Some(fr.to_owned());
@@ -352,6 +423,9 @@ impl AttemptObs {
                             self.attempt_saw_progress = true;
                         }
                     }
+                    if drop_evt {
+                        break;
+                    }
                 }
 
                 let mut cur_changed = false;
@@ -379,8 +453,11 @@ impl AttemptObs {
                 }
             }
 
-            if self.inband_err_raw.is_some() && cleaned_lines.is_empty() {
-                break;
+            if drop_evt || (self.inband_err_raw.is_some() && cleaned_lines.is_empty()) {
+                if self.inband_err_raw.is_some() {
+                    break;
+                }
+                continue;
             }
             let cleaned_evt = if any_changed {
                 let mut joined = cleaned_lines.join(b"\n".as_slice());
@@ -399,6 +476,9 @@ impl AttemptObs {
             if self.inband_err_raw.is_some() {
                 break;
             }
+        }
+        if flush && self.abnormal_finish_raw.is_some() {
+            self.finalize_abnormal();
         }
         out
     }
@@ -629,11 +709,16 @@ async fn drive_passthrough_stream(
                             return false;
                         }
                     }
-                    if obs.inband_err_raw.is_some() {
+                    if obs.drain_complete() {
                         break;
                     }
                 }
             }
+        }
+
+        if obs.abnormal_finish_raw.is_some() {
+            obs.finalize_abnormal();
+            transport_err = None;
         }
 
         if let Some(err_str) = transport_err {
@@ -660,7 +745,7 @@ async fn drive_passthrough_stream(
             }
         }
 
-        if obs.inband_err_raw.is_none() {
+        if !obs.drain_complete() {
             for evt in obs.feed_and_coalesce(&[], true, &ctx.cfg, &coal, &mut usage_guard) {
                 obs.total_events += 1;
                 if !obs.attempt_saw_progress {

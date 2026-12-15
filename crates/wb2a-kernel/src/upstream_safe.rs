@@ -195,6 +195,9 @@ pub async fn spawn_safe_stream_upstream(
                             continue;
                         }
                         RetryAction::Terminal { status, raw, usage_error, is_content_rejected } => {
+                            if let Some(u) = err.usage().and_then(Value::as_object) {
+                                wb2a_protocol::chat::merge_usage_object(&mut usage_guard.usage_map, u);
+                            }
                             usage_guard.terminal_error = Some(usage_error.clone());
                             usage_guard.record_now(false, Some(usage_error.clone()), None);
                             let err_ev = if is_content_rejected {
