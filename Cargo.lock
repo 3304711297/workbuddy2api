@@ -4842,7 +4842,7 @@ dependencies = [
 
 [[package]]
 name = "wb2a-atrest"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4857,7 +4857,7 @@ dependencies = [
 
 [[package]]
 name = "wb2a-kernel"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4887,7 +4887,7 @@ dependencies = [
 
 [[package]]
 name = "wb2a-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "parking_lot",
  "proptest",
@@ -4901,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "wb2a-sidecar"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "clap",
@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "wb2a-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -5469,7 +5469,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workbuddy2api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
