@@ -84,3 +84,11 @@ test('自动收口的前置条件仍是「无待跟项且无查询失败」', ()
     'Auto-close 步骤的 if 条件被改：可能在上游仍有新提交时误关 Issue'
   );
 });
+
+test('Windows runner 下 get_issue 必须剥离 CR 字符（防 $(...) 带入尾部 \\r）', () => {
+  const crStrips = code.match(/out=\$\{out\/\/\$'\\r'\/\}/g) ?? [];
+  assert.ok(
+    crStrips.length >= 3,
+    `三个 Issue 查询分支的 get_issue() 都应在 printf 前剥离 \\r，实际只有 ${crStrips.length} 处`
+  );
+});

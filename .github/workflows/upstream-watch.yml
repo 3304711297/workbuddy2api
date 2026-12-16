@@ -56,6 +56,7 @@ jobs:
           get_issue() {
             for i in 1 2 3; do
               if out=$(gh issue list --state open --label "upstream-watch" --limit 1 --json number --jq '.[0].number // ""'); then
+                out=${out//$'\r'/}
                 printf '%s' "$out"
                 return 0
               fi
@@ -84,6 +85,7 @@ jobs:
           get_issue() {
             for i in 1 2 3; do
               if out=$(gh issue list --state open --label "upstream-watch" --limit 1 --json number --jq '.[0].number // ""'); then
+                out=${out//$'\r'/}
                 printf '%s' "$out"
                 return 0
               fi
@@ -111,6 +113,7 @@ jobs:
           get_issue() {
             for i in 1 2 3; do
               if out=$(gh issue list --state open --label "upstream-watch" --limit 1 --json number --jq '.[0].number // ""'); then
+                out=${out//$'\r'/}
                 printf '%s' "$out"
                 return 0
               fi
