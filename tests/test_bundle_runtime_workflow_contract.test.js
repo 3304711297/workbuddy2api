@@ -3,7 +3,7 @@
 // 本文件锁五件事：
 //   ① release.yml 必须在 `npm run tauri build` 前执行 `npm run build:sidecar`，仅限 Windows 且禁止 continue-on-error；
 //   ② tauri.conf.json 仅打包 `binaries/workbuddy2api-core` 与 `{"../turing_helper.cjs": "turing_helper.cjs"}`；
-//   ③ ci.yml 通过 workflow_call 兼任发版前测试门禁，含 Windows 全量检查与轻量 ubuntu-latest 核心检查（无 Python / 无 tauri build）；
+//   ③ ci.yml 仅跑 Windows 检查，通过 workflow_call 兼任发版前测试门禁（无 Linux job / 无 Python / 无 tauri build）；
 //   ④ 已退役的 Python 内核模块、src-tauri/runtime/、prepare_bundle_runtime.py 不得回流仓库；
 //   ⑤ `.gitignore` 忽略 `src-tauri/binaries/*` 产物但保留 `!src-tauri/binaries/README.md`。
 
@@ -94,20 +94,10 @@ test('release.yml 在打包前构建 Rust 边车，且不包含任何 Python 步
   assert.ok(!/continue-on-error:\s*true/.test(step));
 });
 
-test('ci.yml 覆盖 Windows 全量与轻量 ubuntu-latest 核心检查，使用 Node + Rust，无 Python / tauri build', () => {
+test('ci.yml 仅跑 Windows 检查并通过 workflow_call 复用，使用 Node + Rust，无 Linux / Python / tauri build', () => {
   assert.match(ciCode, /workflow_call:/, 'ci.yml 应开放 workflow_call 供 release.yml 复用');
   assert.match(ciCode, /runs-on:\s*windows-latest/, 'ci.yml 必须保留 windows-latest 检查');
-  assert.match(ciCode, /runs-on:\s*ubuntu-latest/, 'ci.yml 应保留轻量 ubuntu-latest 核心检查');
-  assert.match(
-    ciCode,
-    /cargo clippy --workspace --exclude workbuddy2api --all-targets --locked -- -D warnings/,
-    'Linux job 应对除 Tauri GUI 宿主外的所有 crate 执行严格 clippy'
-  );
-  assert.match(
-    ciCode,
-    /cargo test --workspace --exclude workbuddy2api --locked/,
-    'Linux job 应对除 Tauri GUI 宿主外的所有 crate 执行 cargo test'
-  );
+  assert.ok(!/ubuntu-latest|ci-linux|checks-linux/i.test(ciCode), 'ci.yml 应移除 Linux CI job');
   assert.ok(!/setup-python|pip\s+install|pytest|\.py\b/i.test(ciCode), 'ci.yml 不应再依赖 Python / pytest');
   assert.ok(!/tauri\s+build/.test(ciCode), 'ci.yml 仍不得出现 tauri build');
   assert.ok(ciCode.includes('build-sidecar.mjs --dev'), 'ci.yml 应预编译 dev sidecar');

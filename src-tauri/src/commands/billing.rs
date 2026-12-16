@@ -385,7 +385,7 @@ pub fn parse_model_tags_and_badges(raw_tags: Option<&Vec<serde_json::Value>>, so
 
 #[tauri::command]
 pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
-    let st = load_accounts_state();
+    let st = load_accounts_state()?;
     let mut session = st
         .accounts
         .get(&st.active_uid)
@@ -636,7 +636,7 @@ fn parse_usage_query_response(status: u16, raw_text: &str) -> Result<serde_json:
 
 #[tauri::command]
 pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
-    let st = load_accounts_state();
+    let st = load_accounts_state()?;
     let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
     let mut session = st
         .accounts

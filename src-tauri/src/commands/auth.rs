@@ -192,7 +192,7 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
                                     auth_val,
                                     auth_received_at_ms,
                                 );
-                                let guard = super::shared::lock_accounts();
+                                let guard = super::shared::lock_accounts()?;
                                 let mut st = load_accounts_state_locked(&guard);
                                 st.active_uid = uid.clone();
                                 st.accounts.insert(uid, full_session);
@@ -215,7 +215,7 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
 
 #[tauri::command]
 pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
-    let st = load_accounts_state();
+    let st = load_accounts_state()?;
     let mut list = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -265,7 +265,7 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
 
 #[tauri::command]
 pub fn accounts_switch(uid: String) -> Result<String, String> {
-    let guard = super::shared::lock_accounts();
+    let guard = super::shared::lock_accounts()?;
     let mut st = load_accounts_state_locked(&guard);
     if !st.accounts.contains_key(&uid) {
         return Err(format!("账号不存在: {uid}"));
@@ -277,7 +277,7 @@ pub fn accounts_switch(uid: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn accounts_delete(uid: String) -> Result<String, String> {
-    let guard = super::shared::lock_accounts();
+    let guard = super::shared::lock_accounts()?;
     let mut st = load_accounts_state_locked(&guard);
     st.accounts.remove(&uid);
     if st.active_uid == uid {
@@ -344,12 +344,20 @@ fn is_definitive_refresh_dead(
 }
 
 fn mark_account_invalid_reason(uid: &str, detail: &str) {
-    let guard = super::shared::lock_accounts();
+    let guard = match super::shared::lock_accounts() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[mark_account_invalid_reason] {e}");
+            return;
+        }
+    };
     let mut st = load_accounts_state_locked(&guard);
     if let Some(session) = st.accounts.get_mut(uid) {
         if let Some(auth_obj) = session.get_mut("auth").and_then(|v| v.as_object_mut()) {
             auth_obj.insert("invalidReason".into(), serde_json::json!(detail));
-            let _ = save_accounts_state_locked(&guard, &st);
+            if let Err(e) = save_accounts_state_locked(&guard, &st) {
+                eprintln!("[mark_account_invalid_reason] 保存失败: {e}");
+            }
         }
     }
 }
@@ -379,7 +387,7 @@ async fn refresh_headers_for_account(
 #[tauri::command]
 pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, String> {
     let (target_uid, refresh_token, auth_snap, acct_snap, upstream_base) = {
-        let guard = super::shared::lock_accounts();
+        let guard = super::shared::lock_accounts()?;
         let st = load_accounts_state_locked(&guard);
         let target_uid = uid.unwrap_or_else(|| st.active_uid.clone());
         let mut session = st
@@ -440,7 +448,7 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
 
     if let Some(new_data) = body.get("data") {
         // await 返回后重新持锁读取最新 accounts.json，避免覆盖并发期间的切换/删除/新增
-        let guard = super::shared::lock_accounts();
+        let guard = super::shared::lock_accounts()?;
         let mut st = load_accounts_state_locked(&guard);
         let session = st
             .accounts

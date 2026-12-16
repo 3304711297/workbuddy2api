@@ -363,7 +363,14 @@ impl CredentialManager {
             cache.token_fp.clear();
             return (String::new(), HashMap::new());
         }
-        let _file_guard = self.lock_accounts_file();
+        let _file_guard = match self.lock_accounts_file() {
+            Ok(guard) => guard,
+            Err(e) => {
+                self.storage.write_log(LogLevel::Info, &format!("[auth] {e}"));
+                let cache = self.accounts_cache.lock();
+                return (cache.active_uid.clone(), cache.accounts.clone());
+            }
+        };
         let Some(sig) = file_sig(&acc_path) else {
             let mut cache = self.accounts_cache.lock();
             cache.sig = None;
@@ -413,18 +420,26 @@ impl CredentialManager {
         (cache.active_uid.clone(), cache.accounts.clone())
     }
 
-    fn lock_accounts_file(&self) -> (Option<CrossProcessFileLock>, parking_lot::MutexGuard<'_, ()>) {
+    fn lock_accounts_file(
+        &self,
+    ) -> Result<(CrossProcessFileLock, parking_lot::MutexGuard<'_, ()>), String> {
+        let acc_path = self.storage.paths().accounts_file();
         let in_process = self.accounts_lock.lock();
-        let cross_process = acquire_cross_process_file_lock(&self.storage.paths().accounts_file()).ok();
+        let cross_process = acquire_cross_process_file_lock(&acc_path).map_err(|e| {
+            format!(
+                "锁定 accounts.json 失败 ({}.lock): {e}",
+                acc_path.display()
+            )
+        })?;
         // Tuple elements drop in declaration order: OS lock drops before in-process mutex.
-        (cross_process, in_process)
+        Ok((cross_process, in_process))
     }
 
     fn read_raw_active_session(&self) -> Result<Value, String> {
         let acc_path = self.storage.paths().accounts_file();
         if acc_path.is_file() {
             let raw_opt = {
-                let _guard = self.lock_accounts_file();
+                let _guard = self.lock_accounts_file()?;
                 read_text_strip_bom(&acc_path).ok()
             };
             if let Some(raw) = raw_opt {
@@ -505,7 +520,14 @@ impl CredentialManager {
         if !p.is_file() {
             return false;
         }
-        let _guard = self.lock_accounts_file();
+        let _guard = match self.lock_accounts_file() {
+            Ok(g) => g,
+            Err(e) => {
+                self.storage.write_log(LogLevel::Info, &format!("[auth] {e}"));
+                // accounts.json 已存在但加锁失败时按受管模式 fail-closed，禁止静默回退到 legacy .info。
+                return true;
+            }
+        };
         read_text_strip_bom(&p)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -513,9 +535,19 @@ impl CredentialManager {
     }
 
     pub fn switch_active_account(&self, uid: &str) -> bool {
+        let acc_path = self.storage.paths().accounts_file();
+        if !acc_path.is_file() {
+            return false;
+        }
         let ok = {
-            let _guard = self.lock_accounts_file();
-            let acc_path = self.storage.paths().accounts_file();
+            let _guard = match self.lock_accounts_file() {
+                Ok(g) => g,
+                Err(e) => {
+                    self.storage
+                        .write_log(LogLevel::Info, &format!("[auth] 切换活跃账号失败：{e}"));
+                    return false;
+                }
+            };
             if !acc_path.is_file() {
                 return false;
             }
@@ -556,8 +588,20 @@ impl CredentialManager {
         if uid.is_empty() {
             return;
         }
-        let _guard = self.lock_accounts_file();
         let acc_path = self.storage.paths().accounts_file();
+        if !acc_path.is_file() {
+            return;
+        }
+        let _guard = match self.lock_accounts_file() {
+            Ok(g) => g,
+            Err(e) => {
+                self.storage.write_log(
+                    LogLevel::Info,
+                    &format!("[auth] 记录账号 {uid} 失效原因失败：{e}"),
+                );
+                return;
+            }
+        };
         if !acc_path.is_file() {
             return;
         }
@@ -603,7 +647,7 @@ impl CredentialManager {
     }
 
     fn save_refreshed_auth(&self, target_uid: &str, new_auth: &Value) -> Result<(), String> {
-        let _guard = self.lock_accounts_file();
+        let _guard = self.lock_accounts_file()?;
         let acc_path = self.storage.paths().accounts_file();
         let mut active_uid = String::new();
         let mut wrote_managed = false;
@@ -1193,6 +1237,81 @@ mod tests {
             assert_eq!(std::fs::metadata(&acc_path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(&legacy_path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accounts_lock_failure_fails_closed_without_unlocked_reads_or_writes() {
+        let dir = std::env::temp_dir().join(format!("wb2a_auth_lock_fail_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let acc_path = dir.join("accounts.json");
+        let legacy_path = dir.join("workbuddy-desktop.info");
+        let log_path = dir.join("converter.log");
+
+        let acc_raw = serde_json::json!({
+            "active_uid": "u1",
+            "accounts": {
+                "u1": {
+                    "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                    "account": {"uid": "u1"}
+                },
+                "u2": {
+                    "auth": {"accessToken": "at-u2-orig", "refreshToken": "rt2"},
+                    "account": {"uid": "u2"}
+                }
+            }
+        })
+        .to_string();
+        let legacy_raw = serde_json::json!({
+            "auth": {"accessToken": "at-legacy-u1", "refreshToken": "rt1"},
+            "account": {"uid": "u1"}
+        })
+        .to_string();
+        std::fs::write(&acc_path, &acc_raw).unwrap();
+        std::fs::write(&legacy_path, &legacy_raw).unwrap();
+
+        // Create a directory at <accounts.json>.lock so OS lock acquisition fails on all platforms/privileges.
+        std::fs::create_dir_all(wb2a_types::fs_util::cross_process_lock_path(&acc_path)).unwrap();
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            log_path: Some(log_path.clone()),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+        assert!(
+            mgr.read_raw_active_session().is_err(),
+            "lock failure must refuse unlocked read and avoid falling back to legacy .info"
+        );
+        assert!(
+            mgr.accounts_file_is_managed(),
+            "lock failure on existing accounts.json must stay fail-closed"
+        );
+        assert!(
+            mgr.list_all_accounts().is_empty(),
+            "lock failure must not leak uncached unlocked reads or fall back to legacy .info"
+        );
+        assert!(
+            !mgr.switch_active_account("u2"),
+            "lock failure must refuse unlocked account switch"
+        );
+        mgr.set_invalid_reason("u1", Some("revoked"));
+        assert!(
+            mgr.save_refreshed_auth("u1", &serde_json::json!({"accessToken": "rogue"}))
+                .is_err(),
+            "lock failure must fail closed on save_refreshed_auth"
+        );
+
+        assert_eq!(std::fs::read_to_string(&acc_path).unwrap(), acc_raw);
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_raw);
+        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log_text.contains("锁定 accounts.json 失败"),
+            "lock failure should be explicitly logged: {log_text}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

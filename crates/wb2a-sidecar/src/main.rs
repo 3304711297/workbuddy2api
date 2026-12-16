@@ -57,8 +57,10 @@ struct Cli {
     snapshots_keep: Option<usize>,
     #[arg(long, default_value_t = false)]
     desensitize: bool,
+    /// Enable reading Windows host desktop credentials under `/mnt/c/Users/<current_unix_user>` in WSL.
     #[arg(long, default_value_t = false)]
     wsl: bool,
+    /// In WSL, scan all non-system `/mnt/c/Users/*` profiles instead of only the current Linux username (use when Windows username differs from Linux username).
     #[arg(long, default_value_t = false)]
     scan_all_users: bool,
     #[arg(long, overrides_with = "no_repair_stream_tools")]
@@ -259,7 +261,12 @@ fn parse_log_level(raw: &str) -> LogLevel {
     }
 }
 
-fn run_preflight(storage: &StorageService, cred: &CredentialManager, legacy: Option<&PathBuf>) {
+fn run_preflight(
+    storage: &StorageService,
+    cred: &CredentialManager,
+    legacy: Option<&PathBuf>,
+    wsl_single_user_only: bool,
+) {
     eprintln!("==== 预检 ====");
     eprintln!("平台      : {}", std::env::consts::OS);
     eprintln!("内核      : workbuddy2api-core (Rust)");
@@ -284,6 +291,11 @@ fn run_preflight(storage: &StorageService, cred: &CredentialManager, legacy: Opt
         Err(e) => {
             eprintln!("\n[警告] 未找到可用登录凭据。请在桌面端完成登录（CodeBuddy/WorkBuddy）。");
             eprintln!("[警告] 读取凭据失败：{e}");
+            if wsl_single_user_only {
+                eprintln!(
+                    "[提示] WSL 默认仅扫描与当前 Linux 同名的 Windows 用户目录；若 Windows 与 Linux 用户名不一致，请显式加 --scan-all-users（或设置 WORKBUDDY2API_SCAN_ALL_USERS=1）。"
+                );
+            }
         }
     }
     let _ = storage;
@@ -403,8 +415,9 @@ async fn main() {
     }
     let cred = Arc::new(cred_inst);
 
+    let wsl_single_user_only = !scan_all_users && (args.wsl || is_wsl());
     if !args.skip_check {
-        run_preflight(&storage, &cred, legacy_auth.as_ref());
+        run_preflight(&storage, &cred, legacy_auth.as_ref(), wsl_single_user_only);
     }
 
     let max_body_mb = env_f64("MAX_BODY_MB", 16.0);

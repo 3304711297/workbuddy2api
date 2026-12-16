@@ -96,10 +96,13 @@ pub(super) fn decode_desktop_info_session(
     Some((uid, val, decrypted_ok))
 }
 
-pub(super) fn load_accounts_state_locked(_guard: &AccountsLockGuard) -> AccountsState {
-    let p = accounts_db_path();
+fn load_accounts_state_at_locked(
+    _guard: &AccountsLockGuard,
+    p: &Path,
+    desktop_info: Option<&Path>,
+) -> AccountsState {
     if p.exists() {
-        if let Ok(raw) = read_text_strip_bom(&p) {
+        if let Ok(raw) = read_text_strip_bom(p) {
             if let Ok(mut st) = serde_json::from_str::<AccountsState>(&raw) {
                 for val in st.accounts.values_mut() {
                     let _ = ensure_session_decrypted(val);
@@ -115,14 +118,22 @@ pub(super) fn load_accounts_state_locked(_guard: &AccountsLockGuard) -> Accounts
         accounts: HashMap::new(),
     };
 
-    let desktop_info = desktop_auth_info_path();
-    if desktop_info.exists() {
-        if let Ok(raw) = read_text_strip_bom(&desktop_info) {
-            if let Some((uid_str, val, decrypted_ok)) = decode_desktop_info_session(&raw, None) {
-                state.active_uid = uid_str.clone();
-                state.accounts.insert(uid_str, val);
-                if decrypted_ok {
-                    save_accounts_state_locked(_guard, &state).ok();
+    if let Some(desktop_info) = desktop_info {
+        if desktop_info.exists() {
+            if let Ok(raw) = read_text_strip_bom(desktop_info) {
+                if let Some((uid_str, val, decrypted_ok)) = decode_desktop_info_session(&raw, None) {
+                    state.active_uid = uid_str.clone();
+                    state.accounts.insert(uid_str, val);
+                    if decrypted_ok {
+                        if let Err(e) =
+                            save_accounts_state_at_locked(_guard, p, Some(desktop_info), &state)
+                        {
+                            eprintln!(
+                                "[load_accounts_state] 初始化写入 {} 失败: {e}",
+                                p.display()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -131,26 +142,49 @@ pub(super) fn load_accounts_state_locked(_guard: &AccountsLockGuard) -> Accounts
     state
 }
 
-pub(super) fn load_accounts_state() -> AccountsState {
-    let guard = lock_accounts();
-    load_accounts_state_locked(&guard)
+pub(super) fn load_accounts_state_locked(_guard: &AccountsLockGuard) -> AccountsState {
+    let desktop_info = desktop_auth_info_path();
+    load_accounts_state_at_locked(_guard, &accounts_db_path(), Some(&desktop_info))
+}
+
+#[cfg(test)]
+pub(super) fn load_accounts_state_at(
+    p: &Path,
+    desktop_info: Option<&Path>,
+) -> Result<AccountsState, String> {
+    let guard = lock_accounts_at(p)?;
+    Ok(load_accounts_state_at_locked(&guard, p, desktop_info))
+}
+
+pub(super) fn load_accounts_state() -> Result<AccountsState, String> {
+    let guard = lock_accounts()?;
+    Ok(load_accounts_state_locked(&guard))
 }
 
 static ACCOUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(super) struct AccountsLockGuard {
     // Drop OS file lock before releasing the in-process mutex.
-    _cross_process: Option<wb2a_types::CrossProcessFileLock>,
+    _cross_process: wb2a_types::CrossProcessFileLock,
     _in_process: std::sync::MutexGuard<'static, ()>,
 }
 
-pub(super) fn lock_accounts() -> AccountsLockGuard {
+pub(super) fn lock_accounts_at(db_path: &Path) -> Result<AccountsLockGuard, String> {
     let in_process = ACCOUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let cross_process = wb2a_types::acquire_cross_process_file_lock(&accounts_db_path()).ok();
-    AccountsLockGuard {
+    let cross_process = wb2a_types::acquire_cross_process_file_lock(db_path).map_err(|e| {
+        format!(
+            "锁定账号凭据文件失败 ({}.lock): {e}",
+            db_path.display()
+        )
+    })?;
+    Ok(AccountsLockGuard {
         _cross_process: cross_process,
         _in_process: in_process,
-    }
+    })
+}
+
+pub(super) fn lock_accounts() -> Result<AccountsLockGuard, String> {
+    lock_accounts_at(&accounts_db_path())
 }
 
 /// 安全原子写入文件（委托 `wb2a_types::fs_util`）。
@@ -163,20 +197,22 @@ pub(crate) fn atomic_write_secret_file(target: &Path, content: &str) -> std::io:
     wb2a_types::fs_util::atomic_write_secret_file(target, content)
 }
 
-pub(super) fn save_accounts_state_locked(
+pub(super) fn save_accounts_state_at_locked(
     _guard: &AccountsLockGuard,
+    p: &Path,
+    desktop_info: Option<&Path>,
     st: &AccountsState,
 ) -> Result<(), String> {
-    let p = accounts_db_path();
     let raw = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
-    atomic_write_secret_file(&p, &raw).map_err(|e| e.to_string())?;
+    atomic_write_secret_file(p, &raw).map_err(|e| e.to_string())?;
 
     // 如果有活跃账号，同步写回到 workbuddy-desktop.info 保证外部 converter 无缝可用
     if !st.active_uid.is_empty() {
-        if let Some(active_val) = st.accounts.get(&st.active_uid) {
-            let target_path = desktop_auth_info_path();
+        if let (Some(target_path), Some(active_val)) =
+            (desktop_info, st.accounts.get(&st.active_uid))
+        {
             if let Ok(out) = serde_json::to_string_pretty(active_val) {
-                let _ = atomic_write_secret_file(&target_path, &out);
+                let _ = atomic_write_secret_file(target_path, &out);
             }
         }
     }
@@ -184,9 +220,27 @@ pub(super) fn save_accounts_state_locked(
     Ok(())
 }
 
+pub(super) fn save_accounts_state_locked(
+    _guard: &AccountsLockGuard,
+    st: &AccountsState,
+) -> Result<(), String> {
+    let desktop_info = desktop_auth_info_path();
+    save_accounts_state_at_locked(_guard, &accounts_db_path(), Some(&desktop_info), st)
+}
+
+#[cfg(test)]
+pub(super) fn save_accounts_state_at(
+    p: &Path,
+    desktop_info: Option<&Path>,
+    st: &AccountsState,
+) -> Result<(), String> {
+    let guard = lock_accounts_at(p)?;
+    save_accounts_state_at_locked(&guard, p, desktop_info, st)
+}
+
 #[allow(dead_code)]
 pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
-    let guard = lock_accounts();
+    let guard = lock_accounts()?;
     save_accounts_state_locked(&guard, st)
 }
 
@@ -366,5 +420,39 @@ mod tests {
             "auth": { "accessToken": fake_env }
         });
         assert!(ensure_session_decrypted(&mut encrypted).is_err());
+    }
+
+    #[test]
+    fn accounts_lock_failure_refuses_unlocked_read_and_write() {
+        let dir = std::env::temp_dir().join(format!("wb2a_tauri_lock_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let acc_path = dir.join("accounts.json");
+        let original = r#"{"active_uid":"u1","accounts":{"u1":{"account":{"uid":"u1"}}}}"#;
+        std::fs::write(&acc_path, original).unwrap();
+
+        // 把 <accounts.json>.lock 建为目录，使跨进程文件锁在所有 OS/权限下必败
+        std::fs::create_dir_all(wb2a_types::cross_process_lock_path(&acc_path)).unwrap();
+
+        assert!(lock_accounts_at(&acc_path).is_err(), "加锁失败时不得返回有效锁守卫");
+        assert!(
+            load_accounts_state_at(&acc_path, None).is_err(),
+            "加锁失败时不得降级无锁读取"
+        );
+        let replacement = AccountsState {
+            active_uid: "u2".to_string(),
+            accounts: HashMap::new(),
+        };
+        assert!(
+            save_accounts_state_at(&acc_path, None, &replacement).is_err(),
+            "加锁失败时不得降级无锁写入"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&acc_path).unwrap(),
+            original,
+            "加锁失败不得破坏原有 accounts.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
