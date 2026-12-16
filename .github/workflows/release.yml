@@ -182,7 +182,9 @@ jobs:
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: ${{ steps.ver.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          # tag 已存在（push tag 触发）时不得传 SHA 形式的 target_commitish：
+          # 若 main 后续合入过 .github/workflows/* 改动，GitHub REST API 会把 SHA 与 main 对比并因 GITHUB_TOKEN 无 workflows:write 返回 403。
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           generate_release_notes: true
           files: |
             src-tauri/target/release/bundle/nsis/*.exe

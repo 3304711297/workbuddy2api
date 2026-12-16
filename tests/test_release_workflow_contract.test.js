@@ -185,4 +185,8 @@ test('release.yml 单 Job 运行并复用已通过的 ci.yml 结果，未通过�
   const verAt = releaseCode.indexOf('id: ver');
   const installAt = releaseCode.indexOf('npm ci');
   assert.ok(verAt !== -1 && installAt !== -1 && verAt < installAt, '版本校验应先于 npm ci 快速失败');
+  assert.ok(
+    !/target_commitish:\s*\$\{\{\s*github\.sha\s*\}\}/.test(releaseCode),
+    'push tag 触发时不得无条件传入 target_commitish: github.sha（main 若推进了 workflow 会触发 GitHub 403）'
+  );
 });
