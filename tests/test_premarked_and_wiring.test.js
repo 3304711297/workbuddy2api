@@ -62,14 +62,27 @@ test('billing.rs EFFORT_CATALOG matches official effort matrix and kernel passes
   assert.ok(!prepRs.includes('EFFORT_WHITELIST') && !prepRs.includes('SUPPORTED_EFFORTS'));
 });
 
+function collectRustFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectRustFiles(full));
+    } else if (entry.name.endsWith('.rs')) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
 test('kernel and Tauri host upstream calls use region-aware base resolution without hardcoded CN URL', () => {
   const kernelSrcDir = path.join(ROOT, 'crates', 'wb2a-kernel', 'src');
-  for (const name of fs.readdirSync(kernelSrcDir).sort()) {
-    if (!name.endsWith('.rs')) continue;
-    const src = fs.readFileSync(path.join(kernelSrcDir, name), 'utf8');
+  for (const full of collectRustFiles(kernelSrcDir)) {
+    const rel = path.relative(kernelSrcDir, full);
+    const src = fs.readFileSync(full, 'utf8');
     assert.ok(
       !src.includes('https://copilot.tencent.com'),
-      `${name} 不得硬编码国内站 URL（真源仅限 wb2a-types::accounts::UPSTREAM_BASE_CN）`
+      `${rel} 不得硬编码国内站 URL（真源仅限 wb2a-types::accounts::UPSTREAM_BASE_CN）`
     );
   }
 
@@ -78,10 +91,15 @@ test('kernel and Tauri host upstream calls use region-aware base resolution with
     assert.ok(src.includes('resolve_upstream_url('), `${mod} 缺少 resolve_upstream_url 区域判定`);
   }
 
-  assert.ok(read('crates/wb2a-kernel/src/auth.rs').split('upstream_base_for(').length - 1 >= 2);
+  assert.ok(
+    (
+      read('crates/wb2a-kernel/src/auth/helpers.rs')
+      + read('crates/wb2a-kernel/src/auth/refresh.rs')
+    ).split('upstream_base_for(').length - 1 >= 2
+  );
   assert.ok(read('crates/wb2a-kernel/src/models.rs').includes('upstream_base_for('));
   assert.ok(read('crates/wb2a-kernel/src/billing.rs').includes('upstream_base_for('));
-  assert.ok(read('crates/wb2a-kernel/src/rotator.rs').includes('upstream_base_for('));
+  assert.ok(read('crates/wb2a-kernel/src/rotator/restriction.rs').includes('upstream_base_for('));
 
   const authCmd = read('src-tauri/src/commands/auth.rs');
   const billingCmd = read('src-tauri/src/commands/billing.rs');

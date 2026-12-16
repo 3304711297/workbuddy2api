@@ -15,6 +15,9 @@ use wb2a_types::fs_util::{atomic_write_file, atomic_write_secret_file, read_text
 use wb2a_types::models::GPT_PREMARKED;
 
 const USAGE_RING_MAX: usize = 50_000;
+pub const USAGE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub const USAGE_LOG_KEEP_BYTES: usize = 5 * 1024 * 1024;
+pub const USAGE_LOG_RETENTION_DAYS: i64 = 30;
 const SNAPSHOT_BODY_MAX_CHARS: usize = 32_768;
 const AVAILABILITY_THROTTLE_MS: i64 = 300_000;
 
@@ -202,6 +205,9 @@ fn load_cached_map(cache: &Mutex<CachedJsonMap>, path: &Path, force: bool) -> Ma
 
 pub struct StorageService {
     paths: KernelPaths,
+    usage_max_bytes: u64,
+    usage_keep_bytes: usize,
+    usage_retention_days: i64,
     settings_cache: Mutex<CachedJsonMap>,
     model_settings_cache: Mutex<CachedJsonMap>,
     availability_cache: Mutex<CachedJsonMap>,
@@ -214,6 +220,9 @@ impl StorageService {
     pub fn new(paths: KernelPaths) -> Self {
         Self {
             paths,
+            usage_max_bytes: USAGE_LOG_MAX_BYTES,
+            usage_keep_bytes: USAGE_LOG_KEEP_BYTES,
+            usage_retention_days: USAGE_LOG_RETENTION_DAYS,
             settings_cache: Mutex::new(CachedJsonMap::default()),
             model_settings_cache: Mutex::new(CachedJsonMap::default()),
             availability_cache: Mutex::new(CachedJsonMap::default()),
@@ -221,6 +230,18 @@ impl StorageService {
             snap_state: Mutex::new(SnapState::default()),
             log_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_usage_limits(
+        mut self,
+        max_bytes: u64,
+        keep_bytes: usize,
+        retention_days: i64,
+    ) -> Self {
+        self.usage_max_bytes = max_bytes;
+        self.usage_keep_bytes = keep_bytes;
+        self.usage_retention_days = retention_days;
+        self
     }
 
     pub fn paths(&self) -> &KernelPaths {
@@ -339,6 +360,90 @@ impl StorageService {
         }
     }
 
+    fn read_usage_tail_for_compaction(path: &Path, max_read_bytes: u64) -> Option<String> {
+        use std::io::Read;
+        let mut f = OpenOptions::new().read(true).open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let cap = max_read_bytes.max(1024);
+        let mut buf = Vec::with_capacity(len.min(cap) as usize);
+        if len > cap {
+            if f.seek(SeekFrom::End(-(cap as i64))).is_err() || f.read_to_end(&mut buf).is_err() {
+                return None;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                buf.drain(..=pos);
+            } else {
+                buf.clear();
+            }
+        } else if f.read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    fn compact_usage_log_locked(
+        state: &mut UsageRingState,
+        path: &Path,
+        max_bytes: u64,
+        keep_bytes: usize,
+        retention_days: i64,
+        now_ms: i64,
+    ) {
+        let read_window = max_bytes
+            .max(keep_bytes as u64)
+            .saturating_mul(2)
+            .max(16 * 1024 * 1024);
+        let Some(raw) = Self::read_usage_tail_for_compaction(path, read_window) else {
+            return;
+        };
+        let cutoff_ms = if retention_days > 0 {
+            now_ms.saturating_sub(retention_days.saturating_mul(86_400_000))
+        } else {
+            i64::MIN
+        };
+
+        let mut surviving: Vec<&str> = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let ts = val.get("ts").and_then(Value::as_i64).unwrap_or(0);
+            if ts >= cutoff_ms {
+                surviving.push(trimmed);
+            }
+        }
+
+        let target_keep = keep_bytes.max(1);
+        let mut kept_rev: Vec<&str> = Vec::new();
+        let mut total_bytes = 0usize;
+        for &ln in surviving.iter().rev() {
+            let line_bytes = ln.len() + 1;
+            if !kept_rev.is_empty() && total_bytes + line_bytes > target_keep {
+                break;
+            }
+            total_bytes += line_bytes;
+            kept_rev.push(ln);
+        }
+        kept_rev.reverse();
+        let mut compacted = kept_rev.join("\n");
+        if !compacted.is_empty() {
+            compacted.push('\n');
+        }
+
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let archive_path = path.with_file_name(format!("{name}.1"));
+            let _ = std::fs::copy(path, &archive_path);
+        }
+
+        if atomic_write_secret_file(path, &compacted).is_ok() {
+            state.pos = compacted.len() as u64;
+        }
+    }
+
     pub fn record_usage(&self, params: UsageWriteParams, snap_ctx: Option<&SnapshotContext>) {
         if let Some(ctx) = snap_ctx {
             let _ = self.record_snapshot(
@@ -421,6 +526,16 @@ impl StorageService {
         });
         if let Ok(meta) = std::fs::metadata(path) {
             state.pos = meta.len();
+            if self.usage_max_bytes > 0 && meta.len() > self.usage_max_bytes {
+                Self::compact_usage_log_locked(
+                    &mut state,
+                    path,
+                    self.usage_max_bytes,
+                    self.usage_keep_bytes,
+                    self.usage_retention_days,
+                    now_ms,
+                );
+            }
         }
     }
 
@@ -801,6 +916,73 @@ mod tests {
         assert!(!stor.effective_unavailable("u1").contains("gpt-5.4"));
         stor.mark_model_unavailable("glm-5.3", "u1");
         assert!(stor.effective_unavailable("u1").contains("glm-5.3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_log_rotates_and_prunes_stale_records_within_size_cap() {
+        let dir = std::env::temp_dir().join(format!("wb2a_stor_rot_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("usage.jsonl");
+        let now_ms = now_epoch_ms();
+        let old_ts = now_ms - 45 * 86_400_000;
+        let recent_ts = now_ms - 3_600_000;
+
+        let mut seed = String::new();
+        for i in 0..8 {
+            seed.push_str(&format!(
+                "{{\"ts\":{old_ts},\"model\":\"old-model-{i}\",\"ok\":true,\"input_tokens\":10,\"output_tokens\":5,\"latency_ms\":100}}\n"
+            ));
+        }
+        for i in 0..4 {
+            seed.push_str(&format!(
+                "{{\"ts\":{recent_ts},\"model\":\"recent-model-{i}\",\"ok\":true,\"input_tokens\":10,\"output_tokens\":5,\"latency_ms\":100}}\n"
+            ));
+        }
+        std::fs::write(&usage_path, seed).unwrap();
+
+        let stor = StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            usage_log: Some(usage_path.clone()),
+            ..Default::default()
+        })
+        .with_usage_limits(600, 350, 30);
+
+        stor.record_usage(
+            UsageWriteParams {
+                model: "fresh-model".into(),
+                ok: true,
+                input_tokens: Some(12),
+                output_tokens: Some(8),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let content = std::fs::read_to_string(&usage_path).unwrap();
+        assert!(
+            content.len() <= 350,
+            "usage.jsonl must compact below keep_bytes (350), got {} bytes",
+            content.len()
+        );
+        assert!(!content.contains("old-model-"), "records older than retention_days must be pruned");
+        assert!(content.contains("fresh-model"), "newest record must be retained");
+        for line in content.lines() {
+            assert!(
+                serde_json::from_str::<Value>(line).is_ok(),
+                "compaction must preserve valid JSONL lines: {line}"
+            );
+        }
+        assert!(
+            dir.join("usage.jsonl.1").exists(),
+            "single rolling archive usage.jsonl.1 should be written"
+        );
+        assert!(
+            !dir.join("usage.jsonl.2").exists(),
+            "archive count must stay bounded to 1 generation"
+        );
+        let rolling = stor.rolling_usage("fresh-model").unwrap();
+        assert_eq!(rolling["reqsToday"], 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

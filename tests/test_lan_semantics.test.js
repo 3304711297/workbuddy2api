@@ -22,7 +22,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
 const INDEX_HTML = JS('src/views/SettingsView.svelte');
-const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
+const PROXY_RS = JS('src-tauri/src/commands/proxy/lifecycle.rs');
 
 // 局域网开关所在区块（用于后续断言的局部窗口）
 function lanSection() {

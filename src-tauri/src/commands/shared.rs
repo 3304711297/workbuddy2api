@@ -24,14 +24,7 @@ pub(super) fn env_compat(suffix: &str) -> Option<String> {
 // 统一 HTTP 客户端构造：本机环回直连优先
 // ---------------------------------------------------------------------------
 
-/// 构造「绕过一切系统/环境代理」的 reqwest 客户端，专用于访问本机环回地址（127.0.0.1 等）。
-///
-/// 背景：reqwest 默认 `trust_env` 会读取 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`。
-/// 用户环境全局设置了 `ALL_PROXY=http://127.0.0.1:3067`（Karing 混合端口），
-/// 导致访问本机反代 `/health`、`/v1/chat/completions` 时也被送去 3067；
-/// 一旦 Karing 未连接节点，3067 虽在监听但上游超时，健康检查就会挂起，
-/// 表现为「必须开代理才能启动内核」。绕过代理即可彻底摆脱该依赖。
-pub(super) fn local_client(timeout_secs: u64) -> reqwest::Client {
+fn build_no_proxy_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(timeout_secs))
@@ -39,16 +32,45 @@ pub(super) fn local_client(timeout_secs: u64) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// 构造「绕过一切系统/环境代理」的 reqwest 客户端，专用于访问本机环回地址（127.0.0.1 等）。
+///
+/// 背景：reqwest 默认 `trust_env` 会读取 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`；
+/// 按常用超时档位通过 `OnceLock` 复用客户端实例，保留连接池与 SChannel 上下文。
+pub(super) fn local_client(timeout_secs: u64) -> reqwest::Client {
+    use std::sync::OnceLock;
+    static LOCAL_8: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_10: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_20: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_30: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_120: OnceLock<reqwest::Client> = OnceLock::new();
+
+    match timeout_secs {
+        8 => LOCAL_8.get_or_init(|| build_no_proxy_client(8)).clone(),
+        10 => LOCAL_10.get_or_init(|| build_no_proxy_client(10)).clone(),
+        20 => LOCAL_20.get_or_init(|| build_no_proxy_client(20)).clone(),
+        30 => LOCAL_30.get_or_init(|| build_no_proxy_client(30)).clone(),
+        120 => LOCAL_120.get_or_init(|| build_no_proxy_client(120)).clone(),
+        other => build_no_proxy_client(other),
+    }
+}
+
 /// 构造访问腾讯上游（copilot.tencent.com / www.workbuddy.ai）的客户端。
 ///
-/// 两个域名均可直连，无需也不应经过代理；同样显式绕过环境代理，
-/// 避免因代理节点故障导致账号刷新 / 配额查询失败。
+/// 两个域名均可直连，无需也不应经过代理；同样显式绕过环境代理并按超时档位复用连接池。
 pub(super) fn upstream_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    use std::sync::OnceLock;
+    static UPSTREAM_10: OnceLock<reqwest::Client> = OnceLock::new();
+    static UPSTREAM_20: OnceLock<reqwest::Client> = OnceLock::new();
+    static UPSTREAM_30: OnceLock<reqwest::Client> = OnceLock::new();
+    static UPSTREAM_60: OnceLock<reqwest::Client> = OnceLock::new();
+
+    match timeout_secs {
+        10 => UPSTREAM_10.get_or_init(|| build_no_proxy_client(10)).clone(),
+        20 => UPSTREAM_20.get_or_init(|| build_no_proxy_client(20)).clone(),
+        30 => UPSTREAM_30.get_or_init(|| build_no_proxy_client(30)).clone(),
+        60 => UPSTREAM_60.get_or_init(|| build_no_proxy_client(60)).clone(),
+        other => build_no_proxy_client(other),
+    }
 }
 
 /// 上游出口基址与区域选择委托 `wb2a_types::accounts`（避免桌面端与 sidecar 漂移）。
@@ -236,12 +258,6 @@ pub(super) fn save_accounts_state_at(
 ) -> Result<(), String> {
     let guard = lock_accounts_at(p)?;
     save_accounts_state_at_locked(&guard, p, desktop_info, st)
-}
-
-#[allow(dead_code)]
-pub(super) fn save_accounts_state(st: &AccountsState) -> Result<(), String> {
-    let guard = lock_accounts()?;
-    save_accounts_state_locked(&guard, st)
 }
 
 /// 读取文本文件并剥掉**一个**前导 UTF-8 BOM（委托 `wb2a_types::fs_util`）。
@@ -454,5 +470,99 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_keepalive_counter_server(
+        expected_requests: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let handle = std::thread::spawn(move || {
+            let mut handled = 0usize;
+            while handled < expected_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                while handled < expected_requests {
+                    let mut filled = 0usize;
+                    let mut got_headers = false;
+                    while filled < buf.len() {
+                        match stream.read(&mut buf[filled..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                filled += n;
+                                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    got_headers = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !got_headers {
+                        break;
+                    }
+                    handled += 1;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (addr, accepts, handle)
+    }
+
+    #[test]
+    fn local_and_upstream_clients_reuse_connection_pool_via_oncelock() {
+        use std::sync::atomic::Ordering;
+
+        let (local_addr, local_accepts, local_srv) = spawn_keepalive_counter_server(3);
+        let (up_addr, up_accepts, up_srv) = spawn_keepalive_counter_server(3);
+
+        tauri::async_runtime::block_on(async move {
+            for _ in 0..3 {
+                let txt = local_client(10)
+                    .get(format!("http://{local_addr}/health"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(txt, "ok");
+
+                let up_txt = upstream_client(30)
+                    .get(format!("http://{up_addr}/ping"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(up_txt, "ok");
+            }
+        });
+
+        let _ = local_srv.join();
+        let _ = up_srv.join();
+        assert_eq!(
+            local_accepts.load(Ordering::SeqCst),
+            1,
+            "local_client(10) 应复用连接池，3 次请求只建立 1 条 TCP 连接"
+        );
+        assert_eq!(
+            up_accepts.load(Ordering::SeqCst),
+            1,
+            "upstream_client(30) 应复用连接池，3 次请求只建立 1 条 TCP 连接"
+        );
     }
 }

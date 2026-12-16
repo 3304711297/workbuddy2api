@@ -1,0 +1,311 @@
+//! Singleflight OAuth token refresh, 401 recovery, and background refresher task.
+
+use reqwest::header::HeaderMap;
+use serde_json::{Map, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use wb2a_types::accounts::upstream_base_for;
+
+use crate::storage::{now_epoch_ms, LogLevel};
+
+use super::accounts::{CredentialManager, RefreshError};
+use super::helpers::{
+    auth_is_expired, auth_still_valid_now, build_refresh_headers, is_definitive_refresh_dead,
+    refresh_dead_kind, refresh_failure_detail,
+};
+
+impl CredentialManager {
+    async fn execute_refresh(&self, target_uid: &str, sess: &Value) -> Result<(), RefreshError> {
+        let auth = sess.get("auth").cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        let account = sess.get("account").cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        let rt = auth.get("refreshToken").and_then(Value::as_str).unwrap_or("").to_owned();
+        if rt.is_empty() {
+            return Err(RefreshError {
+                msg: "缺少 refreshToken".into(),
+                fatal: true,
+            });
+        }
+        let dev_tok = self.turing.get_token().await;
+        let headers = build_refresh_headers(
+            &auth,
+            &account,
+            &rt,
+            self.ua_override.as_deref(),
+            dev_tok.as_deref(),
+        );
+        let base = self
+            .refresh_base_override
+            .as_deref()
+            .unwrap_or_else(|| upstream_base_for(&auth));
+        let url = format!("{base}/v2/plugin/auth/token/refresh");
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| RefreshError {
+                msg: format!("刷新 token 网络失败：{e}"),
+                fatal: false,
+            })?;
+        let status = resp.status().as_u16();
+        let raw_text = resp.text().await.unwrap_or_default();
+        let data = serde_json::from_str::<Value>(&raw_text).unwrap_or(Value::String(raw_text));
+        let ok_code = data.get("code").and_then(Value::as_i64) == Some(0);
+        let new_data = data.get("data").filter(|d| d.is_object());
+        if !ok_code || new_data.is_none() {
+            let kind = refresh_dead_kind(&data);
+            let detail = refresh_failure_detail(status, &data);
+            if is_definitive_refresh_dead(status, &data) {
+                self.set_invalid_reason(target_uid, Some(&detail));
+            }
+            let fatal = matches!(status, 400 | 401 | 403)
+                || matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153");
+            return Err(RefreshError {
+                msg: format!("刷新 token 失败（{detail}）"),
+                fatal,
+            });
+        }
+
+        let mut new_auth = new_data.cloned().unwrap_or_default();
+        if let Some(obj) = new_auth.as_object_mut() {
+            obj.remove("invalidReason");
+            if obj.get("domain").is_none_or(Value::is_null) {
+                if let Some(d) = auth.get("domain") {
+                    obj.insert("domain".into(), d.clone());
+                }
+            }
+            let now_ms = now_epoch_ms();
+            obj.insert("lastRefreshTime".into(), Value::from(now_ms));
+            if obj.get("expiresAt").is_none_or(Value::is_null) {
+                if let Some(ei) = obj.get("expiresIn").and_then(Value::as_i64) {
+                    obj.insert("expiresAt".into(), Value::from(now_ms + ei * 1000));
+                }
+            }
+            if obj.get("refreshExpiresAt").is_none_or(Value::is_null) {
+                if let Some(rei) = obj.get("refreshExpiresIn").and_then(Value::as_i64) {
+                    obj.insert("refreshExpiresAt".into(), Value::from(now_ms + rei * 1000));
+                }
+            }
+        }
+        self.save_refreshed_auth(target_uid, &new_auth)
+            .map_err(|msg| RefreshError { msg, fatal: false })?;
+        let _ = self.read_all_accounts(true);
+        Ok(())
+    }
+
+    pub async fn get_active_session(&self) -> Result<Value, String> {
+        let initial = self.peek_active_session()?;
+        let auth = initial.get("auth").cloned().unwrap_or(Value::Null);
+        if !auth_is_expired(&auth) {
+            return Ok(initial);
+        }
+        let _guard = self.active_refresh_lock.lock().await;
+        let fresh = self.peek_active_session()?;
+        let fresh_auth = fresh.get("auth").cloned().unwrap_or(Value::Null);
+        if !auth_is_expired(&fresh_auth) {
+            return Ok(fresh);
+        }
+        let uid = fresh
+            .get("account")
+            .and_then(|a| a.get("uid"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.read_all_accounts(false).0);
+        if let Err(err) = self.execute_refresh(&uid, &fresh).await {
+            if !err.fatal && auth_still_valid_now(&fresh_auth) {
+                self.storage.write_log(
+                    LogLevel::Info,
+                    &format!("⚠️ 提前刷新失败但旧 token 尚未真实过期，本轮暂沿用旧凭据：{}", err.msg),
+                );
+                return Ok(fresh);
+            }
+            return Err(err.msg);
+        }
+        self.peek_active_session()
+    }
+
+    pub async fn get_headers(&self) -> Result<HeaderMap, String> {
+        let sess = self.get_active_session().await?;
+        let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+        let acct = sess.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
+    pub async fn get_headers_for_uid(&self, uid: &str) -> Result<HeaderMap, String> {
+        let (_, accounts) = self.read_all_accounts(false);
+        let Some(mut sess) = accounts.get(uid).cloned() else {
+            return self.get_headers().await;
+        };
+        let mut auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+        let expires_at = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
+        if expires_at > 0.0 && auth_is_expired(&auth) {
+            let _ = self.refresh_session_tokens(uid, &sess, false).await;
+            let (_, updated) = self.read_all_accounts(false);
+            if let Some(fresh) = updated.get(uid) {
+                sess = fresh.clone();
+                auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+            }
+        }
+        let acct = sess.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
+    async fn refresh_session_tokens(&self, uid: &str, sess: &Value, force: bool) -> Result<(), String> {
+        let lock = self.get_uid_lock(uid);
+        let _guard = lock.lock().await;
+        let old_lr = sess
+            .get("auth")
+            .and_then(|a| a.get("lastRefreshTime"))
+            .and_then(Value::as_i64);
+        let (_, accounts) = self.read_all_accounts(true);
+        let fresh_sess = accounts.get(uid).cloned().unwrap_or_else(|| sess.clone());
+        let fresh_auth = fresh_sess.get("auth").cloned().unwrap_or(Value::Null);
+        if !auth_is_expired(&fresh_auth) {
+            let new_lr = fresh_auth.get("lastRefreshTime").and_then(Value::as_i64);
+            if !force || (new_lr.is_some() && new_lr != old_lr) {
+                return Ok(());
+            }
+        }
+        self.execute_refresh(uid, &fresh_sess)
+            .await
+            .map_err(|e| e.msg)
+    }
+
+    pub async fn recover_session_on_401(&self, uid: &str, rid: &str) -> Option<HeaderMap> {
+        let target_uid = if uid.is_empty() { self.get_active_uid() } else { uid.to_owned() };
+        let session = if !target_uid.is_empty() {
+            self.list_all_accounts()
+                .into_iter()
+                .find(|(u, _)| u == &target_uid)
+                .map(|(_, s)| s)
+        } else {
+            None
+        }
+        .or_else(|| self.peek_active_session().ok())?;
+
+        let auth = session.get("auth")?;
+        if auth.get("refreshToken").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            return None;
+        }
+
+        let active_uid = self.get_active_uid();
+        if !target_uid.is_empty() && !active_uid.is_empty() && target_uid != active_uid {
+            if let Err(err) = self.refresh_session_tokens(&target_uid, &session, true).await {
+                self.storage.write_log(LogLevel::Info, &format!("[{rid}] ⚠️ 401 刷新失败: {err}"));
+                return None;
+            }
+            let (_, accounts) = self.read_all_accounts(true);
+            let fresh = accounts.get(&target_uid)?;
+            if fresh.get("auth").and_then(|a| a.get("invalidReason")).is_some() {
+                return None;
+            }
+            return self.get_headers_for_uid(&target_uid).await.ok();
+        }
+
+        let _guard = self.active_refresh_lock.lock().await;
+        if let Err(err) = self.execute_refresh(&target_uid, &session).await {
+            self.storage.write_log(LogLevel::Info, &format!("[{rid}] ⚠️ 401 刷新失败: {}", err.msg));
+            return None;
+        }
+        if !target_uid.is_empty() {
+            self.get_headers_for_uid(&target_uid).await.ok()
+        } else {
+            self.get_headers().await.ok()
+        }
+    }
+
+    pub fn has_active_refresh_token(&self) -> bool {
+        self.peek_active_session()
+            .ok()
+            .and_then(|s| {
+                s.get("auth")
+                    .and_then(|a| a.get("refreshToken"))
+                    .and_then(Value::as_str)
+                    .map(|rt| !rt.trim().is_empty())
+            })
+            .unwrap_or(false)
+    }
+
+    pub async fn force_refresh_active(&self) -> Result<HeaderMap, String> {
+        let _guard = self.active_refresh_lock.lock().await;
+        let session = self.peek_active_session()?;
+        let uid = session
+            .get("account")
+            .and_then(|a| a.get("uid"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.read_all_accounts(false).0);
+        let has_rt = session
+            .get("auth")
+            .and_then(|a| a.get("refreshToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_rt {
+            return Err("账号未携带 refreshToken".to_owned());
+        }
+        self.execute_refresh(&uid, &session)
+            .await
+            .map_err(|e| e.msg)?;
+        let fresh = self.peek_active_session()?;
+        let auth = fresh.get("auth").cloned().unwrap_or(Value::Null);
+        let acct = fresh.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
+    pub async fn refresh_all_expiring(&self, threshold_secs: f64) {
+        let threshold_ms = threshold_secs * 1000.0;
+        let now_ms = now_epoch_ms() as f64;
+        for (uid, sess) in self.list_all_accounts() {
+            let Some(auth) = sess.get("auth") else { continue };
+            if auth.get("invalidReason").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                continue;
+            }
+            if auth.get("refreshToken").and_then(Value::as_str).is_none_or(str::is_empty) {
+                continue;
+            }
+            let exp_ms = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
+            if exp_ms <= 0.0 || (exp_ms - now_ms) <= threshold_ms {
+                let _ = self.refresh_session_tokens(&uid, &sess, false).await;
+            }
+        }
+    }
+}
+
+pub struct BackgroundTokenRefresher {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BackgroundTokenRefresher {
+    pub fn start(cred: Arc<CredentialManager>, interval: Duration, threshold_secs: f64) -> Self {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {
+                        cred.refresh_all_expiring(threshold_secs).await;
+                    }
+                }
+            }
+        });
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(h) = self.handle.take() {
+            let _ = h.await;
+        }
+    }
+}

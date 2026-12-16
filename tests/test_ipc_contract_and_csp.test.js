@@ -127,7 +127,7 @@ test('hourly 桶字段契约：前端累加的字段必须由 Rust 侧实际产�
   // 历史缺陷：summarizeClipped 累加 h.ok/h.failed/h.input_tokens，而 Rust aggregate_usage
   // 的 hourly 桶只有 {ts, requests, output_tokens} → 统计卡恒显示「成功 0 · 失败 0」
   // 且输入 token 少算。修复方向为在 Rust 侧补齐桶字段（保住「统计卡随范围裁剪」语义）。
-  const PROXY_RS = read('src-tauri/src/commands/proxy.rs');
+  const PROXY_RS = read('src-tauri/src/commands/proxy/usage.rs');
 
   const aggStart = PROXY_RS.indexOf('fn aggregate_usage');
   assert.ok(aggStart > -1, '未找到 aggregate_usage');

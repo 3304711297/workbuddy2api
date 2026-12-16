@@ -35,10 +35,7 @@ pub struct ModelRegistry {
 
 impl ModelRegistry {
     pub fn new(storage: Arc<StorageService>, cred: Arc<CredentialManager>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = crate::upstream_prep::build_direct_http_client(Duration::from_secs(10));
         Self {
             storage,
             cred,

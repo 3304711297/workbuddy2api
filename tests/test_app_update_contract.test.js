@@ -21,7 +21,14 @@ import { stripRustComments } from './helpers/strip-rust-comments.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
-const updateRs = readFileSync(join(root, 'src-tauri', 'src', 'commands', 'update.rs'), 'utf8');
+const updateRs = [
+  'update/github.rs',
+  'update/check.rs',
+  'update/handoff.rs',
+  'update/state.rs',
+]
+  .map((rel) => readFileSync(join(root, 'src-tauri', 'src', 'commands', rel), 'utf8'))
+  .join('\n');
 const libRs = readFileSync(join(root, 'src-tauri', 'src', 'lib.rs'), 'utf8');
 const updateJs = [
   readFileSync(join(root, 'src', 'lib', 'domain', 'update.ts'), 'utf8'),
@@ -40,7 +47,7 @@ const updateRsCode = stripRustComments(updateRs);
 // 否则「删除实现」后断言仍会被测试源码喂饱（恒真的假绿）。
 // 注意取测试模块（mod tests）的起点，不能按第一个 #[cfg(test)] 切：
 // 生产代码内部也允许用 cfg(test) 提供测试注入。
-const testModuleIndex = updateRsCode.search(/#\[cfg\(test\)\]\s*mod tests/);
+const testModuleIndex = updateRsCode.search(/#\[cfg\(test\)\]\s*mod tests\b/);
 const updateRsProduction =
   testModuleIndex === -1 ? updateRsCode : updateRsCode.slice(0, testModuleIndex);
 

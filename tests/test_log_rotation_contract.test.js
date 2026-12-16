@@ -20,10 +20,10 @@ import { stripRustComments } from './helpers/strip-rust-comments.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
-const PROXY_RS = fs.readFileSync(
-  path.join(REPO_ROOT, 'src-tauri', 'src', 'commands', 'proxy.rs'),
-  'utf-8'
-);
+const PROXY_RS =
+  fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'commands', 'proxy', 'logs.rs'), 'utf-8')
+  + '\n'
+  + fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'commands', 'proxy', 'lifecycle.rs'), 'utf-8');
 const PROXY_CODE = stripRustComments(PROXY_RS).replace(/\r\n/g, '\n');
 
 test('结构化日志 converter.log 也参与启动前轮转（阈值 5MB / 保留 3 份）', () => {

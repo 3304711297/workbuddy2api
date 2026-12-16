@@ -379,5 +379,104 @@ describe('ObservabilityView', () => {
 
     expect(screen.queryByText(/stale-snap-1-excerpt/)).not.toBeInTheDocument();
   });
+
+  test('用量与日志轮询具备 inFlight 防重入保护，且 document.hidden 为 true 时暂停用量轮询', async () => {
+    let hangUsage = false;
+    let resolvePendingSummary!: (v: unknown) => void;
+    let resolvePendingEvents!: (v: unknown) => void;
+    let hangLogs = false;
+    let resolvePendingLogs!: (v: string) => void;
+
+    const okSummary = {
+      today: { requests: 1, ok: 1, failed: 0, input_tokens: 10, output_tokens: 5 },
+      overall: { requests: 1, ok: 1, failed: 0, input_tokens: 10, output_tokens: 5, avg_latency_ms: 100, tps: 20, tps_samples: 1 },
+      hourly: [],
+    };
+    const okEvents = { items: [], total: 0, page: 1, page_size: 50, total_pages: 1, analysis: { models: [] } };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'usage_summary') {
+        if (hangUsage) {
+          return new Promise((r) => {
+            resolvePendingSummary = r;
+          });
+        }
+        return okSummary;
+      }
+      if (cmd === 'usage_events') {
+        if (hangUsage) {
+          return new Promise((r) => {
+            resolvePendingEvents = r;
+          });
+        }
+        return okEvents;
+      }
+      if (cmd === 'proxy_get_logs') {
+        if (hangLogs) {
+          return new Promise<string>((r) => {
+            resolvePendingLogs = r;
+          });
+        }
+        return 'log line\n';
+      }
+      return {};
+    });
+
+    app.setWorkspace('observability', 'usage');
+    render(ObservabilityView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 1) document.hidden = true 时，30s 轮询必须跳过，不读取 usage.jsonl
+    mockInvoke.mockClear();
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockInvoke).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    }
+
+    // 2) 恢复可见后若首次轮询在途（挂起），后续 30s tick 不得重入叠加调用
+    hangUsage = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_summary')).toHaveLength(1);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_events')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_summary')).toHaveLength(1);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_events')).toHaveLength(1);
+
+    // 释放挂起的轮询后，下一个 30s 周期恢复正常轮询
+    hangUsage = false;
+    resolvePendingSummary(okSummary);
+    resolvePendingEvents(okEvents);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_summary')).toHaveLength(2);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'usage_events')).toHaveLength(2);
+
+    // 3) 日志轮询（2s）：在途挂起期间不得叠加请求，释放后恢复
+    mockInvoke.mockClear();
+    hangLogs = true;
+    await fireEvent.click(screen.getByRole('tab', { name: '实时日志' }));
+    await Promise.resolve();
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'proxy_get_logs')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'proxy_get_logs')).toHaveLength(1);
+
+    hangLogs = false;
+    resolvePendingLogs('done\n');
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === 'proxy_get_logs')).toHaveLength(2);
+  });
 });
 

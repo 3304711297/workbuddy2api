@@ -383,6 +383,99 @@ pub fn parse_model_tags_and_badges(raw_tags: Option<&Vec<serde_json::Value>>, so
 // 模型全量获取与配置
 // ---------------------------------------------------------------------------
 
+fn parse_models_endpoint_payload(
+    label: &str,
+    status: u16,
+    raw_text: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    if status == 401 {
+        return Err(format!("{label} 鉴权失效（HTTP 401），请刷新 Token 或重新网页授权登录"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("{label} 返回 HTTP {status}"));
+    }
+    let body: serde_json::Value = serde_json::from_str(raw_text)
+        .map_err(|e| format!("{label} 响应 JSON 解析失败: {e}"))?;
+    if let Some(code) = body.get("code").and_then(|v| v.as_i64()) {
+        if code != 0 {
+            let detail = body.get("msg").and_then(|v| v.as_str()).unwrap_or("未知错误");
+            return Err(format!("{label} 接口错误 (code={code}): {detail}"));
+        }
+    }
+    body.pointer("/data/models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| format!("{label} 响应缺少 data.models 列表"))
+}
+
+async fn read_models_endpoint_result(
+    label: &str,
+    res: Result<reqwest::Response, reqwest::Error>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let resp = res.map_err(|e| format!("{label} 请求失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("{label} 读取响应失败: {e}"))?;
+    parse_models_endpoint_payload(label, status, &raw_text)
+}
+
+fn combine_dual_endpoint_models(
+    cb_res: Result<Vec<serde_json::Value>, String>,
+    wb_res: Result<Vec<serde_json::Value>, String>,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+    match (cb_res, wb_res) {
+        (Ok(cb), Ok(wb)) => Ok((cb, wb)),
+        (Ok(cb), Err(wb_err)) => {
+            if !cb.is_empty() {
+                Ok((cb, Vec::new()))
+            } else {
+                Err(wb_err)
+            }
+        }
+        (Err(cb_err), Ok(wb)) => {
+            if !wb.is_empty() {
+                Ok((Vec::new(), wb))
+            } else {
+                Err(cb_err)
+            }
+        }
+        (Err(cb_err), Err(wb_err)) => {
+            Err(format!("获取模型列表失败：{cb_err}；{wb_err}"))
+        }
+    }
+}
+
+async fn fetch_models_from_urls(
+    client: &reqwest::Client,
+    cb_url: &str,
+    wb_url: &str,
+    token: &str,
+    acct_uid: &str,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+    let cb_future = client
+        .get(cb_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-User-Id", acct_uid)
+        .header("User-Agent", "WorkBuddy/2.0.0")
+        .send();
+
+    let wb_future = client
+        .get(wb_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-User-Id", acct_uid)
+        .header("User-Agent", "WorkBuddy/2.0.0")
+        .send();
+
+    let (res_cb, res_wb) = futures_util::join!(cb_future, wb_future);
+    let (cb_parsed, wb_parsed) = futures_util::join!(
+        read_models_endpoint_result("CodeBuddy", res_cb),
+        read_models_endpoint_result("WorkBuddy", res_wb),
+    );
+    combine_dual_endpoint_models(cb_parsed, wb_parsed)
+}
+
 #[tauri::command]
 pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
     let st = load_accounts_state()?;
@@ -399,49 +492,9 @@ pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
 
     // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401），绕过环境代理避免节点故障
     let client = super::shared::upstream_client(30);
-
-    // 双端并发请求：账号所属区域的 CodeBuddy/WorkBuddy 端 + 国际版公开配置端
-    let cb_future = client
-        .get(format!("{}/v2/enterprises/personal/models", super::shared::upstream_base_for(auth)))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-User-Id", acct_uid)
-        .header("User-Agent", "WorkBuddy/2.0.0")
-        .send();
-
-    let wb_future = client
-        .get("https://www.codebuddy.ai/v3/config")
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-User-Id", acct_uid)
-        .header("User-Agent", "WorkBuddy/2.0.0")
-        .send();
-
-    let (res_cb, res_wb) = futures_util::join!(cb_future, wb_future);
-
-    let mut cb_models = Vec::new();
-    if let Ok(resp) = res_cb {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = body.pointer("/data/models").and_then(|v| v.as_array()) {
-                    cb_models = arr.clone();
-                }
-            }
-        }
-    }
-
-    let mut wb_models = Vec::new();
-    if let Ok(resp) = res_wb {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = body.pointer("/data/models").and_then(|v| v.as_array()) {
-                    wb_models = arr.clone();
-                }
-            }
-        }
-    }
-
-    if cb_models.is_empty() && wb_models.is_empty() {
-        return Err("双端获取模型列表均失败".to_string());
-    }
+    let cb_url = format!("{}/v2/enterprises/personal/models", super::shared::upstream_base_for(auth));
+    let wb_url = "https://www.codebuddy.ai/v3/config";
+    let (cb_models, wb_models) = fetch_models_from_urls(&client, &cb_url, wb_url, token, acct_uid).await?;
 
     let custom_settings = load_model_settings();
     // 可用性：活跃账号运行时证据 + GPT_FALLBACK_MAP 预标记
@@ -977,5 +1030,103 @@ mod reasoning_matrix_tests {
     #[test]
     fn gpt_premarked_matches_wb2a_types_registry() {
         assert_eq!(GPT_PREMARKED, wb2a_types::GPT_PREMARKED);
+    }
+
+    fn spawn_single_http_response(status_line: &str, body: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn models_fetch_surfaces_real_http_errors_and_allows_partial_merge() {
+        let client = super::super::shared::upstream_client(10);
+
+        // 1. 双端 401 / 502：必须暴露真实 HTTP 状态与鉴权提示，而不是吞成泛化错误
+        let (cb_401, h1) = spawn_single_http_response("401 Unauthorized", r#"{"code":401,"msg":"bad token"}"#);
+        let (wb_502, h2) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
+        let err = tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_401, &wb_502, "tok", "u1"))
+            .unwrap_err();
+        let _ = h1.join();
+        let _ = h2.join();
+        assert!(err.contains("401") && err.contains("鉴权"), "应透传 401 鉴权提示: {err}");
+        assert!(err.contains("502"), "应透传另一端 502 状态: {err}");
+
+        // 2. 一端失败 + 另一端可用：保留可用端结果（部分合并）
+        let (cb_500, h3) = spawn_single_http_response("500 Internal Server Error", "{}");
+        let (wb_ok, h4) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[{"id":"wb-only"}]}}"#);
+        let (cb_list, wb_list) =
+            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_500, &wb_ok, "tok", "u1"))
+                .expect("单端可用时不应整体报错");
+        let _ = h3.join();
+        let _ = h4.join();
+        assert!(cb_list.is_empty());
+        assert_eq!(wb_list.len(), 1);
+        assert_eq!(wb_list[0]["id"], "wb-only");
+
+        // 3. 双端均正常返回 200 空列表：返回 Ok(([], [])) 而非报错
+        let (cb_empty, h5) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
+        let (wb_empty, h6) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
+        let (c0, w0) =
+            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_empty, &wb_empty, "tok", "u1"))
+                .expect("双端 200 空列表不应误报网络失败");
+        let _ = h5.join();
+        let _ = h6.join();
+        assert!(c0.is_empty() && w0.is_empty());
+
+        // 4. code != 0 / 非法 JSON / 连接拒绝均给出明确错误信息
+        assert!(parse_models_endpoint_payload("CodeBuddy", 200, r#"{"code":11128,"msg":"denied"}"#)
+            .unwrap_err()
+            .contains("denied"));
+        assert!(parse_models_endpoint_payload("WorkBuddy", 200, "not-json")
+            .unwrap_err()
+            .contains("JSON"));
+        let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let closed_url = format!("http://127.0.0.1:{unused_port}");
+        let net_err = tauri::async_runtime::block_on(fetch_models_from_urls(
+            &client,
+            &closed_url,
+            &closed_url,
+            "tok",
+            "u1",
+        ))
+        .unwrap_err();
+        assert!(net_err.contains("请求失败"), "网络故障应透传连接失败信息: {net_err}");
+
+        // 5. 一端返回 200 空列表 + 另一端失败（502）：空列表不能遮蔽另一端真实错误
+        let (cb_e5, h7) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
+        let (wb_502b, h8) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
+        let half_empty_err =
+            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_e5, &wb_502b, "tok", "u1"))
+                .unwrap_err();
+        let _ = h7.join();
+        let _ = h8.join();
+        assert!(half_empty_err.contains("502"), "空列表端不应吞掉另一端 502: {half_empty_err}");
+
+        let (cb_502b, h9) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
+        let (wb_e5, h10) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
+        let half_empty_err2 =
+            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_502b, &wb_e5, "tok", "u1"))
+                .unwrap_err();
+        let _ = h9.join();
+        let _ = h10.join();
+        assert!(half_empty_err2.contains("502"), "空列表端不应吞掉另一端 502: {half_empty_err2}");
     }
 }

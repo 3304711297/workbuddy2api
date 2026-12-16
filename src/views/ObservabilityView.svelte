@@ -37,6 +37,7 @@
   let page = $state(1);
   let usageLoading = $state(false);
   let eventsLoading = $state(false);
+  let usageInFlight = false;
   let modelDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let usagePollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -364,13 +365,21 @@
       void refreshUsageSummary();
       void fetchUsageEvents(1);
       usagePollTimer = setInterval(() => {
-        void refreshUsageSummary();
-        void fetchUsageEvents(page);
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (usageInFlight || usageLoading || eventsLoading) return;
+        usageInFlight = true;
+        void Promise.allSettled([
+          refreshUsageSummary(),
+          fetchUsageEvents(page),
+        ]).finally(() => {
+          usageInFlight = false;
+        });
       }, 30_000);
     } else if (sub === 'logs') {
       void fetchLogs();
       logsPollTimer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
+        if (logsInFlight) return;
         void fetchLogs();
       }, 2000);
     } else if (sub === 'debug') {

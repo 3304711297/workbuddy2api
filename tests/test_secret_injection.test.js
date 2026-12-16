@@ -27,7 +27,7 @@ import { stripRustComments } from './helpers/strip-rust-comments.mjs';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const JS = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const PROXY_RS = JS('src-tauri/src/commands/proxy.rs');
+const PROXY_RS = JS('src-tauri/src/commands/proxy/lifecycle.rs');
 const SIDECAR_MAIN = JS('crates/wb2a-sidecar/src/main.rs');
 
 // 只看真实代码：去掉注释，避免「注释里写了 --api-key 说明」误判为仍在传参。

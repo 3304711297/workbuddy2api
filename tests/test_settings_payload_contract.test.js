@@ -17,7 +17,7 @@ const STORAGE_RS = fs.readFileSync(
   'utf-8'
 );
 const ROTATOR_RS = fs.readFileSync(
-  path.join(REPO_ROOT, 'crates', 'wb2a-kernel', 'src', 'rotator.rs'),
+  path.join(REPO_ROOT, 'crates', 'wb2a-kernel', 'src', 'rotator', 'selector.rs'),
   'utf-8'
 );
 

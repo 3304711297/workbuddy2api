@@ -146,6 +146,79 @@ pub fn find_desktop_exe() -> Option<PathBuf> {
     desktop_candidates().into_iter().find(|p| p.is_file())
 }
 
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match std::io::Read::read(&mut reader, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_PIPE_CAPTURE_BYTES.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    })
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, AtRestError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AtRestError::Message(format!("无法启动 WorkBuddy 客户端读取密钥：{e}")))?;
+
+    // Concurrently drain stdout and stderr before waiting for exit so large outputs
+    // cannot fill Windows' 4KB anonymous pipe buffer and deadlock the child.
+    let stdout_handle = spawn_pipe_drain(child.stdout.take());
+    let stderr_handle = spawn_pipe_drain(child.stderr.take());
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AtRestError::Message(
+                    "读取 WorkBuddy 构建密钥超时，请重试".into(),
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AtRestError::Message(format!(
+                    "等待 WorkBuddy 客户端读取密钥失败：{e}"
+                )));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_helper(exe: &Path) -> Result<[u8; 32], AtRestError> {
     let mut cmd = Command::new(exe);
     cmd.args(["-e", HELPER_SCRIPT])
@@ -162,34 +235,7 @@ fn run_helper(exe: &Path) -> Result<[u8; 32], AtRestError> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AtRestError::Message(format!("无法启动 WorkBuddy 客户端读取密钥：{e}")))?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() >= HELPER_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AtRestError::Message(
-                    "读取 WorkBuddy 构建密钥超时，请重试".into(),
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(AtRestError::Message(format!(
-                    "等待 WorkBuddy 客户端读取密钥失败：{e}"
-                )));
-            }
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AtRestError::Message(format!("读取 WorkBuddy 客户端输出失败：{e}")))?;
+    let output = run_command_with_timeout(&mut cmd, HELPER_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() || stdout.len() != 44 {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -339,5 +385,67 @@ mod tests {
                 "standard env-based desktop candidates should remain"
             );
         }
+    }
+
+    #[test]
+    fn run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock() {
+        use std::io::Write;
+        const CHILD_MODE_ENV: &str = "WB2A_ATREST_PIPE_CHILD_MODE";
+        if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+            if mode == "flood" {
+                let out_chunk = vec![b'O'; 128 * 1024];
+                let err_chunk = vec![b'E'; 128 * 1024];
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                stdout.write_all(&out_chunk).unwrap();
+                stdout.flush().unwrap();
+                stderr.write_all(&err_chunk).unwrap();
+                stderr.flush().unwrap();
+                return;
+            }
+            if mode == "sleep" {
+                std::thread::sleep(Duration::from_secs(5));
+                return;
+            }
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let mut flood_cmd = Command::new(&exe);
+        flood_cmd
+            .args([
+                "--exact",
+                "key_resolver::tests::run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock",
+            ])
+            .env(CHILD_MODE_ENV, "flood")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_command_with_timeout(&mut flood_cmd, Duration::from_secs(2))
+            .expect("concurrent pipe draining must prevent 4KB pipe deadlock");
+        assert!(output.status.success());
+        assert!(
+            output.stdout.windows(128 * 1024).any(|w| w.iter().all(|&b| b == b'O')),
+            "full 128KB stdout must be captured without truncation/deadlock"
+        );
+        assert!(
+            output.stderr.windows(128 * 1024).any(|w| w.iter().all(|&b| b == b'E')),
+            "full 128KB stderr must be captured without truncation/deadlock"
+        );
+
+        let mut sleep_cmd = Command::new(&exe);
+        sleep_cmd
+            .args([
+                "--exact",
+                "key_resolver::tests::run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock",
+            ])
+            .env(CHILD_MODE_ENV, "sleep")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let t0 = Instant::now();
+        let err = run_command_with_timeout(&mut sleep_cmd, Duration::from_millis(200))
+            .expect_err("stalled child must time out");
+        assert!(err.to_string().contains("超时"), "unexpected error: {err}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }

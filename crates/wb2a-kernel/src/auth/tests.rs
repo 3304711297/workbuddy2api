@@ -1,0 +1,310 @@
+use crate::storage::{KernelPaths, StorageService};
+use crate::turing::TuringTokenProvider;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use super::*;
+use axum::{routing::post, Json, Router};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use uuid::Uuid;
+use wb2a_atrest::{seal_frame, Framing};
+
+#[tokio::test]
+async fn decrypts_wb_encrypted_and_singleflights_refresh_across_concurrent_waiters() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = [0x42u8; 32];
+    let enc_rt = seal_frame(&key, b"rt-old", Framing::Field).unwrap();
+    let enc_at = seal_frame(&key, b"at-expired", Framing::Field).unwrap();
+
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&refresh_hits);
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "accessToken": "at-fresh",
+                        "refreshToken": "rt-fresh",
+                        "expiresIn": 3600
+                    }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {
+                    "accessToken": enc_at,
+                    "refreshToken": enc_rt,
+                    "expiresAt": 1000
+                },
+                "account": {"uid": "u1", "enterpriseId": "e1", "nickname": "Alice"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { Some("v3:tok".into()) })));
+    let mgr = Arc::new(
+        CredentialManager::new(storage, turing, None).with_test_overrides(
+            Some(key),
+            Some(format!("http://{addr}")),
+            None,
+        ),
+    );
+
+    let sess = mgr.get_active_session().await.unwrap();
+    assert_eq!(sess["auth"]["accessToken"], "at-fresh");
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let m = Arc::clone(&mgr);
+        tasks.push(tokio::spawn(async move { m.recover_session_on_401("u1", "r1").await }));
+    }
+    for t in tasks {
+        let hdrs = t.await.unwrap().expect("recovered headers");
+        assert_eq!(hdrs.get("x-device-token").unwrap(), "v3:tok");
+    }
+    assert!(refresh_hits.load(Ordering::SeqCst) >= 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn intl_headers_and_revoked_invalid_reason_persist_while_html_does_not() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_intl_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(|| async {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"code": 12153, "msg": "invalid_grant revoked"})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 1, "domain": "www.workbuddy.ai"},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    let intl_hdrs = mgr
+        .build_headers_for(&serde_json::json!({"accessToken": "a", "domain": "www.workbuddy.ai"}), &serde_json::json!({"uid": "u1"}))
+        .await;
+    assert_eq!(intl_hdrs.get("x-no-enterprise-id").unwrap(), "1");
+    assert_eq!(intl_hdrs.get("origin").unwrap(), "https://www.workbuddy.ai");
+
+    assert!(mgr.get_active_session().await.is_err());
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
+    assert!(saved["accounts"]["u1"]["auth"]["invalidReason"].as_str().unwrap().contains("12153"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_refreshed_auth_rejects_missing_or_empty_target_uid_without_clobbering_active_or_legacy() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_missing_uid_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let acc_path = dir.join("accounts.json");
+    let legacy_path = dir.join("workbuddy-desktop.info");
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    let legacy = serde_json::json!({
+        "auth": {"accessToken": "at-legacy-orig", "refreshToken": "rt-leg"},
+        "account": {"uid": "u1"}
+    });
+    std::fs::write(&acc_path, acc.to_string()).unwrap();
+    std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+    assert!(mgr
+        .save_refreshed_auth("deleted-u2", &serde_json::json!({"accessToken": "rogue-1"}))
+        .is_err());
+    assert!(mgr
+        .save_refreshed_auth("", &serde_json::json!({"accessToken": "rogue-2"}))
+        .is_err());
+
+    let saved_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+    let saved_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+    assert_eq!(saved_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-orig");
+    assert_eq!(saved_leg["auth"]["accessToken"], "at-legacy-orig");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_refreshed_auth_only_updates_legacy_info_when_target_is_active_account() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_legacy_guard_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let acc_path = dir.join("accounts.json");
+    let legacy_path = dir.join("workbuddy-desktop.info");
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                "account": {"uid": "u1"}
+            },
+            "u2": {
+                "auth": {"accessToken": "at-u2-orig", "refreshToken": "rt2"},
+                "account": {"uid": "u2"}
+            }
+        }
+    });
+    let legacy = serde_json::json!({
+        "auth": {"accessToken": "at-legacy-u1", "refreshToken": "rt1"},
+        "account": {"uid": "u1"}
+    });
+    std::fs::write(&acc_path, acc.to_string()).unwrap();
+    std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+    // Refreshing non-active u2 must NOT overwrite active u1's workbuddy-desktop.info
+    mgr.save_refreshed_auth("u2", &serde_json::json!({"accessToken": "at-u2-new", "refreshToken": "rt2"}))
+        .unwrap();
+    let after_u2_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+    let after_u2_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+    assert_eq!(after_u2_acc["accounts"]["u2"]["auth"]["accessToken"], "at-u2-new");
+    assert_eq!(after_u2_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-orig");
+    assert_eq!(after_u2_leg["auth"]["accessToken"], "at-legacy-u1");
+
+    // Refreshing active u1 updates both accounts.json and legacy workbuddy-desktop.info
+    mgr.save_refreshed_auth("u1", &serde_json::json!({"accessToken": "at-u1-new", "refreshToken": "rt1"}))
+        .unwrap();
+    let after_u1_acc: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+    let after_u1_leg: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
+    assert_eq!(after_u1_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-new");
+    assert_eq!(after_u1_leg["auth"]["accessToken"], "at-u1-new");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn accounts_lock_failure_fails_closed_without_unlocked_reads_or_writes() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_lock_fail_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let acc_path = dir.join("accounts.json");
+    let legacy_path = dir.join("workbuddy-desktop.info");
+    let log_path = dir.join("converter.log");
+
+    let acc_raw = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at-u1-orig", "refreshToken": "rt1"},
+                "account": {"uid": "u1"}
+            },
+            "u2": {
+                "auth": {"accessToken": "at-u2-orig", "refreshToken": "rt2"},
+                "account": {"uid": "u2"}
+            }
+        }
+    })
+    .to_string();
+    let legacy_raw = serde_json::json!({
+        "auth": {"accessToken": "at-legacy-u1", "refreshToken": "rt1"},
+        "account": {"uid": "u1"}
+    })
+    .to_string();
+    std::fs::write(&acc_path, &acc_raw).unwrap();
+    std::fs::write(&legacy_path, &legacy_raw).unwrap();
+
+    // Create a directory at <accounts.json>.lock so OS lock acquisition fails on all platforms/privileges.
+    std::fs::create_dir_all(wb2a_types::fs_util::cross_process_lock_path(&acc_path)).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        log_path: Some(log_path.clone()),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, Some(legacy_path.clone()));
+
+    assert!(
+        mgr.read_raw_active_session().is_err(),
+        "lock failure must refuse unlocked read and avoid falling back to legacy .info"
+    );
+    assert!(
+        mgr.accounts_file_is_managed(),
+        "lock failure on existing accounts.json must stay fail-closed"
+    );
+    assert!(
+        mgr.list_all_accounts().is_empty(),
+        "lock failure must not leak uncached unlocked reads or fall back to legacy .info"
+    );
+    assert!(
+        !mgr.switch_active_account("u2"),
+        "lock failure must refuse unlocked account switch"
+    );
+    mgr.set_invalid_reason("u1", Some("revoked"));
+    assert!(
+        mgr.save_refreshed_auth("u1", &serde_json::json!({"accessToken": "rogue"}))
+            .is_err(),
+        "lock failure must fail closed on save_refreshed_auth"
+    );
+
+    assert_eq!(std::fs::read_to_string(&acc_path).unwrap(), acc_raw);
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_raw);
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log_text.contains("锁定 accounts.json 失败"),
+        "lock failure should be explicitly logged: {log_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -475,6 +475,74 @@ describe('AccountsView', () => {
     expect(screen.getAllByText(/需重登/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/凭据有效/)).not.toBeInTheDocument();
   });
+
+  test('reloadAccountsListQuietly 共享 loadSeq 校验，迟到旧响应不得覆盖切换后的账号列表', async () => {
+    let activeUid = 'u1';
+    let listCall = 0;
+    let resolveQuietStale!: (items: unknown[]) => void;
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: { uid?: string }) => {
+      if (cmd === 'accounts_list') {
+        listCall += 1;
+        if (listCall === 2) {
+          // 第 2 次为 refreshToken 失败后触发的 reloadAccountsListQuietly，故意挂起并带旧 active_uid=u1
+          return new Promise((resolve) => {
+            resolveQuietStale = resolve;
+          });
+        }
+        return [
+          { uid: 'u1', nickname: 'Alice', is_active: activeUid === 'u1', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+          { uid: 'u2', nickname: 'Bob', is_active: activeUid === 'u2', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: activeUid, nickname: activeUid === 'u1' ? 'Alice' : 'Bob', total: 100, remain: 80, used: 20, is_paid_user: true, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'accounts_refresh_token') throw new Error('refresh timeout');
+      if (cmd === 'accounts_switch') {
+        activeUid = args?.uid ?? 'u2';
+        return 'ok';
+      }
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 触发刷新失败 -> 进入 reloadAccountsListQuietly() 并挂起第 2 次 accounts_list
+    const refreshBtns = screen.getAllByRole('button', { name: '刷新 Token' });
+    await fireEvent.click(refreshBtns[0]);
+    await Promise.resolve();
+
+    // 在静默刷新完成前切换为 u2 -> switchAccount -> loadAll() 完成并切到 Bob (u2)
+    await fireEvent.click(screen.getByRole('button', { name: '设为活跃' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 确认当前 u2（Bob）已是活跃账号
+    const activeCardBefore = document.querySelector('.account-card.active');
+    expect(activeCardBefore?.textContent).toContain('Bob');
+
+    // 此时迟到的旧静默刷新返回 u1 仍为活跃的陈旧快照 -> 必须被 loadSeq 丢弃
+    resolveQuietStale([
+      { uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+      { uid: 'u2', nickname: 'Bob', is_active: false, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    // 若被旧响应回写，.account-card.active 会退回 Alice
+    const activeCardAfter = document.querySelector('.account-card.active');
+    expect(activeCardAfter?.textContent).toContain('Bob');
+    expect(activeCardAfter?.textContent).not.toContain('Alice');
+  });
 });
 
 

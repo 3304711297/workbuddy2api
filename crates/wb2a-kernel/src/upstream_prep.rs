@@ -70,13 +70,24 @@ pub struct PreparedRequest {
     pub tool_names: Vec<String>,
 }
 
+pub fn direct_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_proxy()
+}
+
+pub fn build_direct_http_client(timeout: Duration) -> reqwest::Client {
+    direct_http_client_builder()
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 pub fn build_streaming_http_client(read_timeout_secs: f64) -> reqwest::Client {
     let read_secs = if read_timeout_secs.is_finite() && read_timeout_secs >= 1.0 {
         read_timeout_secs
     } else {
         300.0
     };
-    reqwest::Client::builder()
+    direct_http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs_f64(read_secs))
         .pool_max_idle_per_host(32)

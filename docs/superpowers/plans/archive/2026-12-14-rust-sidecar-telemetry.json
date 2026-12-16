@@ -1,4 +1,7 @@
 {
+  "status": "archived",
+  "comparable": false,
+  "archive_note": "Historical M1-M4 migration ledger. Python ASGI MockTransport and standalone Rust loopback benchmarks used non-equivalent harnesses; speedup claim removed.",
   "project_name": "workbuddy2api-sidecar",
   "legacy_language": "Python 3.12 + Node.js (.cjs)",
   "user": "3304711297",
@@ -17,13 +20,13 @@
     "pgo_bench": 0.0
   },
   "story": {
-    "headline": "WorkBuddy2API Core: From 8,261-LOC Python Proxy to Safe Rust Sidecar (5.27x Faster, 16.28 MiB RSS)",
+    "headline": "WorkBuddy2API Core: From 8,261-LOC Python Proxy to Safe Rust Sidecar (Archived M1-M4 Snapshot)",
     "intro": "Migrated WorkBuddy2API reverse-proxy kernel from monolithic converter.py + bundled CPython runtime to a modular 5-crate Safe Rust workspace (wb2a-types, wb2a-atrest, wb2a-protocol, wb2a-kernel, wb2a-sidecar) integrated with dual-track Tauri host control and Settings gray switch.",
     "ch1_narrative": "Inventoried converter.py, 9 companion Python modules, turing_helper.cjs, DPAPI/AES-GCM v2 envelope secrets, and all Tauri host IPC contracts before touching any route.",
     "ch2_narrative": "Designed a clean 5-crate boundary (#![forbid(unsafe_code)]) mirroring exact wire contracts: OpenAI/Anthropic/Responses streaming translation, multi-account 429/11140 cooldowns, SSRF media guard, and DPAPI+AEAD credential store.",
     "ch3_narrative": "Implemented full sidecar runtime (workbuddy2api-core.exe, 10.54 MB release binary) and Tauri host M4 integration with kernel_engine defaulting to rust, python instant rollback switch, and WORKBUDDY2API_ENGINE override.",
     "ch4_narrative": "Passed 140/140 A/B differential parity seeds (0 divergences), 240/240 workspace Rust tests with 0 clippy warnings, 983/983 Python tests, 276 Node + 88 Vitest checks, and live sidecar loopback smoke validation.",
-    "ch5_narrative": "Release sidecar handles 120 full-SSE + /v1/models loopback requests in 564.05 ms at 16.28 MiB Peak RSS (5.27x speedup and 72.3% lower peak memory vs 2972.71 ms / 58.70 MiB Python baseline)."
+    "ch5_narrative": "Release sidecar handled 120 loopback full-SSE + /v1/models requests in 564.05 ms at 16.28 MiB Peak RSS (standalone measurement; not comparable with Python in-process ASGI MockTransport baseline of 2972.71 ms / 58.70 MiB)."
   },
   "census": {
     "before": {
@@ -168,19 +171,21 @@
   "benchmarks": [
     {
       "stage": "legacy_baseline",
-      "label": "1. Legacy Python/FastAPI Baseline (120-req Full-SSE+Models)",
+      "label": "1. Legacy Python/FastAPI Baseline (120-req Full-SSE+Models, In-Process ASGI)",
       "wall_time_ms": 2972.71,
       "peak_rss_mb": 58.7,
-      "speedup": 1.0,
+      "speedup": null,
+      "comparable": false,
       "notes": "120 in-process ASGI requests consuming full SSE streams (30x chat + 30x messages + 30x responses + 30x /v1/models) against MockTransport (in-process ASGI harness, not loopback TCP)."
     },
     {
       "stage": "safe_rust",
-      "label": "2. Safe Rust Sidecar Release (120-req Full-SSE+Models)",
+      "label": "2. Safe Rust Sidecar Release (120-req Full-SSE+Models, Loopback HTTP)",
       "wall_time_ms": 564.05,
       "peak_rss_mb": 16.28,
-      "speedup": 5.27,
-      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes, ThinLTO; no SoA/LLVM PGO) over loopback HTTP against mock upstream (564.05 ms, 16.28 MiB Peak RSS). Directional comparison only: harness differs from Python in-process ASGI MockTransport."
+      "speedup": null,
+      "comparable": false,
+      "notes": "workbuddy2api-core.exe release binary (10,541,056 bytes, ThinLTO; no SoA/LLVM PGO) over loopback HTTP against mock upstream (564.05 ms, 16.28 MiB Peak RSS). Harness differs from legacy ASGI MockTransport, so cross-ratio speedup is intentionally omitted (null)."
     }
   ],
   "time_buckets": [
@@ -224,16 +229,16 @@
   "scorecard": [
     {
       "id": "speed",
-      "title": "Speed & Throughput (Reference)",
+      "title": "Speed & Throughput (Non-Comparable Snapshot)",
       "icon": "\u26a1",
-      "before_score": 19,
-      "before_grade": "F",
-      "before_label": "2972.71 ms (1.0x)",
-      "after_score": 100,
-      "after_grade": "A+",
-      "after_label": "564.05 ms (5.27x)",
-      "delta_badge": "5.27x Reference",
-      "explanation": "Directional wall-clock comparison between Python in-process ASGI MockTransport baseline and standalone ThinLTO Safe Rust loopback binary (SoA layout and LLVM PGO were intentionally skipped for this async I/O proxy)."
+      "before_score": null,
+      "before_grade": "N/A",
+      "before_label": "2972.71 ms (In-Process ASGI)",
+      "after_score": null,
+      "after_grade": "N/A",
+      "after_label": "564.05 ms (Loopback HTTP)",
+      "delta_badge": "Non-Comparable Harnesses",
+      "explanation": "Archived standalone measurements only: Python in-process ASGI MockTransport and Rust loopback HTTP mock upstream use different harnesses, so no speedup ratio is claimed."
     },
     {
       "id": "memory",
@@ -315,16 +320,16 @@
     },
     {
       "id": "cost",
-      "title": "Compute Throughput Efficiency",
+      "title": "Compute Footprint (Archived)",
       "icon": "\u2601\ufe0f",
       "before_score": null,
       "before_grade": "N/A",
-      "before_label": "Not measured",
-      "after_score": 90,
-      "after_grade": "A",
-      "after_label": "5.27x Throughput / Node",
-      "delta_badge": "-81% Compute Hrs",
-      "explanation": "Measured execution speedup and memory reduction per node across benchmark stages."
+      "before_label": "58.7 MB RSS (In-Process ASGI)",
+      "after_score": null,
+      "after_grade": "N/A",
+      "after_label": "16.28 MB RSS (Loopback HTTP)",
+      "delta_badge": "Non-Comparable Harnesses",
+      "explanation": "Archived standalone measurements; different benchmark harnesses preclude cross-runtime speedup scoring."
     }
   ],
   "roi": {

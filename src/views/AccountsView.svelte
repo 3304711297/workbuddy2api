@@ -48,6 +48,7 @@
   const rlSeq = createSeq();
   const checkinSeq = createSeq();
   const checkinClaimSeq = createSeq();
+  let activeLoadCount = 0;
   let unsubStatus: (() => void) | null = null;
   let initialized = false;
 
@@ -99,8 +100,10 @@
   }
 
   async function reloadAccountsListQuietly() {
+    const seq = loadSeq.next();
     try {
       const latest = await invokeTauri<AccountItem[]>('accounts_list', {});
+      if (!loadSeq.isCurrent(seq)) return;
       if (Array.isArray(latest)) {
         accounts = latest;
         accountsError = null;
@@ -130,6 +133,7 @@
   async function loadAll(refreshCheckin = true) {
     const seq = loadSeq.next();
     const rlToken = rlSeq.next();
+    activeLoadCount += 1;
     loading = true;
     const port = app.effectivePort;
 
@@ -169,9 +173,8 @@
         void refreshCheckinStatus();
       }
     } finally {
-      if (loadSeq.isCurrent(seq)) {
-        loading = false;
-      }
+      activeLoadCount = Math.max(0, activeLoadCount - 1);
+      loading = activeLoadCount > 0;
     }
   }
 
