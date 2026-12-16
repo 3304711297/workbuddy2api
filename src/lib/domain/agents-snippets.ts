@@ -6,7 +6,7 @@ export function buildOverviewSnippets(port: number, apiKey: string) {
   const p = port || 8787;
   const key = effectiveApiKey(apiKey);
   const claudeCode = [
-    '# Linux / macOS / Git Bash',
+    '# Git Bash (Windows)',
     `export ANTHROPIC_BASE_URL="http://127.0.0.1:${p}"`,
     `export ANTHROPIC_API_KEY="${key}"`,
     'claude --model deepseek-v4.1-flash',

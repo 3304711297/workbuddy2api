@@ -7,7 +7,7 @@
 > **说明**：本项目原名 `codebuddy2openai`。随着架构全面升级并原生支持 **Anthropic Messages (`/v1/messages`)** 与 **OpenAI Responses (`/v1/responses`)** 协议，本项目已正式更名为 **WorkBuddy2API**，提供兼顾 OpenAI Chat、Responses 与 Anthropic 三大主流生态的统一本地 API 网关。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/3304711297/workbuddy2api)
+[![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](https://github.com/3304711297/workbuddy2api)
 [![Protocol](https://img.shields.io/badge/Protocol-OpenAI%20Chat%20%7C%20Anthropic%20Messages%20%7C%20Codex%20Responses-green.svg)](#-核心接口与协议速查)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8.svg?logo=tauri)](https://tauri.app/)
 [![Rust Sidecar](https://img.shields.io/badge/Core-Safe%20Rust%20Sidecar-dea584.svg?logo=rust)](crates/)
@@ -40,7 +40,7 @@
 
 ### 1. Claude Code CLI 官方直连
 ```bash
-# macOS / Linux / Git Bash
+# Git Bash (Windows)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 export ANTHROPIC_API_KEY="local"
 claude
@@ -85,7 +85,6 @@ base_url = "http://127.0.0.1:8787/v1"
 <details>
 <summary><b>⚙️ 查看 Turing Shield SDK 与高级运行环境加固机制</b></summary>
 
-* **WSL 宿主凭据穿透**：在 Linux / WSL 环境下运行时，自动探测并挂载 Windows 宿主已登录的桌面端凭据与多账号配置，免参数无感工作。
 * **流式 tool_calls 损坏防御**：针对上游在 `stream=true` 且模型生成 `tool_calls` 时偶发分片损坏的问题，内核内建聚合校验与自动损坏重试，避免 Agent 死循环。
 * **Turing Shield SDK 搜索范围**：
   1. 环境变量 `WORKBUDDY_TURING_SDK_DIR`（用户显式指定，最高优先级）；

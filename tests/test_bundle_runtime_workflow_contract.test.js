@@ -120,10 +120,10 @@ test('build-sidecar.mjs 将 CARGO_BUILD_TARGET 与 --target 一致作用于 carg
     release: true,
     locked: true,
     target: '',
-    env: { CARGO_BUILD_TARGET: 'x86_64-unknown-linux-musl' },
+    env: { CARGO_BUILD_TARGET: 'aarch64-pc-windows-msvc' },
     hostTriple: 'x86_64-pc-windows-msvc',
   });
-  assert.equal(fromEnv.triple, 'x86_64-unknown-linux-musl');
+  assert.equal(fromEnv.triple, 'aarch64-pc-windows-msvc');
   assert.deepEqual(fromEnv.cargoArgs, [
     'build',
     '-p',
@@ -131,14 +131,14 @@ test('build-sidecar.mjs 将 CARGO_BUILD_TARGET 与 --target 一致作用于 carg
     '--release',
     '--locked',
     '--target',
-    'x86_64-unknown-linux-musl',
+    'aarch64-pc-windows-msvc',
   ]);
   assert.equal(fromEnv.candidates.length, 1);
   assert.match(
     fromEnv.candidates[0].replaceAll('\\', '/'),
-    /src-tauri\/target\/x86_64-unknown-linux-musl\/release\/workbuddy2api-core$/
+    /src-tauri\/target\/aarch64-pc-windows-msvc\/release\/workbuddy2api-core\.exe$/
   );
-  assert.equal(fromEnv.destName, 'workbuddy2api-core-x86_64-unknown-linux-musl');
+  assert.equal(fromEnv.destName, 'workbuddy2api-core-aarch64-pc-windows-msvc.exe');
 
   const cliOverridesEnv = resolveBuildPlan({
     release: false,
@@ -163,9 +163,9 @@ test('build-sidecar.mjs 将 CARGO_BUILD_TARGET 与 --target 一致作用于 carg
   });
   assert.equal(defaultHost.triple, 'x86_64-pc-windows-msvc');
   assert.ok(!defaultHost.cargoArgs.includes('--target'));
-  assert.deepEqual(parseArgs(['--release', '--target', 'aarch64-unknown-linux-gnu']), {
+  assert.deepEqual(parseArgs(['--release', '--target', 'aarch64-pc-windows-msvc']), {
     release: true,
     locked: true,
-    target: 'aarch64-unknown-linux-gnu',
+    target: 'aarch64-pc-windows-msvc',
   });
 });

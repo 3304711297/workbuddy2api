@@ -29,45 +29,16 @@ pub struct TestChatResult {
 
 /// 返回边车可执行文件名 `(plain_name, target_triple_name)`。
 fn sidecar_binary_names() -> (&'static str, &'static str) {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return (
-        "workbuddy2api-core.exe",
-        "workbuddy2api-core-x86_64-pc-windows-msvc.exe",
-    );
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     return (
         "workbuddy2api-core.exe",
         "workbuddy2api-core-aarch64-pc-windows-msvc.exe",
     );
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(not(target_arch = "aarch64"))]
     return (
-        "workbuddy2api-core",
-        "workbuddy2api-core-x86_64-unknown-linux-gnu",
+        "workbuddy2api-core.exe",
+        "workbuddy2api-core-x86_64-pc-windows-msvc.exe",
     );
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return (
-        "workbuddy2api-core",
-        "workbuddy2api-core-aarch64-unknown-linux-gnu",
-    );
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return (
-        "workbuddy2api-core",
-        "workbuddy2api-core-aarch64-apple-darwin",
-    );
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return (
-        "workbuddy2api-core",
-        "workbuddy2api-core-x86_64-apple-darwin",
-    );
-    #[cfg(not(any(
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-    )))]
-    return ("workbuddy2api-core", "workbuddy2api-core");
 }
 
 /// 按既定优先级寻找 `workbuddy2api-core` 边车二进制（不读环境变量，便于单测隔离）：
@@ -242,11 +213,6 @@ pub fn proxy_start(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = show_console;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
 
     // 旧进程句柄已在此处关闭（上方 already-running 检查排除了运行中状态），
     // 启动新子进程前做日志轮转：超过阈值的旧日志整体后移（stdout 1MB/保留 1 份、
@@ -453,20 +419,8 @@ pub fn lan_ipv4() -> Option<String> {
     sock.local_addr().ok().map(|a| a.ip().to_string())
 }
 
-/// 按 PID 精确杀死进程树（Windows 下使用 taskkill /F /T /PID；Unix 下对进程组及直系子进程发 SIGTERM）。
+/// 按 PID 精确杀死进程树（Windows 下使用 taskkill /F /T /PID，连同子孙进程彻底拔起）。
 /// 彻底取缔 WMI/PowerShell 全机进程枚举与命令行模糊匹配。非零退出码明确视为失败返回 Err。
-#[cfg(unix)]
-fn unix_kill_tree_cmd(pid: u32) -> Command {
-    let mut cmd = Command::new("sh");
-    cmd.args([
-        "-c",
-        "pid=\"$1\"; pkill -TERM -P \"$pid\" 2>/dev/null || true; kill -TERM -\"$pid\" 2>/dev/null || kill -TERM \"$pid\"",
-        "_",
-        &pid.to_string(),
-    ]);
-    cmd
-}
-
 pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("拒绝终止无效 PID 0".to_string());
@@ -474,7 +428,7 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = Command::new("taskkill")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -493,27 +447,10 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(unix)]
-    {
-        let output = unix_kill_tree_cmd(pid)
-            .output()
-            .map_err(|e| format!("启动 unix kill 失败: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let err_msg = format!(
-                "kill PID {pid} 失败 (退出码 {:?}): {}",
-                output.status.code(),
-                stderr.trim()
-            );
-            eprintln!("[proxy_stop] {err_msg}");
-            return Err(err_msg);
-        }
-        Ok(())
-    }
-    #[cfg(all(not(target_os = "windows"), not(unix)))]
+    #[cfg(not(target_os = "windows"))]
     {
         let _ = pid;
-        Err("当前平台不支持按 PID 结束进程树".to_string())
+        Err("仅支持 Windows 平台按 PID 结束进程树".to_string())
     }
 }
 
@@ -713,38 +650,28 @@ pub fn stop_for_exit(handle: &ProxyHandle) {
 }
 
 /// fire-and-forget 版进程树查杀：只负责把 taskkill 拉起来，不等它跑完。
-#[cfg(target_os = "windows")]
-fn spawn_kill_tree(pid: u32) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new("taskkill")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动 taskkill 失败: {e}"))
-}
-
-#[cfg(unix)]
 fn spawn_kill_tree(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("拒绝终止无效 PID 0".to_string());
     }
-    unix_kill_tree_cmd(pid)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动 unix kill 失败: {e}"))
-}
-
-#[cfg(all(not(target_os = "windows"), not(unix)))]
-fn spawn_kill_tree(pid: u32) -> Result<(), String> {
-    let _ = pid;
-    Err("当前平台不支持异步终止进程树".to_string())
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("taskkill")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动 taskkill 失败: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        Err("仅支持 Windows 平台异步终止进程树".to_string())
+    }
 }
 
 /// 孤儿内核清理：找到监听指定端口、命令行含 workbuddy2api-core、且父进程已死的边车
@@ -2390,12 +2317,14 @@ mod usage_tests {
     }
 
     #[test]
-    fn unix_process_kill_paths_are_implemented_not_noops() {
-        let src = include_str!("proxy.rs").replace("\r\n", "\n");
-        let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
-        assert!(production.contains("fn unix_kill_tree_cmd(pid: u32)"));
-        assert!(production.contains("cmd.process_group(0)"));
-        assert!(!production.contains("fn spawn_kill_tree(_pid: u32)"));
+    fn windows_only_sidecar_and_kill_paths_contain_no_linux_or_macos_branches() {
+        let src = include_str!("proxy.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!production.contains("unknown-linux-gnu"));
+        assert!(!production.contains("apple-darwin"));
+        assert!(!production.contains("unix_kill_tree_cmd"));
+        assert!(!production.contains("cmd.process_group(0)"));
+        assert!(production.contains("workbuddy2api-core-x86_64-pc-windows-msvc.exe"));
     }
 
     fn spawn_test_sleep_child(seconds: u32, hide_window: bool) -> std::process::Child {
@@ -2414,29 +2343,23 @@ mod usage_tests {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = hide_window;
-            Command::new("sleep")
-                .arg(seconds.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("failed to spawn test sleep process")
+            let _ = (seconds, hide_window);
+            panic!("仅支持 Windows 平台测试")
         }
     }
 
     fn spawn_test_exit_child() -> std::process::Child {
         #[cfg(target_os = "windows")]
-        let mut cmd = {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "exit", "0"]);
-            c
-        };
+        {
+            Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn test exit process")
+        }
         #[cfg(not(target_os = "windows"))]
-        let mut cmd = Command::new("true");
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn test exit process")
+        panic!("仅支持 Windows 平台测试")
     }
 
     #[test]
@@ -2468,7 +2391,7 @@ mod usage_tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", unix))]
+    #[cfg(target_os = "windows")]
     fn test_stop_for_exit_reaps_already_exited_child() {
         let mut child = spawn_test_exit_child();
         assert!(wait_timeout(
@@ -2487,7 +2410,7 @@ mod usage_tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", unix))]
+    #[cfg(target_os = "windows")]
     fn test_stop_for_exit_kills_running_child_without_blocking() {
         let child = spawn_test_sleep_child(30, true);
         let pid = child.id();

@@ -4,7 +4,7 @@
 
 use clap::Parser;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -19,11 +19,7 @@ use wb2a_kernel::server::{build_app_router, AppState, KernelConfig};
 use wb2a_kernel::storage::{KernelPaths, LogLevel, StorageService};
 use wb2a_kernel::turing::TuringTokenProvider;
 use wb2a_kernel::upstream_prep::{build_streaming_http_client, KernelUpstreamConfig};
-#[cfg(target_os = "windows")]
-use wb2a_types::fs_util::local_appdata;
-#[cfg(not(target_os = "windows"))]
-use wb2a_types::fs_util::user_home;
-use wb2a_types::fs_util::{env_compat_sidecar, env_nonempty, local_app_dir};
+use wb2a_types::fs_util::{env_compat_sidecar, env_nonempty, local_app_dir, local_appdata};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -57,12 +53,6 @@ struct Cli {
     snapshots_keep: Option<usize>,
     #[arg(long, default_value_t = false)]
     desensitize: bool,
-    /// Enable reading Windows host desktop credentials under `/mnt/c/Users/<current_unix_user>` in WSL.
-    #[arg(long, default_value_t = false)]
-    wsl: bool,
-    /// In WSL, scan all non-system `/mnt/c/Users/*` profiles instead of only the current Linux username (use when Windows username differs from Linux username).
-    #[arg(long, default_value_t = false)]
-    scan_all_users: bool,
     #[arg(long, overrides_with = "no_repair_stream_tools")]
     repair_stream_tools: bool,
     #[arg(long, default_value_t = false)]
@@ -111,146 +101,12 @@ fn env_usize(suffix: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-#[allow(dead_code)]
-fn is_wsl_env(
-    proc_version_text: Option<&str>,
-    wsl_distro: Option<&str>,
-    wsl_interop: Option<&str>,
-) -> bool {
-    if wsl_distro.is_some_and(|s| !s.trim().is_empty())
-        || wsl_interop.is_some_and(|s| !s.trim().is_empty())
-    {
-        return true;
-    }
-    proc_version_text.is_some_and(|text| {
-        let lower = text.to_ascii_lowercase();
-        lower.contains("microsoft") || lower.contains("wsl")
-    })
-}
-
-#[allow(dead_code)]
-fn is_wsl() -> bool {
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let proc_ver = std::fs::read_to_string("/proc/version").ok();
-        let distro = env_nonempty("WSL_DISTRO_NAME");
-        let interop = env_nonempty("WSL_INTEROP");
-        is_wsl_env(proc_ver.as_deref(), distro.as_deref(), interop.as_deref())
-    }
-}
-
-#[allow(dead_code)]
-fn collect_wsl_win_local_appdata(
-    users_root: &Path,
-    current_user: Option<&str>,
-    scan_all_users: bool,
-) -> Vec<PathBuf> {
-    let mut results = Vec::new();
-    if !users_root.is_dir() {
-        return results;
-    }
-
-    // 1. 优先尝试与当前用户名同名的 Windows 用户目录（默认安全策略）
-    if let Some(user) = current_user.map(str::trim).filter(|s| !s.is_empty()) {
-        let candidate = users_root.join(user).join("AppData").join("Local");
-        if candidate.is_dir() {
-            results.push(candidate);
-        }
-    }
-
-    // 2. 遍历 /mnt/c/Users：仅在显式开启 --scan-all-users / SCAN_ALL_USERS 时执行
-    if scan_all_users {
-        const IGNORE: [&str; 5] = ["public", "default", "default user", "all users", "desktop.ini"];
-        if let Ok(entries) = std::fs::read_dir(users_root) {
-            for ent in entries.flatten() {
-                let name = ent.file_name();
-                let name_str = name.to_string_lossy();
-                let lower = name_str.to_ascii_lowercase();
-                if name_str.starts_with('.') || IGNORE.contains(&lower.as_str()) {
-                    continue;
-                }
-                let local = ent.path().join("AppData").join("Local");
-                if local.is_dir() && !results.contains(&local) {
-                    results.push(local);
-                }
-            }
-        }
-    }
-
-    results
-}
-
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn current_unix_username() -> Option<String> {
-    env_nonempty("USER")
-        .or_else(|| env_nonempty("LOGNAME"))
-        .or_else(|| {
-            user_home()
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .filter(|s| !s.trim().is_empty())
-}
-
-fn resolve_auth_dirs(wsl_flag: bool, scan_all_users: bool) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(
-            user_home()
-                .join("Library")
-                .join("Application Support")
-                .join("CodeBuddyExtension")
-                .join("Data")
-                .join("Public")
-                .join("auth"),
-        );
-    }
-    #[cfg(target_os = "windows")]
-    {
-        dirs.push(
-            local_appdata()
-                .join("CodeBuddyExtension")
-                .join("Data")
-                .join("Public")
-                .join("auth"),
-        );
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        let xdg = env_nonempty("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_home().join(".local").join("share"));
-        dirs.push(
-            xdg.join("CodeBuddyExtension")
-                .join("Data")
-                .join("Public")
-                .join("auth"),
-        );
-        if wsl_flag || is_wsl() {
-            let cur_user = current_unix_username();
-            for win_local in collect_wsl_win_local_appdata(
-                Path::new("/mnt/c/Users"),
-                cur_user.as_deref(),
-                scan_all_users,
-            ) {
-                let candidate = win_local
-                    .join("CodeBuddyExtension")
-                    .join("Data")
-                    .join("Public")
-                    .join("auth");
-                if candidate.is_dir() && !dirs.contains(&candidate) {
-                    dirs.push(candidate);
-                }
-            }
-        }
-    }
-    let _ = (wsl_flag, scan_all_users);
-    dirs
+fn resolve_auth_dirs() -> Vec<PathBuf> {
+    vec![local_appdata()
+        .join("CodeBuddyExtension")
+        .join("Data")
+        .join("Public")
+        .join("auth")]
 }
 
 fn parse_log_level(raw: &str) -> LogLevel {
@@ -261,12 +117,7 @@ fn parse_log_level(raw: &str) -> LogLevel {
     }
 }
 
-fn run_preflight(
-    storage: &StorageService,
-    cred: &CredentialManager,
-    legacy: Option<&PathBuf>,
-    wsl_single_user_only: bool,
-) {
+fn run_preflight(storage: &StorageService, cred: &CredentialManager, legacy: Option<&PathBuf>) {
     eprintln!("==== 预检 ====");
     eprintln!("平台      : {}", std::env::consts::OS);
     eprintln!("内核      : workbuddy2api-core (Rust)");
@@ -291,11 +142,6 @@ fn run_preflight(
         Err(e) => {
             eprintln!("\n[警告] 未找到可用登录凭据。请在桌面端完成登录（CodeBuddy/WorkBuddy）。");
             eprintln!("[警告] 读取凭据失败：{e}");
-            if wsl_single_user_only {
-                eprintln!(
-                    "[提示] WSL 默认仅扫描与当前 Linux 同名的 Windows 用户目录；若 Windows 与 Linux 用户名不一致，请显式加 --scan-all-users（或设置 WORKBUDDY2API_SCAN_ALL_USERS=1）。"
-                );
-            }
         }
     }
     let _ = storage;
@@ -303,22 +149,7 @@ fn run_preflight(
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            let _ = sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]
@@ -374,12 +205,11 @@ async fn main() {
         .or_else(|| env_compat_sidecar("LOG_LEVEL"))
         .unwrap_or_else(|| "info".to_owned());
     let log_payloads = args.log_payloads || env_bool_true("LOG_PAYLOADS", false);
-    let scan_all_users = args.scan_all_users || env_bool_true("SCAN_ALL_USERS", false);
 
     let paths = KernelPaths {
         app_dir: app_dir.clone(),
         legacy_app_dir: legacy_dir.is_dir().then_some(legacy_dir),
-        auth_dirs: resolve_auth_dirs(args.wsl, scan_all_users),
+        auth_dirs: resolve_auth_dirs(),
         usage_log: args
             .usage_log
             .or_else(|| env_compat_sidecar("USAGE_LOG").map(PathBuf::from)),
@@ -415,9 +245,8 @@ async fn main() {
     }
     let cred = Arc::new(cred_inst);
 
-    let wsl_single_user_only = !scan_all_users && (args.wsl || is_wsl());
     if !args.skip_check {
-        run_preflight(&storage, &cred, legacy_auth.as_ref(), wsl_single_user_only);
+        run_preflight(&storage, &cred, legacy_auth.as_ref());
     }
 
     let max_body_mb = env_f64("MAX_BODY_MB", 16.0);
@@ -572,45 +401,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wsl_detection_requires_microsoft_or_wsl_signature_not_bare_proc_version() {
-        assert!(!is_wsl_env(
-            Some("Linux version 6.8.0-45-generic (buildd@lcy02-amd64-044)"),
-            None,
-            None,
-        ));
-        assert!(is_wsl_env(
-            Some("Linux version 5.15.146.1-microsoft-standard-WSL2"),
-            None,
-            None,
-        ));
-        assert!(is_wsl_env(Some("custom WSL kernel"), None, None));
-        assert!(is_wsl_env(None, Some("Ubuntu"), None));
-        assert!(is_wsl_env(None, None, Some("/run/WSL/123_interop")));
-        assert!(!is_wsl_env(None, Some(""), Some("")));
-    }
-
-    #[test]
-    fn wsl_user_dirs_respect_scan_all_users_flag() {
-        let dir = std::env::temp_dir().join(format!("wb2a_sidecar_wsl_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let c_users = dir.join("Users");
-        for name in ["alice", "bob", "Public", "Default", "Default User", "All Users", ".hidden"] {
-            std::fs::create_dir_all(c_users.join(name).join("AppData").join("Local")).unwrap();
-        }
-        let alice_local = c_users.join("alice").join("AppData").join("Local");
-        let bob_local = c_users.join("bob").join("AppData").join("Local");
-
-        assert_eq!(
-            collect_wsl_win_local_appdata(&c_users, Some("alice"), false),
-            vec![alice_local.clone()]
+    fn resolve_auth_dirs_points_to_codebuddy_extension_auth() {
+        let dirs = resolve_auth_dirs();
+        assert_eq!(dirs.len(), 1);
+        let s = dirs[0].to_string_lossy().replace('\\', "/");
+        assert!(
+            s.ends_with("/CodeBuddyExtension/Data/Public/auth"),
+            "unexpected auth dir: {s}"
         );
-        assert!(collect_wsl_win_local_appdata(&c_users, None, false).is_empty());
-
-        let all = collect_wsl_win_local_appdata(&c_users, Some("alice"), true);
-        assert_eq!(all.first(), Some(&alice_local));
-        assert!(all.contains(&bob_local));
-        assert_eq!(all.len(), 2, "must ignore system/hidden dirs and avoid duplicates: {all:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

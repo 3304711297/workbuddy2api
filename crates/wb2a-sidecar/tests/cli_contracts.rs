@@ -56,7 +56,7 @@ fn isolated_cmd(temp_root: &TempAppDir) -> Command {
             cmd.env_remove(k);
         }
     }
-    for k in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+    for k in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"] {
         cmd.env(k, &temp_root.0);
     }
     cmd

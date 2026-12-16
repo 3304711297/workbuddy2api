@@ -110,64 +110,28 @@ pub fn forget_key() {
     }
 }
 
-/// Return desktop executable candidate paths for the host OS.
+/// Return desktop executable candidate paths on Windows.
 pub fn desktop_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        for app in ["WorkBuddy", "WorkBuddyAI"] {
-            for root in [
-                PathBuf::from("/Applications"),
-                wb2a_types::user_home().join("Applications"),
-            ] {
-                out.push(
-                    root.join(format!("{app}.app"))
-                        .join("Contents")
-                        .join("MacOS")
-                        .join(app),
-                );
+    let names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
+    let mut bases = Vec::new();
+    for env_name in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "USERPROFILE",
+    ] {
+        if let Some(root) = wb2a_types::env_nonempty(env_name) {
+            for name in ["WorkBuddy", "workbuddy"] {
+                bases.push(Path::new(&root).join(name));
+                bases.push(Path::new(&root).join("Programs").join(name));
             }
         }
     }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let local_share = wb2a_types::user_home().join(".local").join("share");
-        for root in [
-            PathBuf::from("/opt"),
-            local_share,
-            PathBuf::from("/usr/lib"),
-        ] {
-            for app in ["WorkBuddy", "workbuddy"] {
-                for exe in ["workbuddy", "WorkBuddy", "WorkBuddyAI"] {
-                    out.push(root.join(app).join(exe));
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
-        let mut bases = Vec::new();
-        for env_name in [
-            "LOCALAPPDATA",
-            "APPDATA",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "USERPROFILE",
-        ] {
-            if let Some(root) = wb2a_types::env_nonempty(env_name) {
-                for name in ["WorkBuddy", "workbuddy"] {
-                    bases.push(Path::new(&root).join(name));
-                    bases.push(Path::new(&root).join("Programs").join(name));
-                }
-            }
-        }
-        for base in bases {
-            for exe in names {
-                out.push(base.join(exe));
-            }
+    for base in bases {
+        for exe in names {
+            out.push(base.join(exe));
         }
     }
     out
