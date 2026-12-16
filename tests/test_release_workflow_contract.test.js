@@ -162,15 +162,27 @@ test('ci.yml 保持「只检查、不打包」', () => {
   assert.ok(!/--no-bundle/.test(ciCode), 'ci.yml 不应出现打包相关参数');
 });
 
-test('release.yml 发版前必须经 ci.yml 测试与 clippy 门禁通过（needs: verify）', () => {
+test('release.yml 单 Job 运行并复用已通过的 ci.yml 结果，未通过时就地补跑全量门禁且 fail-closed', () => {
+  assert.ok(
+    !/uses:\s*\.\/\.github\/workflows\/ci\.yml/.test(releaseCode),
+    'release.yml 不应再用独立 verify job 调用 ci.yml（会导致双 VM 重复 Setup 与双份边车编译）'
+  );
+  assert.match(releaseCode, /actions:\s*read/, 'release.yml 必须具备 actions: read 权限以查询 ci.yml 状态');
   assert.match(
     releaseCode,
-    /verify:\s*[\s\S]*?uses:\s*\.\/\.github\/workflows\/ci\.yml/,
-    'release.yml 缺少调用 ./.github/workflows/ci.yml 的 verify 门禁 job'
+    /workflows\/ci\.yml\/runs\?head_sha=/,
+    'release.yml 必须按 head_sha 查询 ci.yml，已通过时跳过重复检查、失败时直接拒发'
   );
-  assert.match(
-    releaseCode,
-    /release:\s*[\s\S]*?needs:\s*verify/,
-    'release job 必须声明 needs: verify，测试不通过不得打包发版'
-  );
+  for (const cmd of [
+    'node scripts/check-premarked-sync.mjs',
+    'npm run check',
+    'npm test',
+    'cargo clippy --workspace --all-targets --locked -- -D warnings',
+    'cargo test --workspace --locked',
+  ]) {
+    assert.ok(releaseCode.includes(cmd), `release.yml 缺少未验证兜底门禁命令: ${cmd}`);
+  }
+  const verAt = releaseCode.indexOf('id: ver');
+  const installAt = releaseCode.indexOf('npm ci');
+  assert.ok(verAt !== -1 && installAt !== -1 && verAt < installAt, '版本校验应先于 npm ci 快速失败');
 });

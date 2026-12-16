@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 # 发版串行化：避免两次 tag/手动触发同时抢同一个 Release tag
 concurrency:
@@ -30,13 +31,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Pre-release checks
-    uses: ./.github/workflows/ci.yml
-
   release:
     name: Build installer & publish Release
-    needs: verify
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -52,17 +48,6 @@ jobs:
         with:
           node-version: 24
           cache: npm
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
 
       - name: 解析并校验版本（tag 必须与 tauri.conf.json 一致）
         id: ver
@@ -91,9 +76,70 @@ jobs:
           echo "version=$CONF_VER" >> "$GITHUB_OUTPUT"
           echo "发版版本：$TAG（tauri.conf.json=$CONF_VER）"
 
+      - name: 检查 HEAD 是否已通过 ci.yml（复用结果，避免重复检测）
+        id: ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CI_STATUS=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=10" \
+            --jq '([.workflow_runs[] | select(.status == "completed")] | sort_by(.run_number) | reverse | first) as $r | if $r == null then "none" else ($r.conclusion // "unknown") end' \
+            || echo "query_error")
+          CI_STATUS=${CI_STATUS//$'\r'/}
+          echo "ci_status=$CI_STATUS"
+          if [ "$CI_STATUS" = "success" ]; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+            echo "HEAD ($GITHUB_SHA) 已通过 ci.yml，跳过重复静态检查与测试，直接进入发版构建。"
+          elif [ "$CI_STATUS" = "none" ] || [ "$CI_STATUS" = "query_error" ]; then
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+            echo "未找到 HEAD ($GITHUB_SHA) 已完成的 ci.yml 成功记录（status=$CI_STATUS），将在本机就地补跑门禁。"
+          else
+            echo "::error::HEAD ($GITHUB_SHA) 在 ci.yml 的最新检查未通过（conclusion=$CI_STATUS），拒绝发版"
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
       - name: 构建并放置 Rust 反代边车（workbuddy2api-core）
         if: runner.os == 'Windows'
         run: npm run build:sidecar
+
+      - name: Three-source sync check (GPT_FALLBACK_MAP <-> GPT_PREMARKED)
+        if: steps.ci.outputs.verified != 'true'
+        run: node scripts/check-premarked-sync.mjs
+
+      - name: Build frontend (for test/clippy checks)
+        if: steps.ci.outputs.verified != 'true'
+        run: npm run build
+
+      - name: Typecheck frontend
+        if: steps.ci.outputs.verified != 'true'
+        run: npm run check
+
+      - name: Run frontend unit and contract tests
+        if: steps.ci.outputs.verified != 'true'
+        run: npm test
+
+      - name: Cargo clippy
+        if: steps.ci.outputs.verified != 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Cargo test
+        if: steps.ci.outputs.verified != 'true'
+        run: cargo test --workspace --locked
 
       - name: 构建安装包（NSIS，必须带 bundle）
         # 必须走 tauri CLI：裸 cargo build 会产出无前端的空壳 exe（见 AGENTS.md）
