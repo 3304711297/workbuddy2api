@@ -104,6 +104,44 @@ test('ci.yml 仅跑 Windows 检查（无 workflow_call 双跑、无 Linux / Pyth
   assert.ok(ciCode.includes('node scripts/check-premarked-sync.mjs'), 'ci.yml 应运行 Node 版三真源同步校验');
 });
 
+test('ci.yml 与 release.yml 的 rust-cache 必须对齐 .cargo/config.toml target-dir（src-tauri/target）', () => {
+  const cargoCfg = read('.cargo/config.toml');
+  assert.match(cargoCfg, /target-dir\s*=\s*"src-tauri\/target"/, '.cargo/config.toml 契约变更请同步更新缓存路径');
+  for (const [name, code] of [
+    ['ci.yml', ciCode],
+    ['release.yml', releaseCode],
+  ]) {
+    assert.match(
+      code,
+      /uses:\s*Swatinem\/rust-cache@v2[\s\S]*?workspaces:[\s\S]*?\.\s*->\s*src-tauri\/target/,
+      `${name} 的 Swatinem/rust-cache 必须指定 ". -> src-tauri/target"，否则会缓存空 ./target 导致每次冷编译`
+    );
+  }
+});
+
+test('ci.yml 与 release.yml 启用并行/防抖/去调试符号与 Windows Defender 排除优化', () => {
+  assert.match(ciCode, /concurrency:\s*\n\s*group:\s*ci-\$\{\{\s*github\.ref\s*\}\}\s*\n\s*cancel-in-progress:\s*true/);
+  assert.match(ciCode, /CARGO_INCREMENTAL:\s*0/);
+  assert.match(ciCode, /CARGO_PROFILE_DEV_DEBUG:\s*0/);
+  assert.match(ciCode, /CARGO_PROFILE_TEST_DEBUG:\s*0/);
+  assert.match(releaseCode, /CARGO_INCREMENTAL:\s*0/);
+
+  // 拆分为 frontend 与 rust 并行 Job，且 frontend 内 npm run build 必须先于 npm test（保证 dist CSP 检查生效）
+  assert.match(ciCode, /\n  frontend:\s*\n/);
+  assert.match(ciCode, /\n  rust:\s*\n/);
+  const frontendSection = ciCode.slice(ciCode.indexOf('\n  frontend:'), ciCode.indexOf('\n  rust:'));
+  const buildAt = frontendSection.indexOf('npm run build');
+  const testAt = frontendSection.indexOf('npm test');
+  assert.ok(buildAt !== -1 && testAt !== -1 && buildAt < testAt, 'frontend job 中 npm run build 必须先于 npm test');
+
+  for (const [name, code] of [
+    ['ci.yml', ciCode],
+    ['release.yml', releaseCode],
+  ]) {
+    assert.match(code, /Add-MpPreference\s+-ExclusionPath/, `${name} 应排除工作区与 .cargo 的 Defender 实时扫描`);
+  }
+});
+
 test('边车二进制产物目录被 .gitignore 排除（仅保留占位 README.md）', () => {
   const gitignore = read('.gitignore');
   assert.match(gitignore, /^src-tauri\/binaries\/\*/m);

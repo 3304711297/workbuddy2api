@@ -30,6 +30,11 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
 jobs:
   release:
     name: Build installer & publish Release
@@ -100,6 +105,22 @@ jobs:
             exit 1
           fi
 
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo")
+          if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
+          if ($env:RUNNER_TEMP) { $paths += $env:RUNNER_TEMP }
+          $unique = $paths | Where-Object { $_ } | Select-Object -Unique
+          try {
+            Add-MpPreference -ExclusionPath $unique -ErrorAction Stop
+            Write-Host "Excluded from Windows Defender: $($unique -join ', ')"
+          } catch {
+            Write-Host "::notice::Defender exclusion skipped: $($_.Exception.Message)"
+          }
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -111,7 +132,9 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          prefix-key: v1-rust
+          workspaces: |
+            . -> src-tauri/target
 
       - name: 构建并放置 Rust 反代边车（workbuddy2api-core）
         if: runner.os == 'Windows'
