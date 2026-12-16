@@ -1231,12 +1231,6 @@ mod tests {
         assert_eq!(after_u1_acc["accounts"]["u1"]["auth"]["accessToken"], "at-u1-new");
         assert_eq!(after_u1_leg["auth"]["accessToken"], "at-u1-new");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&acc_path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(&legacy_path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

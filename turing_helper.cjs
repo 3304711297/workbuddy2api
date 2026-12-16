@@ -147,7 +147,7 @@ if (require.main === module) {
   // 把 SDK 目录及其 build/Release 加入 DLL 搜索路径，提升 TuringShieldSDK.dll 解析成功率
   try {
     const extra = [sdkDir, path.join(sdkDir, "build", "Release")];
-    const sep = process.platform === "win32" ? ";" : ":";
+    const sep = path.delimiter;
     process.env.PATH = extra.join(sep) + sep + (process.env.PATH || "");
   } catch (_) {
     /* 忽略：PATH 增强失败不影响主流程，仅作为辅助 */

@@ -1000,9 +1000,9 @@ pub fn apply_app_update(app: tauri::AppHandle) -> Result<String, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // 非 Windows 平台暂不支持应用内自更新（本项目发布形态为 Windows 桌面端）
+        // 本项目仅支持 Windows 桌面端
         let _ = (app, log_path);
-        Err("当前平台暂不支持应用内自更新，请手动执行 git pull 并重新构建".into())
+        Err("仅支持 Windows 桌面端应用内自更新".into())
     }
 }
 

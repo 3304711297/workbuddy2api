@@ -79,11 +79,6 @@ pub fn acquire_cross_process_file_lock(target: &Path) -> std::io::Result<CrossPr
 
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let file = opts.open(&lock_path)?;
     file.lock()?;
     Ok(CrossProcessFileLock {
@@ -103,7 +98,8 @@ pub fn read_text_strip_bom(path: &Path) -> std::io::Result<String> {
     Ok(strip_leading_bom(&raw).to_owned())
 }
 
-fn atomic_write_impl(target: &Path, content: &str, secret_mode: bool) -> std::io::Result<()> {
+/// Atomically replace `target` via `<name>.<pid>.<seq>.tmp` + `sync_all` + `rename`.
+pub fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -122,11 +118,6 @@ fn atomic_write_impl(target: &Path, content: &str, secret_mode: bool) -> std::io
             let candidate = target.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
-            #[cfg(unix)]
-            if secret_mode {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
             match opts.open(&candidate) {
                 Ok(f) => break (f, candidate),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && attempts < 16 => {
@@ -138,15 +129,7 @@ fn atomic_write_impl(target: &Path, content: &str, secret_mode: bool) -> std::io
         }
     };
 
-    #[cfg(not(unix))]
-    let _ = secret_mode;
-
     let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        if secret_mode {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -164,14 +147,9 @@ fn atomic_write_impl(target: &Path, content: &str, secret_mode: bool) -> std::io
     Ok(())
 }
 
-/// Atomically replace `target` via `<name>.<pid>.<seq>.tmp` + `sync_all` + `rename`.
-pub fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
-    atomic_write_impl(target, content, false)
-}
-
-/// Atomically write sensitive data, restricting permissions to `0o600` on Unix.
+/// Atomically write sensitive credential/config files via `atomic_write_file`.
 pub fn atomic_write_secret_file(target: &Path, content: &str) -> std::io::Result<()> {
-    atomic_write_impl(target, content, true)
+    atomic_write_file(target, content)
 }
 
 /// Read an environment variable, returning `None` when unset or empty.
@@ -288,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_secret_file_writes_overwrites_and_restricts_unix_mode() {
+    fn atomic_write_secret_file_writes_and_overwrites() {
         let dir = std::env::temp_dir().join(format!("wb2a_types_secret_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -296,21 +274,9 @@ mod tests {
 
         atomic_write_secret_file(&target, "{\"secret\":\"a\"}").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"secret\":\"a\"}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "secret file should have mode 0o600");
-        }
 
         atomic_write_secret_file(&target, "{\"secret\":\"b\"}").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"secret\":\"b\"}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "overwritten secret file should preserve mode 0o600");
-        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

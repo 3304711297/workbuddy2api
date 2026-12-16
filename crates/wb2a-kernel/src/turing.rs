@@ -203,11 +203,7 @@ pub fn collect_candidate_dirs_with(env: &SdkSearchEnv) -> Vec<PathBuf> {
 
     if let Some(drives_raw) = env.drives.as_deref().filter(|s| !s.is_empty()) {
         for drive in parse_drive_letters(drives_raw) {
-            let root = if cfg!(windows) {
-                PathBuf::from(format!("{drive}:\\"))
-            } else {
-                PathBuf::from(format!("{drive}:/"))
-            };
+            let root = PathBuf::from(format!("{drive}:\\"));
             append_install_base_variants(&mut out, &mut seen, &root);
         }
     }
@@ -285,7 +281,7 @@ pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
     };
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        let exe_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let exe_name = "node.exe";
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(exe_name);
             if cand.is_file() {

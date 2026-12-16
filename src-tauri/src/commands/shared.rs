@@ -192,7 +192,7 @@ pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result
     wb2a_types::fs_util::atomic_write_file(target, content)
 }
 
-/// 安全原子写入凭据等敏感文件（Unix 强制 `0o600`）。
+/// 安全原子写入凭据等敏感文件。
 pub(crate) fn atomic_write_secret_file(target: &Path, content: &str) -> std::io::Result<()> {
     wb2a_types::fs_util::atomic_write_secret_file(target, content)
 }
