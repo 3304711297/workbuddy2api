@@ -466,4 +466,93 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn global_account_checkin_routes_via_intl_domain_without_skipping() {
+        let dir = std::env::temp_dir().join(format!("wb2a_chk_intl_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saw_intl_domain = Arc::new(AtomicUsize::new(0));
+        let saw_intl_c = Arc::clone(&saw_intl_domain);
+
+        let app = Router::new()
+            .route(
+                CHECKIN_STATUS_PATH,
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": { "active": true, "today_checked_in": false, "streak_days": 2 }
+                    }))
+                }),
+            )
+            .route(
+                CHECKIN_CLAIM_PATH,
+                post(move |headers: axum::http::HeaderMap| {
+                    let hits = Arc::clone(&saw_intl_c);
+                    async move {
+                        if headers.get("x-domain").and_then(|v| v.to_str().ok()) == Some("www.workbuddy.ai") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Json(json!({
+                            "code": 0,
+                            "data": { "credit": 25, "streak_days": 3 }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let acc = json!({
+            "active_uid": "u-intl",
+            "accounts": {
+                "u-intl": {
+                    "auth": { "accessToken": "tok-intl", "refreshToken": "rt-intl", "expiresAt": now_ms, "realm": "global", "domain": "www.workbuddy.ai" },
+                    "account": { "uid": "u-intl" }
+                }
+            }
+        });
+        std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+        let storage = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let base = format!("http://{addr}");
+        let cred = CredentialManager::new(Arc::clone(&storage), turing, None);
+        let client = reqwest::Client::new();
+
+        let (cl_code, cl_body) = claim_checkin(&client, Some(&cred), &storage, Some(&base)).await;
+        assert_eq!(cl_code, 200);
+        assert_eq!(cl_body["ok"], true);
+        assert_eq!(cl_body["credit"], 25);
+        assert_eq!(cl_body["streak_days"], 3);
+        assert_eq!(saw_intl_domain.load(Ordering::SeqCst), 1);
+
+        let mut intl_hdrs = HeaderMap::new();
+        intl_hdrs.insert(
+            "x-domain",
+            reqwest::header::HeaderValue::from_static("www.workbuddy.ai"),
+        );
+        assert_eq!(
+            checkin_target_url(CHECKIN_CLAIM_PATH, &intl_hdrs, None),
+            format!("{UPSTREAM_BASE_INTL}{CHECKIN_CLAIM_PATH}")
+        );
+        let mut cn_hdrs = HeaderMap::new();
+        cn_hdrs.insert(
+            "x-domain",
+            reqwest::header::HeaderValue::from_static("copilot.tencent.com"),
+        );
+        assert_eq!(
+            checkin_target_url(CHECKIN_CLAIM_PATH, &cn_hdrs, None),
+            format!("{UPSTREAM_BASE_CN}{CHECKIN_CLAIM_PATH}")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

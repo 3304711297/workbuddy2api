@@ -233,6 +233,22 @@ pub(super) fn is_definitive_refresh_dead(status: u16, data: &Value) -> bool {
     matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153") || status == 401
 }
 
+pub fn format_www_authenticate_suffix(headers: &HeaderMap) -> String {
+    let Some(raw) = headers
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return String::new();
+    };
+    let normalized = raw.replace('\r', " ");
+    let cleaned = truncate_text(&normalized, 160);
+    if cleaned.is_empty() {
+        String::new()
+    } else {
+        format!(" (WWW-Authenticate: {cleaned})")
+    }
+}
+
 pub(super) fn refresh_failure_detail(status: u16, data: &Value) -> String {
     let kind = refresh_dead_kind(data);
     if let Some(map) = data.as_object() {

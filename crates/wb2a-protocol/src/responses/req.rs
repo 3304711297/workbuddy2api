@@ -81,7 +81,14 @@ fn extract_reasoning_text(item: &Map<String, Value>) -> String {
             Value::Array(arr) => {
                 let parts: Vec<&str> = arr
                     .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                    .filter_map(|p| match p {
+                        Value::String(s) if !s.is_empty() => Some(s.as_str()),
+                        Value::Object(obj) => obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                        _ => None,
+                    })
                     .collect();
                 text = parts.join("\n");
             }
@@ -137,6 +144,22 @@ fn image_url_part(item: &Map<String, Value>) -> Option<Value> {
     }
 }
 
+fn extract_text_part(obj: &Map<String, Value>) -> Option<&str> {
+    let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(ptype, "input_text" | "text" | "output_text") {
+        Some(obj.get("text").and_then(Value::as_str).unwrap_or(""))
+    } else if ptype == "refusal" {
+        Some(
+            obj.get("refusal")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    } else {
+        None
+    }
+}
+
 fn extract_content(content: Option<&Value>) -> Value {
     let Some(val) = content else {
         return Value::String(String::new());
@@ -156,11 +179,8 @@ fn extract_content(content: Option<&Value>) -> Value {
                     match p {
                         Value::String(s) => text.push_str(s),
                         Value::Object(obj) => {
-                            if matches!(
-                                obj.get("type").and_then(Value::as_str).unwrap_or(""),
-                                "input_text" | "text" | "output_text"
-                            ) {
-                                text.push_str(obj.get("text").and_then(Value::as_str).unwrap_or(""));
+                            if let Some(t) = extract_text_part(obj) {
+                                text.push_str(t);
                             }
                         }
                         _ => {}
@@ -173,13 +193,12 @@ fn extract_content(content: Option<&Value>) -> Value {
                 match p {
                     Value::String(s) => result.push(json!({ "type": "text", "text": s })),
                     Value::Object(obj) => {
-                        let ptype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                        if matches!(ptype, "input_text" | "text" | "output_text") {
-                            result.push(json!({
-                                "type": "text",
-                                "text": obj.get("text").and_then(Value::as_str).unwrap_or("")
-                            }));
-                        } else if matches!(ptype, "input_image" | "image_url") {
+                        if let Some(t) = extract_text_part(obj) {
+                            result.push(json!({ "type": "text", "text": t }));
+                        } else if matches!(
+                            obj.get("type").and_then(Value::as_str).unwrap_or(""),
+                            "input_image" | "image_url"
+                        ) {
                             if let Some(img) = image_url_part(obj) {
                                 result.push(img);
                             }
@@ -339,11 +358,25 @@ fn convert_input_items(items: &[Value]) -> Result<Vec<Value>, ProtocolError> {
                 &mut pending_reasoning,
             );
             let content = extract_content(obj.get("content"));
+            let tool_call_id = obj
+                .get("tool_call_id")
+                .or_else(|| obj.get("call_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mapped_role = if role == "function" {
+                if tool_call_id.is_some() {
+                    "tool"
+                } else {
+                    "user"
+                }
+            } else {
+                role
+            };
             let mut msg = Map::new();
-            msg.insert("role".into(), json!(role));
+            msg.insert("role".into(), json!(mapped_role));
             msg.insert("content".into(), content);
-            if role == "tool" {
-                if let Some(id) = obj.get("tool_call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if mapped_role == "tool" {
+                if let Some(id) = tool_call_id {
                     msg.insert("tool_call_id".into(), json!(id));
                 }
                 if let Some(name) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -589,5 +622,63 @@ mod tests {
         .unwrap();
         let tool_content = img_out["messages"][0]["content"].as_array().unwrap();
         assert_eq!(tool_content[1]["image_url"]["url"], "data:image/png;base64,AA==");
+    }
+
+    #[test]
+    fn responses_input_handles_string_summary_refusal_legacy_function_and_parallel_replay() {
+        let out = responses_request_to_chat(&json!({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "refusal", "refusal": "cannot comply directly" }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "check image:" },
+                        { "type": "input_image", "url": "data:image/png;base64,AA==" },
+                        { "type": "refusal", "refusal": "safe note" }
+                    ]
+                },
+                { "type": "reasoning", "summary": ["first thought", "second thought"] },
+                { "type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a\"}" },
+                { "type": "reasoning", "summary": ["third thought"] },
+                { "type": "function_call", "call_id": "c2", "name": "read_file", "arguments": "{\"path\":\"b\"}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "res-a" },
+                { "type": "function_call_output", "call_id": "c2", "output": "res-b" },
+                { "role": "function", "tool_call_id": "c3", "name": "legacy_fn", "content": "ok3" },
+                { "role": "function", "name": "anon_fn", "content": "fallback user" }
+            ]
+        }))
+        .unwrap();
+
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["content"], "cannot comply directly");
+
+        assert_eq!(msgs[1]["role"], "user");
+        let mm = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(mm.len(), 3);
+        assert_eq!(mm[2], json!({ "type": "text", "text": "safe note" }));
+
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(
+            msgs[2]["reasoning_content"],
+            "first thought\nsecond thought\nthird thought"
+        );
+        let tcs = msgs[2]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "c1");
+        assert_eq!(tcs[1]["id"], "c2");
+
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[5]["role"], "tool");
+        assert_eq!(msgs[5]["tool_call_id"], "c3");
+        assert_eq!(msgs[5]["name"], "legacy_fn");
+        assert_eq!(msgs[6]["role"], "user");
+        assert_eq!(msgs[6]["content"], "fallback user");
     }
 }

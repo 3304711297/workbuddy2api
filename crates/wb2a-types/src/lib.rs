@@ -20,4 +20,4 @@ pub use models::{
     normalize_model_name, DEFAULT_MODELS, GPT_FALLBACK_MAP, GPT_PREMARKED, MODEL_MAP,
     PASSTHROUGH_BODY_KEYS,
 };
-pub use usage::{SnapshotRecord, UsageRecord};
+pub use usage::{is_credit_unit, SnapshotRecord, UsageRecord};

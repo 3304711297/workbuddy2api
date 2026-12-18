@@ -687,6 +687,50 @@ fn parse_usage_query_response(status: u16, raw_text: &str) -> Result<serde_json:
     Ok(body)
 }
 
+pub(crate) fn parse_usage_summary_from_data(
+    uid: String,
+    nickname: String,
+    data: &serde_json::Value,
+) -> UsageSummary {
+    let parsed = wb2a_kernel::billing::parse_usage_payload(data);
+    let packages = parsed
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|p| UsagePackage {
+                    code: p
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    total: p.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    remain: p.get("remain").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    used: p.get("used").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    unit: p
+                        .get("unit")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("credits")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    UsageSummary {
+        uid,
+        nickname,
+        total: parsed.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        remain: parsed.get("remain").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        used: parsed.get("used").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        is_paid_user: parsed
+            .get("is_paid_user")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        packages,
+    }
+}
+
 #[tauri::command]
 pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
     let st = load_accounts_state()?;
@@ -722,38 +766,7 @@ pub async fn usage_query(uid: Option<String>) -> Result<UsageSummary, String> {
     let body = parse_usage_query_response(status, &raw_text)?;
     let data = body.get("data").ok_or("积分响应缺少 data 字段")?;
 
-    let mut total = 0.0f64;
-    let mut remain = 0.0f64;
-    let mut used = 0.0f64;
-    let mut packages = Vec::new();
-
-    if let Some(list) = data.get("Packages").and_then(|v| v.as_array()) {
-        for p in list {
-            let pt: f64 = p.get("CycleTotalCapacity").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let pr: f64 = p.get("CycleRemainCapacity").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let pu: f64 = p.get("CycleUsedCapacity").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            total += pt;
-            remain += pr;
-            used += pu;
-            packages.push(UsagePackage {
-                code: p.get("PackageCode").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                total: pt,
-                remain: pr,
-                used: pu,
-                unit: p.get("CapacityUnit").and_then(|v| v.as_str()).unwrap_or("credits").to_string(),
-            });
-        }
-    }
-
-    Ok(UsageSummary {
-        uid: target_uid,
-        nickname,
-        total,
-        remain,
-        used,
-        is_paid_user: data.get("IsPaidUser").and_then(|v| v.as_bool()).unwrap_or(false),
-        packages,
-    })
+    Ok(parse_usage_summary_from_data(target_uid, nickname, data))
 }
 
 
@@ -1128,5 +1141,61 @@ mod reasoning_matrix_tests {
         let _ = h9.join();
         let _ = h10.join();
         assert!(half_empty_err2.contains("502"), "空列表端不应吞掉另一端 502: {half_empty_err2}");
+    }
+
+    #[test]
+    fn usage_summary_excludes_non_credit_packages_and_parses_numeric_capacities() {
+        let data = serde_json::json!({
+            "IsPaidUser": true,
+            "Packages": [
+                {
+                    "PackageCode": "CREDIT-1",
+                    "CapacityUnit": "CREDITS",
+                    "CycleTotalCapacity": 1000,
+                    "CycleRemainCapacity": 750.5,
+                    "CycleUsedCapacity": "249.5"
+                },
+                {
+                    "PackageCode": "LEGACY-EMPTY",
+                    "CapacityUnit": "   ",
+                    "CycleTotalCapacity": "200",
+                    "CycleRemainCapacity": "150",
+                    "CycleUsedCapacity": "50"
+                },
+                {
+                    "PackageCode": "SINGULAR-CREDIT",
+                    "CapacityUnit": " credit ",
+                    "CycleTotalCapacity": "100",
+                    "CycleRemainCapacity": "60",
+                    "CycleUsedCapacity": "40"
+                },
+                {
+                    "PackageCode": "RESOURCE-POINT",
+                    "CapacityUnit": "point",
+                    "CycleTotalCapacity": "10000",
+                    "CycleRemainCapacity": "9999",
+                    "CycleUsedCapacity": "1"
+                },
+                {
+                    "PackageCode": "RAW-TOKENS",
+                    "CapacityUnit": "tokens",
+                    "CycleTotalCapacity": 500000,
+                    "CycleRemainCapacity": 400000,
+                    "CycleUsedCapacity": 100000
+                }
+            ]
+        });
+
+        let summary = parse_usage_summary_from_data("u1".into(), "alice".into(), &data);
+        assert_eq!(summary.uid, "u1");
+        assert_eq!(summary.nickname, "alice");
+        assert!(summary.is_paid_user);
+        assert!((summary.total - 1300.0).abs() < 1e-6);
+        assert!((summary.remain - 960.5).abs() < 1e-6);
+        assert!((summary.used - 339.5).abs() < 1e-6);
+        assert_eq!(summary.packages.len(), 3);
+        assert_eq!(summary.packages[0].code, "CREDIT-1");
+        assert_eq!(summary.packages[1].unit, "credits");
+        assert_eq!(summary.packages[2].unit, "credit");
     }
 }

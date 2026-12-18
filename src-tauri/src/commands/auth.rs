@@ -328,6 +328,18 @@ pub(crate) fn format_refresh_failure_detail(status: u16, raw_body: &str) -> Stri
     format!("刷新失败（HTTP {status}，kind={kind}，非 JSON 响应）：{snippet}")
 }
 
+pub(crate) fn format_refresh_failure_detail_with_headers(
+    status: u16,
+    raw_body: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> String {
+    format!(
+        "{}{}",
+        format_refresh_failure_detail(status, raw_body),
+        wb2a_kernel::auth::format_www_authenticate_suffix(headers)
+    )
+}
+
 fn is_definitive_refresh_dead(
     status: u16,
     body: Option<&serde_json::Value>,
@@ -430,16 +442,23 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
         .map_err(|e| format!("刷新网络错误: {e}"))?;
 
     let status = resp.status().as_u16();
+    let resp_headers = resp.headers().clone();
     let raw_text = resp
         .text()
         .await
         .map_err(|e| format!("读取刷新响应失败: {e}"))?;
     let body: serde_json::Value = match serde_json::from_str(&raw_text) {
         Ok(v) => v,
-        Err(_) => return Err(format_refresh_failure_detail(status, &raw_text)),
+        Err(_) => {
+            return Err(format_refresh_failure_detail_with_headers(
+                status,
+                &raw_text,
+                &resp_headers,
+            ))
+        }
     };
     if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        let detail = format_refresh_failure_detail(status, &raw_text);
+        let detail = format_refresh_failure_detail_with_headers(status, &raw_text, &resp_headers);
         if is_definitive_refresh_dead(status, Some(&body), &raw_text) {
             mark_account_invalid_reason(&target_uid, &detail);
         }
@@ -682,5 +701,30 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("WorkBuddy/"));
+    }
+
+    #[test]
+    fn refresh_failure_detail_with_headers_appends_www_authenticate_when_present() {
+        let empty = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            format_refresh_failure_detail_with_headers(401, "Unauthorized", &empty),
+            format_refresh_failure_detail(401, "Unauthorized")
+        );
+
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::WWW_AUTHENTICATE,
+            reqwest::header::HeaderValue::from_static(
+                r#"Bearer error="invalid_token", error_description="token expired""#,
+            ),
+        );
+        let with_hdr = format_refresh_failure_detail_with_headers(
+            401,
+            r#"{"code":401,"msg":"expired"}"#,
+            &hdrs,
+        );
+        assert!(with_hdr.contains("HTTP 401"));
+        assert!(with_hdr.contains("WWW-Authenticate"));
+        assert!(with_hdr.contains("token expired"));
     }
 }

@@ -12,8 +12,8 @@ use crate::storage::{now_epoch_ms, LogLevel};
 
 use super::accounts::{CredentialManager, RefreshError};
 use super::helpers::{
-    auth_is_expired, auth_still_valid_now, build_refresh_headers, is_definitive_refresh_dead,
-    refresh_dead_kind, refresh_failure_detail,
+    auth_is_expired, auth_still_valid_now, build_refresh_headers, format_www_authenticate_suffix,
+    is_definitive_refresh_dead, refresh_dead_kind, refresh_failure_detail,
 };
 
 impl CredentialManager {
@@ -52,13 +52,14 @@ impl CredentialManager {
                 fatal: false,
             })?;
         let status = resp.status().as_u16();
+        let www_auth_suffix = format_www_authenticate_suffix(resp.headers());
         let raw_text = resp.text().await.unwrap_or_default();
         let data = serde_json::from_str::<Value>(&raw_text).unwrap_or(Value::String(raw_text));
         let ok_code = data.get("code").and_then(Value::as_i64) == Some(0);
         let new_data = data.get("data").filter(|d| d.is_object());
         if !ok_code || new_data.is_none() {
             let kind = refresh_dead_kind(&data);
-            let detail = refresh_failure_detail(status, &data);
+            let detail = format!("{}{}", refresh_failure_detail(status, &data), www_auth_suffix);
             if is_definitive_refresh_dead(status, &data) {
                 self.set_invalid_reason(target_uid, Some(&detail));
             }

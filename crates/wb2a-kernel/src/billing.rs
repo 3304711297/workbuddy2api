@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use std::time::Duration;
 use wb2a_types::accounts::upstream_base_for;
 use wb2a_types::fs_util::{acquire_cross_process_file_lock, read_text_strip_bom};
+use wb2a_types::is_credit_unit;
 
 pub const BILLING_SUMMARY_PATH: &str = "/billing/meter/get-user-resource-summary";
 
@@ -46,6 +47,10 @@ pub fn parse_usage_payload(data: &Value) -> Value {
             let Some(p_obj) = p.as_object() else {
                 continue;
             };
+            let unit_raw = p_obj.get("CapacityUnit").and_then(Value::as_str);
+            if !is_credit_unit(unit_raw) {
+                continue;
+            }
             let pt = json_float(p_obj.get("CycleTotalCapacity"));
             let pr = json_float(p_obj.get("CycleRemainCapacity"));
             let pu = json_float(p_obj.get("CycleUsedCapacity"));
@@ -57,9 +62,8 @@ pub fn parse_usage_payload(data: &Value) -> Value {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("");
-            let unit = p_obj
-                .get("CapacityUnit")
-                .and_then(Value::as_str)
+            let unit = unit_raw
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("credits");
             packages.push(json!({
@@ -305,6 +309,45 @@ mod tests {
         assert!((parsed["used"].as_f64().unwrap() - 400.25).abs() < 1e-6);
         assert_eq!(parsed["packages"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["packages"][1]["unit"], "credits");
+    }
+
+    #[test]
+    fn parse_usage_payload_excludes_non_credit_resource_point_packages() {
+        let payload = json!({
+            "IsPaidUser": true,
+            "Packages": [
+                {
+                    "PackageCode": "PKG-CREDITS",
+                    "CycleTotalCapacity": "500",
+                    "CycleRemainCapacity": "124",
+                    "CycleUsedCapacity": "376",
+                    "CapacityUnit": "credits"
+                },
+                {
+                    "PackageCode": "PKG-POINT",
+                    "CycleTotalCapacity": 15000,
+                    "CycleRemainCapacity": 15000,
+                    "CycleUsedCapacity": 0,
+                    "CapacityUnit": "point"
+                },
+                {
+                    "PackageCode": "PKG-LEGACY-EMPTY-UNIT",
+                    "CycleTotalCapacity": 100,
+                    "CycleRemainCapacity": 80,
+                    "CycleUsedCapacity": 20,
+                    "CapacityUnit": "  "
+                }
+            ]
+        });
+        let parsed = parse_usage_payload(&payload);
+        assert!((parsed["total"].as_f64().unwrap() - 600.0).abs() < 1e-6);
+        assert!((parsed["remain"].as_f64().unwrap() - 204.0).abs() < 1e-6);
+        assert!((parsed["used"].as_f64().unwrap() - 396.0).abs() < 1e-6);
+        let pkgs = parsed["packages"].as_array().unwrap();
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0]["code"], "PKG-CREDITS");
+        assert_eq!(pkgs[1]["code"], "PKG-LEGACY-EMPTY-UNIT");
+        assert_eq!(pkgs[1]["unit"], "credits");
     }
 
     #[tokio::test]

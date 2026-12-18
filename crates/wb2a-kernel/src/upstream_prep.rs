@@ -375,3 +375,46 @@ impl Drop for ProbeGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::KernelPaths;
+
+    #[tokio::test]
+    async fn prepare_outbound_body_drops_unsupported_responses_and_cli_keys() {
+        let dir = std::env::temp_dir().join(format!("wb2a_prep_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        });
+        let payload = json!({
+            "model": "gpt-5",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "store": true,
+            "prompt_cache_retention": "24h",
+            "extra_vars": { "trace": "t1" },
+            "verbosity": "low",
+            "reasoning_summary": "concise"
+        });
+        let prep = prepare_outbound_body(
+            &payload,
+            Some(&payload),
+            Some("gpt-5"),
+            Some(512),
+            false,
+            &KernelUpstreamConfig::default(),
+            &storage,
+        )
+        .await;
+        let obj = prep.body.as_object().unwrap();
+        assert!(!obj.contains_key("store"));
+        assert!(!obj.contains_key("prompt_cache_retention"));
+        assert!(!obj.contains_key("extra_vars"));
+        assert_eq!(obj.get("verbosity").and_then(Value::as_str), Some("low"));
+        assert_eq!(obj.get("reasoning_summary").and_then(Value::as_str), Some("concise"));
+        assert_eq!(obj.get("max_tokens").and_then(Value::as_i64), Some(512));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

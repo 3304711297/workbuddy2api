@@ -138,6 +138,56 @@ async fn intl_headers_and_revoked_invalid_reason_persist_while_html_does_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn refresh_failure_preserves_www_authenticate_diagnostic_header() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_www_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                [(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    r#"Bearer realm="corp", error="invalid_token", error_description="jwt expired""#,
+                )],
+                "Unauthorized",
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 1},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    let err = mgr.force_refresh_active().await.unwrap_err();
+    assert!(
+        err.contains("WWW-Authenticate") && err.contains("jwt expired"),
+        "expected WWW-Authenticate challenge details in refresh error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn save_refreshed_auth_rejects_missing_or_empty_target_uid_without_clobbering_active_or_legacy() {
     let dir = std::env::temp_dir().join(format!("wb2a_auth_missing_uid_{}", Uuid::new_v4().simple()));
@@ -306,5 +356,86 @@ fn accounts_lock_failure_fails_closed_without_unlocked_reads_or_writes() {
         "lock failure should be explicitly logged: {log_text}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn www_authenticate_suffix_formats_truncates_and_normalizes_crlf() {
+    let empty_headers = reqwest::header::HeaderMap::new();
+    assert_eq!(super::helpers::format_www_authenticate_suffix(&empty_headers), "");
+
+    let mut blank_headers = reqwest::header::HeaderMap::new();
+    blank_headers.insert(
+        reqwest::header::WWW_AUTHENTICATE,
+        reqwest::header::HeaderValue::from_static("   \t  "),
+    );
+    assert_eq!(super::helpers::format_www_authenticate_suffix(&blank_headers), "");
+
+    let mut long_headers = reqwest::header::HeaderMap::new();
+    let long_val = format!("  Bearer error=\"invalid_token\"\t{}", "x".repeat(200));
+    long_headers.insert(
+        reqwest::header::WWW_AUTHENTICATE,
+        reqwest::header::HeaderValue::from_str(&long_val).unwrap(),
+    );
+    let formatted = super::helpers::format_www_authenticate_suffix(&long_headers);
+    assert!(formatted.starts_with(" (WWW-Authenticate: Bearer error=\"invalid_token\"\t"));
+    assert!(formatted.ends_with("…)"));
+    assert!(formatted.chars().count() < 190);
+}
+
+#[tokio::test]
+async fn refresh_401_json_persists_www_authenticate_into_invalid_reason() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_www_inv_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                [(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    r#"Bearer error="invalid_grant", error_description="token revoked by edge""#,
+                )],
+                Json(serde_json::json!({ "code": 401, "msg": "unauthorized" })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 1},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    let err = mgr.force_refresh_active().await.unwrap_err();
+    assert!(err.contains("token revoked by edge"), "err={err}");
+
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
+    let inv = saved["accounts"]["u1"]["auth"]["invalidReason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        inv.contains("WWW-Authenticate") && inv.contains("token revoked by edge"),
+        "expected WWW-Authenticate in persisted invalidReason: {inv}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
