@@ -581,3 +581,86 @@ async fn abnormal_finish_reason_drains_usage_and_fails_cleanly() {
     mock_h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn responses_strips_additional_tools_before_upstream() {
+    use axum::response::IntoResponse;
+    let seen_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_bodies);
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen_c = Arc::clone(&seen_c);
+            async move {
+                let has_dev = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("developer")));
+                seen_c.lock().await.push(body);
+                if has_dev {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "code": 11128,
+                            "msg": "Illegal API invocation from an unapproved channel"
+                        })),
+                    )
+                        .into_response();
+                }
+                let sse = concat!(
+                    "data: {\"id\":\"c_at\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                sse_ok(sse)
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_h = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let mock_base = format!("http://{mock_addr}");
+    let (base, dir, _state, h) = start_kernel(&mock_base, 4096).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "glm-5.3",
+            "stream": false,
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_01",
+                    "role": "developer",
+                    "tools": [{ "type": "namespace", "name": "clock", "tools": ["sleep"] }]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "<tools>\nRemoved deferred tool namespaces:\n- mcp__artifact_session"
+                },
+                { "type": "message", "role": "user", "content": "ping" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["output"][0]["phase"], "final_answer");
+
+    let recorded = seen_bodies.lock().await;
+    assert_eq!(recorded.len(), 1);
+    let msgs = recorded[0]["messages"].as_array().unwrap();
+    assert!(msgs.iter().all(|m| m["role"] != "developer"), "msgs={msgs:?}");
+    assert!(msgs.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("Removed deferred tool namespaces")));
+    assert!(msgs.iter().any(|m| m["role"] == "user" && m["content"] == "ping"));
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

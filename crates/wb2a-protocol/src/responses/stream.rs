@@ -74,26 +74,45 @@ impl ResponsesStreamConverter {
         format!("data: {serialized}\n\n")
     }
 
+    fn effective_call_id(resp_id: &str, tc: &ToolCallSlot) -> String {
+        if !tc.id.is_empty() {
+            tc.id.clone()
+        } else {
+            format!("call_{resp_id}_{}", tc.output_idx)
+        }
+    }
+
     fn build_msg_item(&self, status: &str, empty: bool) -> Value {
         let content = if empty {
             json!([])
         } else {
             json!([{ "type": "output_text", "text": self.content, "annotations": [] }])
         };
-        json!({
+        let mut item = json!({
             "type": "message",
             "id": self.msg_id,
             "status": status,
             "role": "assistant",
             "content": content
-        })
+        });
+        if status == "completed" {
+            let phase = if self.tool_calls.is_empty() {
+                "final_answer"
+            } else {
+                "commentary"
+            };
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("phase".into(), json!(phase));
+            }
+        }
+        item
     }
 
-    fn build_fc_item(tc: &ToolCallSlot, status: &str) -> Value {
+    fn build_fc_item(resp_id: &str, tc: &ToolCallSlot, status: &str) -> Value {
         json!({
             "type": "function_call",
             "id": tc.fc_id,
-            "call_id": tc.id,
+            "call_id": Self::effective_call_id(resp_id, tc),
             "name": tc.name,
             "arguments": tc.args,
             "status": status
@@ -108,7 +127,7 @@ impl ResponsesStreamConverter {
         }
         for tc in self.tool_calls.values() {
             if tc.emitted {
-                items.push((tc.output_idx, Self::build_fc_item(tc, status)));
+                items.push((tc.output_idx, Self::build_fc_item(&self.resp_id, tc, status)));
             }
         }
         items.sort_by_key(|(oi, _)| *oi);
@@ -288,7 +307,7 @@ impl ResponsesStreamConverter {
                         let need_add = !slot.emitted;
                         if need_add {
                             slot.emitted = true;
-                            emit_item = Some(Self::build_fc_item(slot, "in_progress"));
+                            emit_item = Some(Self::build_fc_item(&self.resp_id, slot, "in_progress"));
                         }
                         let args_piece = fn_obj
                             .and_then(|f| f.get("arguments"))
@@ -301,7 +320,7 @@ impl ResponsesStreamConverter {
                         (
                             slot.output_idx,
                             slot.fc_id.clone(),
-                            slot.id.clone(),
+                            Self::effective_call_id(&self.resp_id, slot),
                             need_add,
                             emit_item,
                             args_piece,
@@ -398,9 +417,9 @@ impl ResponsesStreamConverter {
                 (
                     tc.output_idx,
                     tc.fc_id.clone(),
-                    tc.id.clone(),
+                    Self::effective_call_id(&self.resp_id, tc),
                     tc.args.clone(),
-                    Self::build_fc_item(tc, "completed"),
+                    Self::build_fc_item(&self.resp_id, tc, "completed"),
                 )
             })
             .collect();
@@ -439,13 +458,7 @@ impl ResponsesStreamConverter {
                 .tool_calls
                 .values()
                 .map(|tc| {
-                    let id = if !tc.id.is_empty() {
-                        tc.id.clone()
-                    } else if !tc.fc_id.is_empty() {
-                        tc.fc_id.clone()
-                    } else {
-                        rand_id("call_")
-                    };
+                    let id = Self::effective_call_id(&self.resp_id, tc);
                     json!({
                         "id": id,
                         "type": "function",
@@ -514,5 +527,46 @@ mod tests {
             assert!(tail.contains("response.failed"), "reason={reason} tail={tail}");
             assert!(!tail.contains("response.completed"), "reason={reason} tail={tail}");
         }
+    }
+
+    #[test]
+    fn stream_sets_message_phase_on_completion_and_consistent_empty_call_id_fallback() {
+        let mut final_conv = ResponsesStreamConverter::new("glm-5.3", 1700000000);
+        let _ = final_conv.feed_chunk(&json!({
+            "choices": [{ "delta": { "content": "all set" }, "finish_reason": null }]
+        }));
+        let _ = final_conv.feed_chunk(&json!({
+            "choices": [{ "delta": {}, "finish_reason": "stop" }]
+        }));
+        let final_ev = final_conv.finish();
+        assert!(final_ev.contains("\"phase\":\"final_answer\""), "final_ev={final_ev}");
+
+        let mut tool_conv = ResponsesStreamConverter::new("glm-5.3", 1700000000);
+        let added = tool_conv.feed_chunk(&json!({
+            "choices": [{
+                "delta": {
+                    "content": "checking",
+                    "tool_calls": [{ "index": 0, "id": "", "function": { "name": "ls", "arguments": "{}" } }]
+                },
+                "finish_reason": null
+            }]
+        }));
+        assert!(!added.contains("\"phase\":\"final_answer\""), "in_progress must not claim final_answer: {added}");
+        let _ = tool_conv.feed_chunk(&json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+        }));
+        let done_ev = tool_conv.finish();
+        assert!(done_ev.contains("\"phase\":\"commentary\""), "done_ev={done_ev}");
+        let replay = tool_conv.build_assistant_message();
+        let replay_id = replay["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(!replay_id.is_empty());
+        assert!(
+            added.contains(&format!("\"call_id\":\"{replay_id}\"")),
+            "added call_id mismatch: replay_id={replay_id} added={added}"
+        );
+        assert!(
+            done_ev.contains(&format!("\"call_id\":\"{replay_id}\"")),
+            "done call_id mismatch: replay_id={replay_id} done_ev={done_ev}"
+        );
     }
 }

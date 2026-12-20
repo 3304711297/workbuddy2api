@@ -247,6 +247,10 @@ fn convert_input_items(items: &[Value]) -> Result<Vec<Value>, ProtocolError> {
         let item_type = obj.get("type").and_then(Value::as_str);
         let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
 
+        if item_type == Some("additional_tools") {
+            continue;
+        }
+
         if matches!(item_type, None | Some("message")) && matches!(role, "user" | "system" | "developer") {
             flush_assistant(
                 &mut messages,
@@ -680,5 +684,53 @@ mod tests {
         assert_eq!(msgs[5]["name"], "legacy_fn");
         assert_eq!(msgs[6]["role"], "user");
         assert_eq!(msgs[6]["content"], "fallback user");
+    }
+
+    #[test]
+    fn skips_additional_tools_input_items_without_emitting_developer_message_or_breaking_tool_batch() {
+        let out = responses_request_to_chat(&json!({
+            "model": "glm-5.3",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_01",
+                    "role": "developer",
+                    "tools": [
+                        { "type": "namespace", "name": "clock", "tools": ["sleep"] }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "<tools>\nRemoved deferred tool namespaces:\n- mcp__artifact_session"
+                },
+                { "type": "reasoning", "summary": ["think"] },
+                {
+                    "type": "additional_tools",
+                    "id": "at_02",
+                    "tools": [{ "type": "namespace", "name": "functions", "tools": ["exec"] }]
+                },
+                { "type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "ok" },
+                { "type": "message", "role": "user", "content": "hi" }
+            ]
+        }))
+        .unwrap();
+
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "msgs={msgs:?}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Removed deferred tool namespaces"));
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["reasoning_content"], "think");
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "c1");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "hi");
+        assert!(msgs.iter().all(|m| m["role"] != "developer"));
     }
 }
