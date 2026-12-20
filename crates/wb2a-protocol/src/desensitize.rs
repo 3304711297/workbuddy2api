@@ -149,7 +149,9 @@ fn glued_billing_prose_suffix(line_no_cr: &str) -> Option<&str> {
         }
         let meta_prefix_bytes = ATTRIBUTION_HEADER_PREFIX.len() + pos;
         if let Some((raw_k, raw_v)) = pair.split_once('=') {
-            if is_billing_metadata_key(raw_k) && !raw_v.trim().is_empty() {
+            if is_billing_metadata_key(raw_k)
+                && (raw_k.trim().eq_ignore_ascii_case("cch") || !raw_v.trim().is_empty())
+            {
                 valid_pairs += 1;
                 pos = if seg_end < payload.len() { seg_end + 1 } else { payload.len() };
                 continue;
@@ -431,5 +433,8 @@ mod tests {
             desensitize_text("x-anthropic-billing-header: cc_version=2.1.345; cch=abc12;"),
             ""
         );
+
+        let glued_empty_cch = "x-anthropic-billing-header: cc_version=2.1.345; cch=; Keep this instruction.";
+        assert_eq!(desensitize_text(glued_empty_cch), "Keep this instruction.");
     }
 }

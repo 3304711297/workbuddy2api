@@ -484,7 +484,28 @@ pub fn translate_anthropic_request(body: &Value) -> Result<Value, ProtocolError>
                     req.insert("reasoning_effort".into(), json!("high"));
                 }
             }
+            Some("adaptive") => {
+                req.insert("chat_template_kwargs".into(), json!({ "enable_thinking": true }));
+            }
             _ => {}
+        }
+    }
+
+    if !req.contains_key("reasoning_effort") {
+        let effort_raw = obj
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("output_config")
+                    .and_then(|c| c.get("effort"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(eff) = effort_raw {
+            req.insert("reasoning_effort".into(), json!(eff.to_ascii_lowercase()));
         }
     }
 
@@ -554,5 +575,43 @@ mod tests {
         });
         let clean = strip_anthropic_sidecar(&dirty);
         assert!(clean["messages"][0].get("_anthropic_signature").is_none());
+    }
+
+    #[test]
+    fn adaptive_thinking_and_top_level_or_output_config_effort_map_to_reasoning_effort() {
+        let top_level = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "thinking": { "type": "adaptive" },
+            "effort": " High "
+        });
+        let out1 = translate_anthropic_request(&top_level).unwrap();
+        assert_eq!(out1["reasoning_effort"], "high");
+        assert_eq!(out1["chat_template_kwargs"]["enable_thinking"], true);
+
+        let nested = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "output_config": { "effort": "medium" }
+        });
+        let out2 = translate_anthropic_request(&nested).unwrap();
+        assert_eq!(out2["reasoning_effort"], "medium");
+
+        let disabled_wins = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "thinking": { "type": "disabled" },
+            "effort": "high"
+        });
+        let out3 = translate_anthropic_request(&disabled_wins).unwrap();
+        assert_eq!(out3["reasoning_effort"], "disable");
+
+        let blank_ignored = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "effort": "   "
+        });
+        let out4 = translate_anthropic_request(&blank_ignored).unwrap();
+        assert!(out4.get("reasoning_effort").is_none());
     }
 }
