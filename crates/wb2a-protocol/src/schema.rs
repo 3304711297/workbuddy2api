@@ -14,7 +14,129 @@ const SCHEMA_NUMERIC_KEYS: &[&str] = &[
     "maxProperties",
 ];
 const SCHEMA_BOOLEAN_KEYS: &[&str] = &["uniqueItems", "deprecated", "readOnly", "writeOnly"];
-const SCHEMA_STRING_KEYS: &[&str] = &["description", "title", "format", "pattern"];
+const SCHEMA_STRING_KEYS: &[&str] = &["description", "title", "format"];
+
+fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[..4]).ok()?;
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// Detect ECMA-262 / PCRE constructs rejected by Go RE2 (lookarounds, backrefs, atomic/conditional groups).
+fn has_re2_unsupported_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_start = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let Some(&nxt) = bytes.get(i + 1) else {
+                return false;
+            };
+            if nxt == b'Q' {
+                let Some(rel) = pattern[i + 2..].find("\\E") else {
+                    return false;
+                };
+                i += 2 + rel + 2;
+                continue;
+            }
+            if !in_class
+                && (matches!(nxt, b'1'..=b'9')
+                    || (nxt == b'k' && bytes.get(i + 2) == Some(&b'<')))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_start {
+                in_class = false;
+            }
+            class_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            class_start = true;
+            i += 1;
+            if bytes.get(i) == Some(&b'^') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+            match bytes.get(i + 2) {
+                Some(b'=' | b'!' | b'>' | b'(') => return true,
+                Some(b'<') if matches!(bytes.get(i + 3), Some(b'=' | b'!')) => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Convert JSON Schema `\uXXXX` / surrogate-pair escapes into Go RE2 `\x{...}` syntax,
+/// preserving `\\` and `\Q...\E` literals, and return `None` when RE2 rejects the pattern.
+fn normalize_schema_pattern(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some(&nxt) = bytes.get(i + 1) {
+                if nxt == b'\\' {
+                    out.push_str("\\\\");
+                    i += 2;
+                    continue;
+                }
+                if nxt == b'Q' {
+                    if let Some(rel) = pattern[i + 2..].find("\\E") {
+                        out.push_str(&pattern[i..i + 2 + rel + 2]);
+                        i += 2 + rel + 2;
+                        continue;
+                    }
+                    out.push_str(&pattern[i..]);
+                    break;
+                }
+                if nxt == b'u' {
+                    if let Some(hi) = bytes.get(i + 2..i + 6).and_then(parse_hex4) {
+                        if (0xD800..=0xDBFF).contains(&hi)
+                            && bytes.get(i + 6..i + 8) == Some(b"\\u")
+                        {
+                            if let Some(lo) = bytes.get(i + 8..i + 12).and_then(parse_hex4) {
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push_str(&format!("\\x{{{cp:X}}}"));
+                                    i += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push_str("\\x{");
+                        out.push_str(&pattern[i + 2..i + 6]);
+                        out.push('}');
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = pattern[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if has_re2_unsupported_pattern(&out) {
+        None
+    } else {
+        Some(out)
+    }
+}
 
 fn coerce_schema_number(value: &Value) -> Option<Value> {
     if value.is_boolean() || value.is_null() {
@@ -146,6 +268,17 @@ pub fn harden_schema_keywords(schema: &Value) -> Value {
         }
     }
 
+    if let Some(val) = s.get("pattern").cloned() {
+        match val.as_str().and_then(normalize_schema_pattern) {
+            Some(normalized) => {
+                s.insert("pattern".into(), Value::String(normalized));
+            }
+            None => {
+                s.remove("pattern");
+            }
+        }
+    }
+
     if let Some(extra) = s.get("additionalProperties").cloned() {
         if extra.is_object() {
             s.insert("additionalProperties".into(), harden_schema_keywords(&extra));
@@ -221,5 +354,69 @@ mod tests {
         assert_eq!(hardened["additionalProperties"], false);
         assert!(hardened.get("enum").is_none());
         assert_eq!(raw["properties"]["count"]["minimum"], "1");
+    }
+
+    #[test]
+    fn harden_schema_keywords_normalizes_and_filters_re2_incompatible_patterns() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "nul": { "type": "string", "pattern": "^[^\\u0000]*$", "default": "\\u00E9" },
+                "escaped": { "type": "string", "pattern": "\\\\u0041\\u0042" },
+                "quoted": { "type": "string", "pattern": "\\Q\\u0041\\E\\u0042" },
+                "quotedLookahead": { "type": "string", "pattern": "\\Q(?=a)\\1\\E" },
+                "astral": { "type": "string", "pattern": "^\\uD83D\\uDE00$" },
+                "astralLower": { "type": "string", "pattern": "^\\ud83d\\ude00$" },
+                "loneSurrogate": { "type": "string", "pattern": "^\\uD83D$" },
+                "inClass": { "type": "string", "pattern": "^[(?!\\1]+$" },
+                "bracketFirst": { "type": "string", "pattern": "[^](?!]+" },
+                "bracketFirstPlain": { "type": "string", "pattern": "[](?!]+" },
+                "namedGroup": { "type": "string", "pattern": "(?P<id>[a-z]+)" },
+                "lookahead": { "type": "string", "pattern": "^/(?!/)(?:[^\\u0000-\\u0020\\u007f\\\\#%]|%[0-9a-fA-F]{2})*(?![\\s\\S])" },
+                "posLookahead": { "type": "string", "pattern": "(?=a)a" },
+                "posLookbehind": { "type": "string", "pattern": "(?<=a)b" },
+                "negLookbehind": { "type": "string", "pattern": "(?<!a)b" },
+                "atomic": { "type": "string", "pattern": "(?>ab)c" },
+                "conditional": { "type": "string", "pattern": "(?(1)a|b)" },
+                "backref": { "type": "string", "pattern": "(\\w+)\\s+\\1" },
+                "namedBackref": { "type": "string", "pattern": "(?<x>a)\\k<x>" },
+                "badNum": { "type": "string", "pattern": 123 },
+                "badNull": { "type": "string", "pattern": null }
+            }
+        });
+        let props = harden_schema_keywords(&raw)["properties"].clone();
+        assert_eq!(props["nul"]["pattern"], "^[^\\x{0000}]*$");
+        assert_eq!(props["nul"]["default"], "\\u00E9");
+        assert_eq!(props["escaped"]["pattern"], "\\\\u0041\\x{0042}");
+        assert_eq!(props["quoted"]["pattern"], "\\Q\\u0041\\E\\x{0042}");
+        assert_eq!(props["quotedLookahead"]["pattern"], "\\Q(?=a)\\1\\E");
+        assert_eq!(props["astral"]["pattern"], "^\\x{1F600}$");
+        assert_eq!(props["astralLower"]["pattern"], "^\\x{1F600}$");
+        assert_eq!(props["loneSurrogate"]["pattern"], "^\\x{D83D}$");
+        assert_eq!(props["inClass"]["pattern"], "^[(?!\\1]+$");
+        assert_eq!(props["bracketFirst"]["pattern"], "[^](?!]+");
+        assert_eq!(props["bracketFirstPlain"]["pattern"], "[](?!]+");
+        assert_eq!(props["namedGroup"]["pattern"], "(?P<id>[a-z]+)");
+        for dropped in [
+            "lookahead",
+            "posLookahead",
+            "posLookbehind",
+            "negLookbehind",
+            "atomic",
+            "conditional",
+            "backref",
+            "namedBackref",
+            "badNum",
+            "badNull",
+        ] {
+            assert!(
+                props[dropped].get("pattern").is_none(),
+                "expected {dropped}.pattern to be removed, got {:?}",
+                props[dropped].get("pattern")
+            );
+        }
+        // Original input remains unmutated
+        assert_eq!(raw["properties"]["astral"]["pattern"], "^\\uD83D\\uDE00$");
+        assert!(raw["properties"]["lookahead"]["pattern"].is_string());
     }
 }

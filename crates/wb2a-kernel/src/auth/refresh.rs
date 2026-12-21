@@ -13,7 +13,8 @@ use crate::storage::{now_epoch_ms, LogLevel};
 use super::accounts::{CredentialManager, RefreshError};
 use super::helpers::{
     auth_is_expired, auth_still_valid_now, build_refresh_headers, format_www_authenticate_suffix,
-    is_definitive_refresh_dead, refresh_dead_kind, refresh_failure_detail,
+    is_definitive_refresh_dead, is_refresh_failure_fatal, refresh_dead_kind,
+    refresh_failure_detail,
 };
 
 impl CredentialManager {
@@ -63,8 +64,7 @@ impl CredentialManager {
             if is_definitive_refresh_dead(status, &data) {
                 self.set_invalid_reason(target_uid, Some(&detail));
             }
-            let fatal = matches!(status, 400 | 401 | 403)
-                || matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153");
+            let fatal = is_refresh_failure_fatal(status, kind);
             return Err(RefreshError {
                 msg: format!("刷新 token 失败（{detail}）"),
                 fatal,

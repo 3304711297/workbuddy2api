@@ -439,3 +439,60 @@ async fn refresh_401_json_persists_www_authenticate_into_invalid_reason() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn refresh_5xx_with_revoked_message_does_not_persist_invalid_reason() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_503_revoked_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(|| async {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "code": 503, "msg": "refresh token revoked" })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 1},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(stor, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    assert!(!super::helpers::is_definitive_refresh_dead(
+        503,
+        &serde_json::json!({ "code": 503, "msg": "refresh token revoked" })
+    ));
+    assert!(!super::helpers::is_refresh_failure_fatal(503, "revoked"));
+    assert!(super::helpers::is_refresh_failure_fatal(401, "invalid_grant"));
+    let err = mgr.force_refresh_active().await.unwrap_err();
+    assert!(err.contains("503"), "err={err}");
+
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
+    assert!(
+        saved["accounts"]["u1"]["auth"].get("invalidReason").is_none(),
+        "HTTP 503 must not permanently stamp invalidReason: {}",
+        saved["accounts"]["u1"]["auth"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

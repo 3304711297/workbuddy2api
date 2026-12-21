@@ -24,11 +24,22 @@ proptest! {
         min_s in "-?[0-9]{1,5}|not-a-num",
         unique_s in "true|false|yes",
         extra_flag in prop::bool::ANY,
+        pattern_s in prop::sample::select(vec![
+            r"^\u0041\uD83D\uDE00$",
+            r"(?P<id>[a-z]+)",
+            r"(?=a)a",
+            r"(\w+)\1",
+            r"\Q\u0041\E\u0042",
+            r"\\u0041\u0042",
+            r"[^](?!]+",
+            r"^\uD83D$",
+            r"(?<foo>a)\k<foo>",
+        ]),
     ) {
         let schema = json!({
             "type": "object",
             "properties": {
-                "n": { "minimum": min_s, "uniqueItems": unique_s }
+                "n": { "minimum": min_s, "uniqueItems": unique_s, "pattern": pattern_s }
             },
             "additionalProperties": extra_flag.to_string(),
             "enum": ["a", "b"]

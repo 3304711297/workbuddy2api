@@ -223,6 +223,9 @@ pub(super) fn refresh_dead_kind(data: &Value) -> &'static str {
 }
 
 pub(super) fn is_definitive_refresh_dead(status: u16, data: &Value) -> bool {
+    if status >= 500 {
+        return false;
+    }
     let Some(map) = data.as_object() else {
         return false;
     };
@@ -231,6 +234,12 @@ pub(super) fn is_definitive_refresh_dead(status: u16, data: &Value) -> bool {
     }
     let kind = refresh_dead_kind(data);
     matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153") || status == 401
+}
+
+pub(super) fn is_refresh_failure_fatal(status: u16, kind: &str) -> bool {
+    status < 500
+        && (matches!(status, 400 | 401 | 403)
+            || matches!(kind, "revoked" | "expired" | "invalid_grant" | "12153"))
 }
 
 pub fn format_www_authenticate_suffix(headers: &HeaderMap) -> String {

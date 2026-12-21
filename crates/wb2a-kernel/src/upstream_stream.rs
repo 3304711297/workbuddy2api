@@ -848,7 +848,13 @@ async fn drive_passthrough_stream(
                 }
             }
             let _ = sink
-                .emit(encode_sse_chunk(&json!({ "error": { "message": msg, "type": "upstream_error" } })))
+                .emit(encode_sse_chunk(&json!({
+                    "error": {
+                        "message": msg,
+                        "type": "upstream_error",
+                        "code": "upstream_stream_interrupted"
+                    }
+                })))
                 .await;
             break;
         }

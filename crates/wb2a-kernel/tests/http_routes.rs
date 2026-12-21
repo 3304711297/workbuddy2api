@@ -664,3 +664,47 @@ async fn responses_strips_additional_tools_before_upstream() {
     mock_h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn chat_stream_interrupted_without_terminal_emits_error_code_not_length() {
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(|| async {
+            let sse = "data: {\"id\":\"c_cut\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n";
+            sse_ok(sse)
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_h = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let mock_base = format!("http://{mock_addr}");
+    let (base, dir, _state, h) = start_kernel(&mock_base, 4096).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "glm-5.3",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("half"), "body={body}");
+    assert!(!body.contains("\"finish_reason\":\"length\""), "must not disguise cut as length: {body}");
+    assert!(
+        body.contains("\"code\":\"upstream_stream_interrupted\""),
+        "expected structured error code upstream_stream_interrupted: {body}"
+    );
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
