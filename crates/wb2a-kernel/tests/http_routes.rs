@@ -708,3 +708,66 @@ async fn chat_stream_interrupted_without_terminal_emits_error_code_not_length() 
     mock_h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn responses_repacks_developer_inserted_before_first_tool_result() {
+    let seen_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_bodies);
+
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen_c = Arc::clone(&seen_c);
+            async move {
+                seen_c.lock().await.push(body);
+                let sse = concat!(
+                    "data: {\"id\":\"c_rp\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                sse_ok(sse)
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_h = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let mock_base = format!("http://{mock_addr}");
+    let (base, dir, _state, h) = start_kernel(&mock_base, 4096).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&json!({
+            "model": "glm-5.3",
+            "stream": false,
+            "input": [
+                { "type": "message", "role": "user", "content": "run tool" },
+                { "type": "function_call", "call_id": "c00", "name": "read_file", "arguments": "{}" },
+                { "type": "message", "role": "developer", "content": "<hook-context>" },
+                { "type": "function_call_output", "call_id": "c00", "output": "file-content" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let recorded = seen_bodies.lock().await;
+    assert_eq!(recorded.len(), 1);
+    let msgs = recorded[0]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(roles, vec!["user", "assistant", "tool", "system"], "msgs={msgs:?}");
+    assert_eq!(msgs[2]["tool_call_id"], "c00");
+    assert_eq!(msgs[3]["content"], "<hook-context>");
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

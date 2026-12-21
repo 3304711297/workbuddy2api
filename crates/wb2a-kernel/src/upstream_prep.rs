@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use wb2a_protocol::anthropic::req::strip_anthropic_sidecar;
-use wb2a_protocol::chat::{ensure_intl_system, harden_tools_schema};
+use wb2a_protocol::chat::{ensure_intl_system, harden_tools_schema, repack_tool_result_blocks};
 use wb2a_protocol::desensitize::desensitize_body;
 use wb2a_protocol::thinking::{backfill_reasoning_content, inject_thinking};
 use wb2a_types::accounts::{is_intl_domain, UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL};
@@ -221,6 +221,9 @@ pub async fn prepare_outbound_body(
         inline_remote_images(msgs, cfg.max_image_bytes, &ua, Some(storage)).await;
         if strip_sidecar {
             *msgs = strip_anthropic_sidecar(msgs);
+        }
+        if let Some(arr) = msgs.as_array_mut() {
+            repack_tool_result_blocks(arr);
         }
     }
 

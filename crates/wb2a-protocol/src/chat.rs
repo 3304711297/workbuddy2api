@@ -9,7 +9,7 @@ pub use crate::schema::{harden_schema_keywords, harden_tools_schema};
 use crate::error::ProtocolError;
 use crate::usage::usage_int;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use wb2a_types::accounts::is_intl_domain;
 
 pub const MAX_CHAT_OUTPUT_LIMIT: i64 = (1 << 53) - 1;
@@ -286,6 +286,106 @@ pub fn resolve_tool_slot_key<T>(
     slots.keys().max().copied().unwrap_or(0)
 }
 
+fn has_nonempty_tool_calls(obj: &Map<String, Value>) -> bool {
+    obj.get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|tcs| !tcs.is_empty())
+}
+
+fn assistant_tool_call_ids(msg: &Value) -> Option<HashSet<String>> {
+    let obj = msg.as_object()?;
+    if obj.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let tcs = obj.get("tool_calls").and_then(Value::as_array)?;
+    if tcs.is_empty() {
+        return None;
+    }
+    let ids: HashSet<String> = tcs
+        .iter()
+        .filter_map(|tc| tc.as_object())
+        .filter_map(|tc| tc.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Reorder non-`tool` messages inserted between an `assistant[tool_calls]` message
+/// and its matching `tool` result messages so matching results stay contiguous directly
+/// after the assistant message, preserving relative order of both results and intervening
+/// messages. Stops at the next `assistant[tool_calls]`, at a `user` turn boundary when no
+/// result has been matched yet, or once all declared IDs in the batch are matched.
+pub fn repack_tool_result_blocks(messages: &mut Vec<Value>) -> bool {
+    if messages.len() < 3 {
+        return false;
+    }
+    let len = messages.len();
+    let mut out: Vec<Value> = Vec::with_capacity(len);
+    let mut changed = false;
+    let mut i = 0;
+
+    while i < len {
+        let Some(want) = assistant_tool_call_ids(&messages[i]) else {
+            out.push(messages[i].clone());
+            i += 1;
+            continue;
+        };
+
+        out.push(messages[i].clone());
+        i += 1;
+
+        let mut results: Vec<Value> = Vec::new();
+        let mut matched: HashSet<String> = HashSet::new();
+        let mut between: Vec<Value> = Vec::new();
+        let mut saw_non_tool = false;
+
+        while i < len {
+            let Some(mm) = messages[i].as_object() else {
+                break;
+            };
+            let role = mm.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "tool" {
+                let id = mm.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                if !want.contains(id) {
+                    between.push(messages[i].clone());
+                    saw_non_tool = true;
+                    i += 1;
+                    continue;
+                }
+                results.push(messages[i].clone());
+                matched.insert(id.to_owned());
+                if saw_non_tool {
+                    changed = true;
+                }
+                i += 1;
+                if matched.len() == want.len() {
+                    break;
+                }
+                continue;
+            }
+            if role == "assistant" && has_nonempty_tool_calls(mm) {
+                break;
+            }
+            if results.is_empty() && role == "user" {
+                break;
+            }
+            between.push(messages[i].clone());
+            saw_non_tool = true;
+            i += 1;
+        }
+
+        out.extend(results);
+        out.extend(between);
+    }
+
+    if !changed {
+        return false;
+    }
+    *messages = out;
+    true
+}
+
 /// Validate aggregated `tool_calls` before returning to client or re-streaming.
 pub fn validate_tool_calls(tool_calls: Option<&Value>) -> Result<(), String> {
     let Some(tcs) = tool_calls.and_then(Value::as_array) else {
@@ -389,5 +489,172 @@ mod tests {
             Some("auto")
         )
         .is_err());
+    }
+
+    fn mk_asst_calls(ids: &[&str]) -> Value {
+        let tcs: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "id": id, "type": "function", "function": { "name": "f", "arguments": "{}" } }))
+            .collect();
+        json!({ "role": "assistant", "content": "", "tool_calls": tcs })
+    }
+
+    fn mk_tool(id: &str) -> Value {
+        json!({ "role": "tool", "tool_call_id": id, "content": format!("res-{id}") })
+    }
+
+    fn msg_sig(msgs: &[Value]) -> Vec<String> {
+        msgs.iter()
+            .map(|m| {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    let ids: Vec<&str> = tcs
+                        .iter()
+                        .filter_map(|tc| tc.get("id").and_then(Value::as_str))
+                        .collect();
+                    format!("{role}.calls({})", ids.join(","))
+                } else if role == "tool" {
+                    let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                    format!("tool({id})")
+                } else {
+                    let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+                    format!("{role}:{content}")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repack_tool_result_blocks_moves_inserted_system_and_developer_after_results() {
+        // Case 1: system inserted before the first (and only) tool result (issue #419)
+        let mut single = vec![
+            mk_asst_calls(&["c00"]),
+            json!({ "role": "system", "content": "hook" }),
+            mk_tool("c00"),
+        ];
+        assert!(repack_tool_result_blocks(&mut single));
+        assert_eq!(
+            msg_sig(&single),
+            vec!["assistant.calls(c00)", "tool(c00)", "system:hook"]
+        );
+
+        // Case 2: developer before first result + system between results preserve relative order
+        let mut multi = vec![
+            mk_asst_calls(&["c00", "c01"]),
+            json!({ "role": "developer", "content": "a" }),
+            mk_tool("c00"),
+            json!({ "role": "system", "content": "b" }),
+            mk_tool("c01"),
+        ];
+        assert!(repack_tool_result_blocks(&mut multi));
+        assert_eq!(
+            msg_sig(&multi),
+            vec![
+                "assistant.calls(c00,c01)",
+                "tool(c00)",
+                "tool(c01)",
+                "developer:a",
+                "system:b",
+            ]
+        );
+
+        // Case 3: orphan tool result does not block following matching result, and is not dropped
+        let mut orphan = vec![
+            mk_asst_calls(&["c00", "c01"]),
+            mk_tool("c00"),
+            mk_tool("x99"),
+            mk_tool("c01"),
+        ];
+        assert!(repack_tool_result_blocks(&mut orphan));
+        assert_eq!(
+            msg_sig(&orphan),
+            vec!["assistant.calls(c00,c01)", "tool(c00)", "tool(c01)", "tool(x99)"]
+        );
+
+        // Case 4: duplicate matching result id does not pull a later turn's reused id
+        let mut dup_stop = vec![
+            mk_asst_calls(&["c00"]),
+            json!({ "role": "system", "content": "a" }),
+            mk_tool("c00"),
+            json!({ "role": "system", "content": "b" }),
+            mk_tool("c00"),
+        ];
+        assert!(repack_tool_result_blocks(&mut dup_stop));
+        assert_eq!(
+            msg_sig(&dup_stop),
+            vec![
+                "assistant.calls(c00)",
+                "tool(c00)",
+                "system:a",
+                "system:b",
+                "tool(c00)",
+            ]
+        );
+    }
+
+    #[test]
+    fn repack_tool_result_blocks_respects_boundaries_and_preserves_valid_batches() {
+        // User turn boundary before any matched result stops scan (avoids cross-turn id reuse)
+        let mut user_boundary = vec![
+            mk_asst_calls(&["c00"]),
+            json!({ "role": "system", "content": "hook" }),
+            json!({ "role": "user", "content": "next" }),
+            mk_tool("c00"),
+        ];
+        let orig_user = user_boundary.clone();
+        assert!(!repack_tool_result_blocks(&mut user_boundary));
+        assert_eq!(user_boundary, orig_user);
+
+        // Next assistant[tool_calls] group head is never swallowed; later group still repacks
+        let mut next_head_untouched = vec![
+            mk_asst_calls(&["c00"]),
+            json!({ "role": "system", "content": "h1" }),
+            mk_asst_calls(&["c01"]),
+            mk_tool("c01"),
+        ];
+        let orig_next = next_head_untouched.clone();
+        assert!(!repack_tool_result_blocks(&mut next_head_untouched));
+        assert_eq!(next_head_untouched, orig_next);
+
+        let mut second_group_repacked = vec![
+            mk_asst_calls(&["c00"]),
+            json!({ "role": "system", "content": "h1" }),
+            mk_asst_calls(&["c01"]),
+            json!({ "role": "system", "content": "h2" }),
+            mk_tool("c01"),
+        ];
+        assert!(repack_tool_result_blocks(&mut second_group_repacked));
+        assert_eq!(
+            msg_sig(&second_group_repacked),
+            vec![
+                "assistant.calls(c00)",
+                "system:h1",
+                "assistant.calls(c01)",
+                "tool(c01)",
+                "system:h2",
+            ]
+        );
+
+        // Already contiguous batch with trailing system/user stays untouched
+        let mut valid = vec![
+            mk_asst_calls(&["c00", "c01"]),
+            mk_tool("c00"),
+            mk_tool("c01"),
+            json!({ "role": "system", "content": "after" }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        let orig_valid = valid.clone();
+        assert!(!repack_tool_result_blocks(&mut valid));
+        assert_eq!(valid, orig_valid);
+
+        // Empty tool_call ids are ignored without reordering
+        let mut empty_id = vec![
+            mk_asst_calls(&[""]),
+            json!({ "role": "system", "content": "hook" }),
+            mk_tool(""),
+        ];
+        let orig_empty = empty_id.clone();
+        assert!(!repack_tool_result_blocks(&mut empty_id));
+        assert_eq!(empty_id, orig_empty);
     }
 }
