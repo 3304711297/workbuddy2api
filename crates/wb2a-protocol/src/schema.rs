@@ -44,10 +44,13 @@ fn has_re2_unsupported_pattern(pattern: &str) -> bool {
                 continue;
             }
             if !in_class
-                && (matches!(nxt, b'1'..=b'9')
+                && (matches!(nxt, b'1'..=b'9' | b'G' | b'Z' | b'R' | b'h' | b'K')
                     || (nxt == b'k' && bytes.get(i + 2) == Some(&b'<')))
             {
                 return true;
+            }
+            if in_class {
+                class_start = false;
             }
             i += 2;
             continue;
@@ -71,7 +74,8 @@ fn has_re2_unsupported_pattern(pattern: &str) -> bool {
         }
         if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
             match bytes.get(i + 2) {
-                Some(b'=' | b'!' | b'>' | b'(') => return true,
+                Some(b'=' | b'!' | b'>' | b'(' | b'#' | b'x') => return true,
+                Some(b'P') if bytes.get(i + 3) == Some(&b'=') => return true,
                 Some(b'<') if matches!(bytes.get(i + 3), Some(b'=' | b'!')) => return true,
                 _ => {}
             }
@@ -380,6 +384,16 @@ mod tests {
                 "conditional": { "type": "string", "pattern": "(?(1)a|b)" },
                 "backref": { "type": "string", "pattern": "(\\w+)\\s+\\1" },
                 "namedBackref": { "type": "string", "pattern": "(?<x>a)\\k<x>" },
+                "classEscapedThenLookahead": { "type": "string", "pattern": "[\\a](?=b)" },
+                "pcreComment": { "type": "string", "pattern": "(?#comment)abc" },
+                "inlineFlagX": { "type": "string", "pattern": "(?x)a b" },
+                "pyNamedBackref": { "type": "string", "pattern": "(?P<id>a)(?P=id)" },
+                "anchorG": { "type": "string", "pattern": "\\Ga" },
+                "anchorZ": { "type": "string", "pattern": "a\\Z" },
+                "lineBreakR": { "type": "string", "pattern": "a\\Rb" },
+                "horizWs": { "type": "string", "pattern": "a\\hb" },
+                "resetMatchK": { "type": "string", "pattern": "a\\Kb" },
+                "escapesInClass": { "type": "string", "pattern": "[\\G\\Z\\R\\h\\K]+$" },
                 "badNum": { "type": "string", "pattern": 123 },
                 "badNull": { "type": "string", "pattern": null }
             }
@@ -397,6 +411,7 @@ mod tests {
         assert_eq!(props["bracketFirst"]["pattern"], "[^](?!]+");
         assert_eq!(props["bracketFirstPlain"]["pattern"], "[](?!]+");
         assert_eq!(props["namedGroup"]["pattern"], "(?P<id>[a-z]+)");
+        assert_eq!(props["escapesInClass"]["pattern"], "[\\G\\Z\\R\\h\\K]+$");
         for dropped in [
             "lookahead",
             "posLookahead",
@@ -406,6 +421,15 @@ mod tests {
             "conditional",
             "backref",
             "namedBackref",
+            "classEscapedThenLookahead",
+            "pcreComment",
+            "inlineFlagX",
+            "pyNamedBackref",
+            "anchorG",
+            "anchorZ",
+            "lineBreakR",
+            "horizWs",
+            "resetMatchK",
             "badNum",
             "badNull",
         ] {

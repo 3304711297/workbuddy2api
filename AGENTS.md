@@ -535,8 +535,8 @@ workbuddy2api.exe (GUI)
   ⚠️ **Chat 形状回放必须字段保真**：客户端会把历史以 `{"role":"assistant","content":…,"tool_calls":[…],"reasoning_content":…}` 与 `{"role":"tool","tool_call_id":…,"name":…}` 塞回 `input`。转换器必须保留内联 `tool_calls`（去重追加）与 `reasoning_content`（同一段不重复拼接），tool 项必须回填 `tool_call_id`/`name` 且缺失时不得凭空造 id；否则调用与结果成孤儿对被出站清理一起删掉，模型会「忘记刚调用过工具」并反复重试。
 - **DeepSeek 思维链注入与历史一致性回填 (`crates/wb2a-protocol/src/thinking.rs`)**：
   `inject_thinking` 与 `backfill_reasoning_content` 对 `deepseek*` 模型自动注入 `thinking: {"type": "enabled"}` 与 effort 档位（默认 high）；多轮对话检测到任一 assistant 含有 reasoning 时，自动为缺少该字段的 assistant 补齐 `reasoning_content: ""`，根除上游 `11133 model_param_invalid` 错误。
-- **按积分到期日分层选号（先烧快过期额度，借鉴 momo0410/workbuddy-switch-gateway）**：
-  `AccountRotator::get_candidate_uids_tiered()`（`crates/wb2a-kernel/src/rotator.rs`）从各账号 session/credit 提取有效到期日（兼容秒/毫秒/时间串），按日粒度（YYYY-MM-DD）分层分组。最早到期日的账号集合拥有最高调度优先级，同档内平均轮换，未标记到期日账号作为保底垫底。确保快过期额度被确定性优先消耗，杜绝资产过期浪费。
+- **按积分到期日分层选号（先烧快过期额度，原借鉴 `momo0410/workbuddy-switch-gateway`，原仓已 404，现延续 `moshouhot/workbuddy-switch-gateway`，见 `THIRD_PARTY_NOTICES.md`）**：
+  `AccountRotator::get_candidate_uids_tiered()`（`crates/wb2a-kernel/src/rotator.rs`）从各账号 session/credit 提取有效到期日（兼容秒/毫秒、带 `Z`/显式偏移的 RFC3339 与无偏移本地时间串），按日粒度（YYYY-MM-DD）分层分组。最早到期日的账号集合拥有最高调度优先级，同档内平均轮换，未标记到期日账号作为保底垫底。确保快过期额度被确定性优先消耗，杜绝资产过期浪费。
 - **并发削峰平滑器 (`crates/wb2a-kernel/src/pacer.rs::RequestPacer`)**：
   基于 `tokio::sync::Semaphore` 与单调时钟 `Instant` 调度槽，支持环境变量 `WORKBUDDY2API_MAX_CONCURRENCY`（默认 5，兼容旧名 `CODEBUDDY2OPENAI_MAX_CONCURRENCY`）与 `WORKBUDDY2API_MIN_INTERVAL_MS`（默认 50ms，兼容旧名）削平并发脉冲。通过 `PacerPermit` 的 `Drop` 实现自动持槽与归还，杜绝断连泄漏信号量。环境变量统一经 `wb2a_types::fs_util::env_compat_sidecar()` 读取：新名优先，旧名兜底，避免升级后行为静默变化。
 - **后台主动令牌续期 (`crates/wb2a-kernel/src/auth.rs::BackgroundTokenRefresher`)**：
@@ -544,7 +544,7 @@ workbuddy2api.exe (GUI)
 - **413 请求体大小保护与官方 User-Agent 仿真（2026-09 横向对比采纳）**：
   - **413 防护**：`MAX_BODY_MB`（环境变量 `WORKBUDDY2API_MAX_BODY_MB`，默认 16MB），由 `middleware::request_body_limit_middleware`（`crates/wb2a-kernel/src/middleware.rs`）按体上限熔断，超限直接返回 413（按 OpenAI / Anthropic 端点形状输出），不转发上游、不触发切号、不罚账号。
   - **出站 User-Agent**：出站请求（计费、对话、模型）统一仿真官方客户端（国服 `CLI/2.63.2 CodeBuddy/2.63.2` / 国际版 `WorkBuddy/5.5.2...`），规避非标 UA 导致的 10085 违规拦截，并使官网使用端归因正常。亦支持 `WORKBUDDY2API_USER_AGENT`（兼容旧名 `CODEBUDDY2OPENAI_USER_AGENT`）自定义。
-  - **多模态远程图片转 Data-URI (`crates/wb2a-kernel/src/media.rs`)**：腾讯后端对 `image_url` 仅接受 `data:image/...;base64,...`，直接传 http 链接报错 400。网关 `inline_remote_images` 自动异步下载远程图片并内联为 base64 data URI（借鉴 `neipor/codebuddy-cli2api`）。**安全边界（P0，改动此逻辑必读）**：下载前经 `url_is_safe_for_fetch` / `resolve_public_connect_ip` 做 SSRF 校验——仅允许 http(s)，拒绝回环/私网/链路本地/云元数据地址与 CGNAT 共享地址段，域名解析后逐个 IP 校验；**重定向逐跳重新校验**（`Policy::none()` 手动跟踪，防「公网跳内网」）；**连接绑定已校验公网 IP**（`reqwest::dns::Resolve` 自定义解析器，保留原始域名 SNI 与 Host 头，根除 DNS rebinding 窗口）；单图默认 8MB 上限（`WORKBUDDY2API_MAX_IMAGE_MB`，设 0 则禁用远程下载），按 `Content-Length` 预判 + 流式累计双保险；响应必须为 `image/*`，否则拒绝内联；内置 BMP→PNG 转码（限 40MP 上限防膨胀）。
+  - **多模态远程图片转 Data-URI (`crates/wb2a-kernel/src/media.rs`)**：腾讯后端对 `image_url` 仅接受 `data:image/...;base64,...`，直接传 http 链接报错 400。网关 `inline_remote_images` 自动异步下载远程图片并内联为 base64 data URI（原借鉴 `neipor/codebuddy-cli2api`，原仓已 404，见 `THIRD_PARTY_NOTICES.md` §7.2）。**安全边界（P0，改动此逻辑必读）**：下载前经 `url_is_safe_for_fetch` / `resolve_public_connect_ip` 做 SSRF 校验——仅允许 http(s)，拒绝回环/私网/链路本地/云元数据地址与 CGNAT 共享地址段，域名解析后逐个 IP 校验；**重定向逐跳重新校验**（`Policy::none()` 手动跟踪，防「公网跳内网」）；**连接绑定已校验公网 IP**（`reqwest::dns::Resolve` 自定义解析器，保留原始域名 SNI 与 Host 头，根除 DNS rebinding 窗口）；单图默认 8MB 上限（`WORKBUDDY2API_MAX_IMAGE_MB`，设 0 则禁用远程下载），按 `Content-Length` 预判 + 流式累计双保险；响应必须为 `image/*`，否则拒绝内联；内置 BMP→PNG 转码（限 40MP 上限防膨胀）。
   - **11140 三形态分流（2026-11-07 扩展，改动必读；原借鉴 `icebears111/workbuddy2api`，连坐保护借鉴 `misakano7545/workbuddy2api-panel`）**：上游同一个错误码 `11140` 承载三种语义，由 `classifier::classify_11140` 按 **code + 文案双条件**分流，不能只看 code（旧实现只看 code，会把模型限流误判成内容审核）：
     - `content`（`request illegal` / 「内容未通过安全审核」/ 无文案）：用户 Prompt 命中上游安全策略，与账号配额和网络可用性无关。**严禁切号重试、严禁记入账号冷却池**，按 HTTP 400 返回。
     - `account_restricted`（「账号存在异常行为，已被限制使用」/ `unusual activity`）：判据在上游是**设备/出口级**，换号会把下一个号也送进去。**命中即停手、不换号**；写 30 分钟账号冷却（`kind="account_restricted"`），并喂 `RateLimitStore::note_account_restriction`。连坐暂停按 **realm（cn/global）分桶**，阈值 = `max(2, 本域健康号 // 10)`；首次暂停 **30s**，连续触发 2 倍退避至 **600s**，平静 30 分钟清零 streak；只有**所有**已知域都在暂停时才落下全池闸，`restriction_hold_middleware` 对三条对话入口才回 503 + `Retry-After` + `account_restricted_hold`（CN 扫荡不连坐 global）。同一 uid 重复命中不凑数。
@@ -566,6 +566,8 @@ workbuddy2api.exe (GUI)
   - **`thinking` 必须在 `PASSTHROUGH_BODY_KEYS` 中**：否则客户端显式 `thinking:{"type":"disabled"}` 会在透传时被丢弃，`inject_thinking` 看不到关闭意图而反向注入 `enabled`，与 `reasoning_effort=disable` / `enable_thinking=false` 形成参数打架。`inject_thinking` 现对三种关闭信号（`thinking.type=disabled`、`reasoning_effort=disable`、`chat_template_kwargs.enable_thinking=false`）统一识别并保持关闭语义（移除 `reasoning_effort`、保留 `thinking.type=disabled`）。
   - **Anthropic thinking 块时序单向锁定与工具流防抖（`crates/wb2a-protocol/src/anthropic/stream.rs`）**：Anthropic 规范要求 `thinking` 块必须且只能位于消息最开头（index 0），一旦正文（`text`）或工具调用（`tool_use`）启动，`thinking_sealed` 永久置位，严禁关闭活跃内容块重新开启 `thinking`；上游（如 DeepSeek）在工具参数流中夹带的 reasoning 片段会被就地吸收，杜绝状态机 Ping-Pong 震荡与幽灵工具调用。同时维护 `known_tools` 缓存，实现工具元数据跨 chunk 安全继承。
   - **Anthropic 流式 finish_reason 终结态收敛与伪 Null 过滤（`anthropic/{stream.rs, resp.rs}`）**：通过 `is_terminal_finish_reason` 严格过滤中间分片空串及 `"null"`/`"none"`/`"undefined"`/`"in_progress"` 等伪终结态，防止文本块逐 Token 异常断裂；同时 `map_finish_reason` 在发生过工具调用时强收 `"tool_use"`，已知枚举精准对齐，未知有效终结枚举收敛至标准 `"end_turn"`。
+  - **Anthropic 流式首片无 `name` 工具调用延迟开块与参数缓冲（`crates/wb2a-protocol/src/anthropic/stream.rs`，2026-12-22 吸收 `misakano7545` `9234433f`/`9c6a6526`）**：若首片 `tool_calls` 只有 `id`/`arguments` 而缺非空 `name`，先将 `arguments` 缓冲进 `ToolMeta::pending_args`，不得提前发 `content_block_start(name="")`（也不提前置 `had_tool_call` 或封死活跃块）；待非空 `name` 到达时再开块并一次性冲刷缓冲参数；始终未收到 `name` 的残缺调用不发 `tool_use` 块。
+  - **工具 JSON Schema `pattern` RE2 兼容守卫（`crates/wb2a-protocol/src/schema.rs`，2026-12-22 吸收 `niyouqianma` `0607710e`）**：字符类内遇到转义序列（如 `[\a]`）后必须清零 `class_start`，避免后续 `]` 失效导致整段看门失明；除前后瞻/反向引用/原子及条件组外，同步剔除 `(?#)`/`(?x)`/`(?P=)`/`\G`/`\Z`/`\R`/`\h`/`\K`。
 
   **风控拦截机制（2026-09-10 实测，判断要不要扩脱敏范围时看这里）**：
 
@@ -607,12 +609,13 @@ workbuddy2api.exe (GUI)
 - **Turing Shield SDK**（`X-Device-Token`）：只扫描 `%LOCALAPPDATA%`/`%APPDATA%`/
   `%ProgramFiles%`/`%USERPROFILE%` 下的 WorkBuddy 安装目录，**各磁盘根目录默认不扫**
   （防伪造 SDK 导致本地代码执行）。用户可用 `WORKBUDDY_TURING_SDK_DIR` 显式指定。
-- **借鉴源合规**（详见 `THIRD_PARTY_NOTICES.md`）：
-  - `xiaofan6ya/workbuddy2api`、`DistPub/workbuddy2api` — MIT，可借鉴
+- **借鉴源合规与看门联动**（完整台账、已吸收明细、已归档与 404 名录统一以 `THIRD_PARTY_NOTICES.md` 为唯一真源；`README.md` 不再提及任何外部项目）：
+  - `xiaofan6ya/wb2api`（原 `xiaofan6ya/workbuddy2api` 已 404）、`DistPub/workbuddy2api` — MIT，可借鉴
   - `IceeAn/codebuddy2api` — MIT，**但仅覆盖其自 `bce86ded` 起独立重写的当前树**
-  - `misakano7545/workbuddy2api-panel`、`zx-yk/workbuddy2api-panel` — MIT，linguo2625469 停更后的两个活跃下游；后者是直接 fork，前者独立起库
+  - `misakano7545/workbuddy2api-panel` — MIT，`linguo2625469`（已停更）后的活跃主下游；`zx-yk/workbuddy2api-panel`（GitHub 已转只读归档）与 `neipor/codebuddy-cli2api`（已 404）已移出活跃看门并登记于 `THIRD_PARTY_NOTICES.md` §7
   - ⚠️ **`xueyue33/codebuddy2api` 无 LICENSE = all rights reserved，禁止取用代码**。
     从 IceeAn 取代码须出自其当前树并署名；一律「借思路不搬文件」。
+  - ⚠️ **每次吸收外部上游新改动并推进 `tools/upstream-sources.json` 基线时，必须同步更新 `THIRD_PARTY_NOTICES.md` 的对应来源、借鉴项、提交哈希与落点说明**；看门报告仅展示有新提交的活跃仓库，不展示无新提交仓库与已吸收明细。
 
 ## 6. 提交与 CI
 

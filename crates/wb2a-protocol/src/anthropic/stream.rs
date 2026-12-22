@@ -15,6 +15,7 @@ enum ActiveBlock {
 struct ToolMeta {
     id: Option<String>,
     name: Option<String>,
+    pending_args: String,
 }
 
 struct ToolBlock {
@@ -336,13 +337,6 @@ impl AnthropicStreamTranslator {
         }
 
         if let Some(tool_calls) = delta.and_then(|d| d.get("tool_calls")).and_then(Value::as_array).filter(|a| !a.is_empty()) {
-            self.thinking_sealed = true;
-            self.had_tool_call = true;
-            if matches!(self.active_block, Some(ActiveBlock::Thinking | ActiveBlock::Text)) {
-                events.extend(self.close_active_block());
-            }
-            self.active_block = Some(ActiveBlock::ToolUse);
-
             for tc in tool_calls {
                 let tc_idx = if tc.get("index").is_some_and(|v| !v.is_null()) {
                     normalize_tool_call_index(tc.get("index"))
@@ -352,18 +346,45 @@ impl AnthropicStreamTranslator {
                 let fn_obj = tc.get("function").and_then(Value::as_object);
                 let tc_id = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
                 let tc_name = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).filter(|s| !s.is_empty());
-
-                let meta = self.known_tools.entry(tc_idx).or_insert(ToolMeta { id: None, name: None });
-                if meta.id.is_none() {
-                    meta.id = tc_id.map(ToString::to_string);
+                let args_delta = fn_obj.and_then(|f| f.get("arguments")).and_then(Value::as_str).filter(|s| !s.is_empty());
+                if let Some(args) = args_delta {
+                    self.estimated_tokens += (args.chars().count() as u64 / 4).max(1);
                 }
-                if meta.name.is_none() {
-                    meta.name = tc_name.map(ToString::to_string);
-                }
-                let meta_id = meta.id.clone();
-                let meta_name = meta.name.clone();
 
-                let block = match self.tool_blocks.get_mut(&tc_idx) {
+                let (meta_id, meta_name, flushed_args) = {
+                    let meta = self.known_tools.entry(tc_idx).or_insert(ToolMeta {
+                        id: None,
+                        name: None,
+                        pending_args: String::new(),
+                    });
+                    if meta.id.is_none() {
+                        meta.id = tc_id.map(ToString::to_string);
+                    }
+                    if meta.name.is_none() {
+                        meta.name = tc_name.map(ToString::to_string);
+                    }
+                    if !self.tool_blocks.contains_key(&tc_idx) {
+                        if let Some(args) = args_delta {
+                            meta.pending_args.push_str(args);
+                        }
+                        if meta.name.is_none() {
+                            continue;
+                        }
+                        let buffered = std::mem::take(&mut meta.pending_args);
+                        (meta.id.clone(), meta.name.clone(), buffered)
+                    } else {
+                        (meta.id.clone(), meta.name.clone(), String::new())
+                    }
+                };
+
+                self.thinking_sealed = true;
+                self.had_tool_call = true;
+                if matches!(self.active_block, Some(ActiveBlock::Thinking | ActiveBlock::Text)) {
+                    events.extend(self.close_active_block());
+                }
+                self.active_block = Some(ActiveBlock::ToolUse);
+
+                let (block_idx, emit_args) = match self.tool_blocks.get_mut(&tc_idx) {
                     Some(b) => {
                         if b.id.is_empty() {
                             if let Some(id) = tc_id {
@@ -375,7 +396,7 @@ impl AnthropicStreamTranslator {
                                 b.name = name.to_string();
                             }
                         }
-                        b
+                        (b.block_index, args_delta.map(ToString::to_string))
                     }
                     None => {
                         let tool_id = meta_id.or_else(|| tc_id.map(ToString::to_string)).unwrap_or_else(short_call_id);
@@ -404,18 +425,17 @@ impl AnthropicStreamTranslator {
                                 }
                             }),
                         ));
-                        self.tool_blocks.get_mut(&tc_idx).expect("just inserted")
+                        let buffered = (!flushed_args.is_empty()).then_some(flushed_args);
+                        (block_idx, buffered)
                     }
                 };
-                let block_idx = block.block_index;
-                if let Some(args_delta) = fn_obj.and_then(|f| f.get("arguments")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.estimated_tokens += (args_delta.chars().count() as u64 / 4).max(1);
+                if let Some(partial_json) = emit_args {
                     events.push(format_sse(
                         "content_block_delta",
                         json!({
                             "type": "content_block_delta",
                             "index": block_idx,
-                            "delta": { "type": "input_json_delta", "partial_json": args_delta }
+                            "delta": { "type": "input_json_delta", "partial_json": partial_json }
                         }),
                     ));
                 }
@@ -567,5 +587,50 @@ mod tests {
             assert!(!tail.contains("message_stop"), "reason={reason} tail={tail}");
             assert!(!tail.contains("end_turn"), "reason={reason} tail={tail}");
         }
+    }
+
+    #[test]
+    fn delays_tool_use_open_until_name_arrives_and_flushes_buffered_args() {
+        let mut tr = AnthropicStreamTranslator::new(Some("claude-sonnet"), Some("chatcmpl-late"), 0);
+        let e1 = tr.feed_chunk(&json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_late", "function": { "arguments": "{\"cmd\":" } }] }, "finish_reason": null }]
+        }));
+        let e2 = tr.feed_chunk(&json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "\"ls\"}" } }] }, "finish_reason": null }]
+        }));
+        let before_name = [e1, e2].concat().join("");
+        assert!(!before_name.contains("content_block_start"), "must not open unnamed tool_use: {before_name}");
+        assert!(!before_name.contains("input_json_delta"), "must buffer args until name arrives: {before_name}");
+
+        let e3 = tr.feed_chunk(&json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "bash" } }] }, "finish_reason": null }]
+        }));
+        let on_name = e3.join("");
+        assert_eq!(e3.iter().filter(|s| s.contains("content_block_start")).count(), 1, "{on_name}");
+        assert!(on_name.contains("\"id\":\"call_late\""), "{on_name}");
+        assert!(on_name.contains("\"name\":\"bash\""), "{on_name}");
+        assert!(on_name.contains("input_json_delta"), "{on_name}");
+        assert!(on_name.contains("{\\\"cmd\\\":\\\"ls\\\"}"), "{on_name}");
+
+        let e_end = tr.feed_chunk(&json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+        }));
+        let e_done = tr.feed_line("data: [DONE]");
+        let tail = [e_end, e_done].concat().join("");
+        assert!(tail.contains("content_block_stop"), "{tail}");
+        assert!(tail.contains("\"stop_reason\":\"tool_use\""), "{tail}");
+        assert!(tail.contains("message_stop"), "{tail}");
+
+        let mut unnamed = AnthropicStreamTranslator::new(Some("claude-sonnet"), Some("chatcmpl-unnamed"), 0);
+        let u1 = unnamed.feed_chunk(&json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_noname", "function": { "arguments": "{}" } }] }, "finish_reason": null }]
+        }));
+        let u2 = unnamed.feed_chunk(&json!({
+            "choices": [{ "delta": {}, "finish_reason": "stop" }]
+        }));
+        let u3 = unnamed.feed_line("data: [DONE]");
+        let unnamed_all = [u1, u2, u3].concat().join("");
+        assert!(!unnamed_all.contains("content_block_start"), "unnamed tool_use must never open: {unnamed_all}");
+        assert!(unnamed_all.contains("\"stop_reason\":\"end_turn\""), "{unnamed_all}");
     }
 }

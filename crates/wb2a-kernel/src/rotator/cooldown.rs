@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue};
 use parking_lot::Mutex;
@@ -450,6 +450,9 @@ pub fn parse_expiry_timestamp(v: &Value) -> i64 {
             val
         };
     }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp().max(0);
+    }
     let head = s.split('.').next().unwrap_or(s);
     for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(head, fmt) {
@@ -552,4 +555,27 @@ pub(super) fn format_local_day(epoch_secs: i64) -> String {
 pub(super) fn prefix8(s: &str) -> &str {
     let end = s.char_indices().nth(8).map(|(i, _)| i).unwrap_or(s.len());
     &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_expiry_timestamp_respects_rfc3339_offsets_and_local_fallback() {
+        let expected_utc = chrono::DateTime::parse_from_rfc3339("2026-12-22T04:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(parse_expiry_timestamp(&json!("2026-12-22T04:00:00Z")), expected_utc);
+        assert_eq!(parse_expiry_timestamp(&json!("2026-12-22T12:00:00+08:00")), expected_utc);
+        assert_eq!(parse_expiry_timestamp(&json!("2026-12-22T04:00:00.123Z")), expected_utc);
+
+        let naive = NaiveDateTime::parse_from_str("2026-12-22 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let expected_local = Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(parse_expiry_timestamp(&json!("2026-12-22 12:00:00")), expected_local);
+    }
 }
