@@ -4,9 +4,9 @@
 
 ---
 
-## 1. xiaofan6ya/workbuddy2api
+## 1. xiaofan6ya/workbuddy2api（原仓已 404，迁移延续为 xiaofan6ya/wb2api）
 
-- **上游仓库**：<https://github.com/xiaofan6ya/workbuddy2api>
+- **上游仓库**：<https://github.com/xiaofan6ya/workbuddy2api>（已 404）；延续仓：<https://github.com/xiaofan6ya/wb2api>（独立迁移历史，基线 `21276d21`）
 - **许可证**：MIT License
 - **版权声明**：
   ```
@@ -19,6 +19,8 @@
   | `turing_helper.js` —— 通过 WorkBuddy 桌面端自带 Turing Shield SDK 取设备风控 token（SDK 目录自动发现，不写死路径） | `turing_helper.cjs`（改名为 `.cjs` 以适配本仓库 `package.json` 的 `type: module`） | 思路与自动发现逻辑借鉴自上游；本仓库按自身 Node 环境做了适配 |
   | `X-Device-Token` 设备风控头注入机制（敏感请求注入设备 token，取不到时优雅降级） | `converter.py` → `_get_turing_device_token()` / `_find_node_runtime()` / `CredentialManager._build_headers_from()` | 注入策略与降级语义借鉴自上游 converter.py 的同名机制，实现为本仓库独立版本（进程内 10 分钟缓存、子进程 20 秒超时） |
   | `7eb98db3` —— HTTP 200 内嵌错误不得当成功（上游在 `admin/routers/proxy.py` 引入 `_iter_json_objects` / `_is_error_obj` / `_sse_has_content` 与 64KB 带内探测窗口） | `converter.py` → `_parse_non_sse_body` / `UpstreamInBandError` / `_collect_stream` 的 `probe_lines` 缓冲、`_has_stream_payload`、`UpstreamEmptyStreamError` | 采纳其「200 不等于成功」的语义，但触发形态按本仓库实测独立实现：本仓库三次真实请求均返回 200、未复现上游假设的拦截形态，故只按自身取证到的三种正文（完整 `chat.completion` / 错误信封 / 网关 HTML）分类，**仅第一种算成功**；`UpstreamInBandError` 刻意继承 `httpx.HTTPError`，以复用各协议入口既有的换号 / 记失败 / 协议化错误链路。分片聚合路径另加零帧哨兵（见 `tests/test_empty_stream_sentinel.py`） |
+  | `14003` 瞬时模型级限流识别与秒级短冷却策略 | `crates/wb2a-kernel/src/classifier.rs` → `REQUEST_RATE_CODES`；`crates/wb2a-kernel/src/rotator/cooldown.rs` | 识别 14003 为瞬时模型级请求繁忙/限流并走短冷却重试预算 |
+  | `74ec84e5`（`xiaofan6ya/wb2api`）—— DSH 出厂 system prompt 行内相邻句 11128 风控指纹精确改写 | 原 `desensitize.py` → `_DSH_AT_PATH_FINGERPRINT`；现 Safe Rust `crates/wb2a-protocol/src/desensitize.rs` | 对 `"Tokens prefixed with @ are paths the user explicitly referenced."` 做语义等价精确改写，仅作用于 `system` 角色并保持幂等 |
 
 ## 2. DistPub/workbuddy2api（xiaofan6ya 仓库的增强分支）
 
@@ -62,12 +64,12 @@
 |---|---|---|---|
 | `linguo2625469/workbuddy2api-panel`（基于原 `Sliverkiss/workbuddy2api`） | MIT | 请求体上限保护机制（413 Payload Too Large）与多账号网关核心架构 | `converter.py`：引入 `MAX_BODY_MB` 与 `RequestBodyLimitMiddleware`，超限请求直接秒拒返回标准 413 `request_body_too_large`，防御超大 payload 击穿本地内存与上游 WAF；参考原版多账号池与路由调度思路 |
 | `ardeyouxipianyi/workbuddy2api-hub`（原 `workbuddy2api-intl`，已更名） & `turbomind66/workbuddy2api-python` | MIT | 官方客户端 User-Agent 仿真与可配置环境变量 | `converter.py`：出站 UA 从硬编码升级为仿真官方客户端规范（`CLI/2.63.2 CodeBuddy/2.63.2` / 国际版 `WorkBuddy/5.5.2...`），并支持 `WORKBUDDY2API_USER_AGENT` 动态覆盖，规避上游非标 UA 导致的 10085 拦截与归因异常 |
-| `momo0410/workbuddy-switch-gateway`（已由 `iuuuuuuuu/workbuddy-switch-gateway` 延续维护） | MIT | 按积分到期日分层选号调度算法（先烧快过期额度） | `converter.py`：`AccountRotator` 引入 `get_candidate_uids_tiered` 与多格式到期日解析，按日粒度优先将即将过期的账号排在最前，避免额度失效浪费 |
-| `ShouZhuo0413/codebuddy2api` & `hawklithm/workbuddy2api` | MIT | OpenAI Responses 协议（`POST /v1/responses`）双向适配层与流式事件状态机 | `responses_compat.py`：实现 Responses 请求/工具/多轮消息与 Chat 互转，及 `ResponsesStreamConverter` 流式语义事件流，原生直连驱动 Codex CLI |
-| `neipor/codebuddy-cli2api` | MIT | 远程多模态图片自动转 Data-URI 机制 | `converter.py`：实现 `_url_to_data_uri` 与 `_inline_remote_images`，自动异步下载 http(s) 远程图片并内联为 base64 data URI，解除腾讯后端仅接受 data URI 的 400 约束 |
+| `momo0410/workbuddy-switch-gateway`（原仓及 `iuuuuuuuu` 镜像已 404，现由 `moshouhot/workbuddy-switch-gateway` 延续） | MIT | 按积分到期日分层选号调度算法（先烧快过期额度）与启动前日志轮转教训 | `converter.py`：`AccountRotator` 引入 `get_candidate_uids_tiered` 与多格式到期日解析，按日粒度优先将即将过期的账号排在最前，避免额度失效浪费；Windows 启动内核前执行日志轮转以避免占用中 rename 失败（见 `tests/test_log_rotation_contract.test.js`） |
+| `ShouZhuo0413/codebuddy2api`（原仓已 404，由 `maiphucgiang/codebuddy2api` 延续） & `hawklithm/workbuddy2api` | MIT | OpenAI Responses 协议（`POST /v1/responses`）双向适配层与流式事件状态机 | `responses_compat.py`：实现 Responses 请求/工具/多轮消息与 Chat 互转，及 `ResponsesStreamConverter` 流式语义事件流，原生直连驱动 Codex CLI |
+| `neipor/codebuddy-cli2api`（原仓已 404，见 §7.2） | MIT | 远程多模态图片自动转 Data-URI 机制（配备 SSRF 校验） | `converter.py`：实现 `_url_to_data_uri` 与 `_inline_remote_images`，自动异步下载 http(s) 远程图片并内联为 base64 data URI，解除腾讯后端仅接受 data URI 的 400 约束 |
 | `icebears111/workbuddy2api` | MIT | 上游内容安全审核错误码（11140）拦截与防误判机制 | `converter.py`：引入 `_is_content_policy_violation` 与 `_safe_err_raw` 结构化包装，识别 11140 安全审核拦截并立即返回明确错误，严禁将其误判为限流或故障进行盲目切号重试与账号冷却 |
 | `Sliverkiss/workbuddy2api`（原仓已删库，由 `HanawaBanana/workbuddy2api` 延续维护） | MIT | Go 原版的多账号池 / 加权调度核心架构（横向对比）；**其源码同时被用作错误码语义的上游真源** | 架构层面参考其多账号池与加权选号思路；本轮起另作语义真源使用：据其实现确认 `14017 = ErrAccountFault`（试用未激活，**非**额度耗尽）、`model usage limit exceeded = ErrSoftRate`（软限流）、`quota exceeded = HardCredit`（计费额度），据此纠正了本仓库错误分类的词表方向与冷却分层（14017 走短冷却可自愈、计费额度与频控限流分属不同错码族） |
-| `orangeboyChen/codebuddy2api` | MIT | `#178` —— 剥离 Claude Code 客户端注入的 token 用量提示 | `anthropic_compat.py` → `_strip_client_usage_hints` / `_CLIENT_USAGE_HINT_RES`；`responses_projection.py` → `_strip_harness_blocks`。上游为 TypeScript 实现，本仓库按 Python 复刻其两条设计取舍（带壳形态先匹配；倒计时必须带数字载荷），并额外覆盖本仓库特有的「空壳消息丢弃」与「harness 标记与真实指令同条」边界（见 `tests/test_client_usage_hint_strip.py`、`tests/test_harness_block_strip.py`） |
+| `orangeboyChen/codebuddy2api` | MIT | `#178` —— 剥离 Claude Code 客户端注入的 token 用量提示；`#194` `/v1/messages` 内部 `system` 角色保真；`#196` 尾部 `user` 轮次剥离后 `(no content)` 占位兜底防 assistant prefill 误判 | `anthropic_compat.py` → `_strip_client_usage_hints` / `_CLIENT_USAGE_HINT_RES`；`responses_projection.py` → `_strip_harness_blocks`；Safe Rust `crates/wb2a-protocol/src/anthropic/req.rs` → `EMPTY_USER_TURN_CONTENT`（`"(no content)"`）。上游为 TypeScript 实现，本仓库复刻其两条设计取舍（带壳形态先匹配；倒计时必须带数字载荷），并额外覆盖「空壳消息丢弃」与「harness 标记与真实指令同条」边界（见 `tests/test_client_usage_hint_strip.py`、`tests/test_harness_block_strip.py`） |
 | `ShouZhuo0413/codebuddy2api` | MIT | `validate_stream_end` —— 流被截断不得报成功 | `converter.py` → `_stream_upstream` 的 `saw_done` 截断哨兵；`responses_compat.py` → `ResponsesStreamConverter._saw_terminal` 与 `finish()` 的 `response.failed` 分支。判据按本仓库实证调整：上游正常收尾必给 `finish_reason`，而 `[DONE]` 是否补发各家不一（本机 600 条流式响应中 587 条无 `[DONE]`），故取「两个终止信号都缺」为截断判据，避免误报（见 `tests/test_truncated_stream_sentinel.py`） |
 | `ardeyouxipianyi/workbuddy2api-hub`（`wb_atrest.py`，现址 `niyouqianma/workbuddy2api-hub`）& `jlcodes99/cockpit-tools`（`workbuddy_auth_crypto.rs`） | MIT | 桌面端 at-rest 加密凭据（`{"$wbEncrypted":1,"envelope":...}` 信封）的解密链路；工具 Schema 关键字类型纠偏（`140bbd52`）与 TraeCode 自述指纹消毒（`15425d58`）；纯标准库 24/32-bit `BMP → PNG` 转换（`4e93eca6`）、Responses 扁平/对象 `tool_choice` 归一（`bc135256` 启发）与自定义模型配置三入口对齐（`f66c24a6` 启发） | `wb_atrest.py`（本仓库独立重写）：AES-256-GCM + `WB-AAD\0` AAD 布局按客户端 `packages/at-rest-crypto` 逐字节复刻；密钥获取借鉴两者「向写下该文件的客户端构建本身询问」的思路（`ELECTRON_RUN_AS_NODE` + `process._linkedBinding('electron_browser_workbuddy_storage').loggerGet()`），但**不搬运**任何密钥副本、不做进程内存扫描，只在本进程内存中缓存派生密钥。纯 Python GCM 实现避免给绿色包增加运行期依赖（见 `tests/test_at_rest_crypto.py`）；`converter.py` → `_harden_schema_keywords()` / `_harden_tools_schema()` / `_bmp_to_png()` / `_normalize_image_data_uri()` / `_apply_custom_model_settings()`（见 `tests/test_schema_keyword_hardening.py`、`tests/test_upstream_watch_54_protocol.py`）；`desensitize.py` → `_TRAECODE_IDENTITY_RE`（见 `tests/test_traecode_desensitize.py`）；`responses_compat.py` → `_convert_tool_choice_for_chat()` |
 | `misakano7545/workbuddy2api-panel`（linguo2625469 停更后的活跃增强分支） | MIT | 11140 风控连坐保护（账号受限形态识别 + 同窗多账号命中即全池暂停）、国际版兜底 system 只写行为约定；11140 连坐暂停小步退避 + 阈值按池规模缩放 + 按 realm 分桶、Anthropic `output_config.format` → `response_format` 结构化输出映射、Responses Chat 形状回放保真（2026-11-20）；UTF-8 BOM 配置可读、全池冷却 429 + Retry-After 出口、refresh 失败死法标签（2026-12-04）；工具调用流缺末帧 usage 记异常（2026-12-05）；纯 `usage` SSE 帧补空 delta 防 `"choices": []` 拒收（`9f2939a7`）、`tools[].function.description` 品牌词脱敏（`b519cebe`）、凭据更换清除遗留 `account_fault` 冷却 + 阻断已托管空 `accounts.json` 回退残留 `.info` + Rust 刷新 HTML/死因诊断（`eab03247` / `82495557` 启发）（2026-12-10）；200 SSE 内嵌错误帧识别与零字节窗内切号/冷却记账（`301d30af`）、Anthropic `models.list` 格式支持（`c02ffb33`）、CN 签到活动结束早停护栏（`4ba936cb`）及 Responses usage 空值/别名防御（`888f24c7`）（2026-12-13） | `converter.py`：`_classify_11140` / `_is_account_restriction` / `_note_account_restriction` / `_record_account_restriction` / `RestrictionHoldMiddleware` / `_RESTRICTION_PAUSE_*`，以及 `INTL_FALLBACK_SYSTEM` 文案；`anthropic_compat.py` → `response_format_from_output_config()`；`responses_compat.py` → `_convert_input_items` / `_pick_nonneg_int()` / `_build_responses_usage()`；`converter.py` → `_all_cooldown_response()` / `_refresh_dead_kind()` / `_refresh_failure_detail()` / `_usage_requested()` / `_has_usage_payload()` / `_extract_sse_error_frame()` / `_record_inband_penalty()` / `_is_checkin_activity_closed()` / `list_models()` Anthropic 分支 / `_stream_upstream()` 空 `choices` 补位与带内错误帧处置 / `_accounts_token_fp()` / `_accounts_file_is_managed()` 与各配置读取点的 `utf-8-sig`；`desensitize.py` → `_desensitize_tools()`；`token_refresher.py` → 非临期会话重置 `_fail_count`；`src-tauri/src/commands/shared.rs` → `read_text_strip_bom()` 及其四个调用点、`src-tauri/src/commands/auth.rs` → `format_refresh_failure_detail()`。上游是 Go 实现，本仓库按 ASGI 中间件、FastAPI 端点与 `_ACCOUNT_COOLDOWNS` 结构独立重写，只取机制语义、不搬代码；判据保留本仓库既有的「request illegal 属内容审核」口径，只新增账号风控与模型限流两种形态（见 `tests/test_upstream_restriction_hold.py`、`tests/test_realm_backend_routing.py`、`tests/test_anthropic_compat.py`、`tests/test_responses_chat_shape_fidelity.py`、`tests/test_bom_tolerant_config_reads.py`、`tests/test_all_cooldown_429_retry_after.py`、`tests/test_refresh_failure_dead_kind.py`、`tests/test_tool_calls_missing_usage_recording.py`、`tests/test_upstream_watch_54_protocol.py`、`tests/test_upstream_watch_54_accounts.py`、`tests/test_upstream_watch_55.py`） |
@@ -81,6 +83,10 @@
 | `niyouqianma/workbuddy2api-hub` | MIT | `6ed5eed2`（PR #193 等）—— Anthropic Messages `thinking.type="adaptive"` 与顶层/`output_config.effort` 映射，以及同行粘连计费头空 `cch=` 保留后续正文（2026-12-20，issue #60） | `crates/wb2a-protocol/src/anthropic/req.rs` → `translate_anthropic_request()`；`crates/wb2a-protocol/src/desensitize.rs` → `glued_billing_prose_suffix()` |
 | `misakano7545/workbuddy2api-panel` & `niyouqianma/workbuddy2api-hub` | MIT | `06eca651`（issue #418）Chat SSE 断流 error 帧补齐 `code: "upstream_stream_interrupted"`；`1f6750f4`（v2.8.2）工具 JSON Schema `pattern` 规范化与 RE2 不兼容语法剔除；`72d2ca71`（PR #201）HTTP 5xx 刷新响应不得误判永久吊销（2026-12-21，issue #61） | `crates/wb2a-kernel/src/upstream_stream.rs`；`crates/wb2a-protocol/src/schema.rs` → `normalize_schema_pattern()` / `has_re2_unsupported_pattern()`；`crates/wb2a-kernel/src/auth/helpers.rs` / `refresh.rs` → `is_definitive_refresh_dead()` / `is_refresh_failure_fatal()` |
 | `misakano7545/workbuddy2api-panel` | MIT | `5cb9471f`（issue #419）`repackToolResultBlocks` 语义：首条 `tool` 结果前插入的 `system`/`developer` 等非 `tool` 消息后移至同批匹配 `tool` 结果之后，保留下一组 `assistant[tool_calls]` 组头保护与首条结果前 `user` 轮次边界（2026-12-21，issue #62） | `crates/wb2a-protocol/src/chat.rs` → `repack_tool_result_blocks()`；`crates/wb2a-kernel/src/upstream_prep.rs` → `prepare_outbound_body()` |
+| `router-for-me/EasyCLIProxyAPI` | MIT | 桌面控制台实践思路与更新交接脚本的启动确认（ack 等待）、阶段进度与失败分级回滚机制 | 应用更新交接脚本与契约测试（见 `tests/test_app_update_contract.test.js`），原记录自 README 致谢区迁入 |
+| `HanHan666666/codebuddy2openai` | MIT | 本仓库脱离 fork 前的基座代码来源（2026-09-13 自助脱离）；PR #7 的 WSL 宿主凭据穿透思路 | 版权与基座声明见 `LICENSE`；本仓库独立实现了同语义的 Windows 宿主凭据穿透逻辑 |
+
+> 注：`niyouqianma/workbuddy2api-hub` 的 `v1.4.0` Responses 多轮 `reasoning` item 处理已按同语义在 `responses_compat._convert_input_items`（及现 Safe Rust `crates/wb2a-protocol/src/responses/req.rs`）落地；`zx-yk/workbuddy2api-panel`（已转只读归档，见 §7.1）提及的 `11142`（`auth_forbidden`）本仓暂无硬禁用机制，未纳入当前实现。
 
 ---
 
@@ -97,8 +103,36 @@
 
 ---
 
+## 7. 已归档与 404 上游仓库名录（不再纳入活跃看门）
+
+以下上游仓库已停止维护/只读归档或返回 HTTP 404，已从 `tools/upstream-sources.json` 活跃看门清单移除，仅在此保留历史基线与延续链路供溯源。
+
+### 7.1 已归档 / 停止维护仓库
+
+| 仓库 | 分支 | 锁定基线 | 状态与说明 |
+|---|---|---|---|
+| `linguo2625469/workbuddy2api-panel` | `main` | `73a7560e` | 作者于 2026-10-21 发布停止维护声明（已采纳项见 §5）；后续看门已移交 `misakano7545/workbuddy2api-panel` |
+| `zx-yk/workbuddy2api-panel` | `integrated` | `fe3f8160` | GitHub 已设为只读归档（`archived=true`，2026-11-14 停止更新公告；已采纳项见 §5） |
+
+### 7.2 404 / 不可访问仓库（含历史更名与删库链路）
+
+| 仓库 | 锁定基线 / 原记录 | 现状与延续链路 |
+|---|---|---|
+| `neipor/codebuddy-cli2api` | `316ac7fb` | 2026-12 实测 HTTP 404（疑似删库、更名或转私有），已移出活跃看门；已采纳机制见 §5 |
+| `xiaofan6ya/workbuddy2api` | — | HTTP 404（2026-11-04 确认），延续仓为 `xiaofan6ya/wb2api`（独立迁移历史，见 §1） |
+| `momo0410/workbuddy-switch-gateway` | — | HTTP 404（转私有/删除），经 `iuuuuuuuu/workbuddy-switch-gateway` 过渡后延续至 `moshouhot/workbuddy-switch-gateway` |
+| `iuuuuuuuu/workbuddy-switch-gateway` | — | HTTP 404（2026-11-04 确认），延续仓为 `moshouhot/workbuddy-switch-gateway` |
+| `Sliverkiss/workbuddy2api` | — | HTTP 404（原仓删库），延续仓为 `HanawaBanana/workbuddy2api` |
+| `ShouZhuo0413/codebuddy2api` | — | HTTP 404（2026-11-04 确认），延续仓为 `maiphucgiang/codebuddy2api` |
+| `ardeyouxipianyi/workbuddy2api-intl` | — | HTTP 404，早期曾更名为 `ardeyouxipianyi/workbuddy2api-hub` |
+| `ardeyouxipianyi/workbuddy2api-hub` | — | HTTP 404，延续仓为 `niyouqianma/workbuddy2api-hub` |
+
+> **维护约定**：每次从外部上游吸收新改动并推进 `tools/upstream-sources.json` 基线时，必须同步更新本文件的对应来源、借鉴项、提交哈希与落点说明。若上述已归档或 404 仓库恢复公开或出现新的延续仓，再评估是否重新纳入活跃看门。
+
+---
+
 ## 许可证说明
 
-- 上述上游项目均以 **MIT License** 发布，本仓库同样以 MIT License 开源（见 [LICENSE](LICENSE)）。
+- 除特别注明外，上述上游项目多以 **MIT License** 发布，本仓库同样以 MIT License 开源（见 [LICENSE](LICENSE)）。
 - 依据 MIT 许可证条件，本仓库在分发时保留了上述版权声明与许可声明；各借鉴项的具体出处与移植差异已在上表如实记录。
 - 除特别注明外，本仓库其余部分基于 [HanHan666666/codebuddy2openai](https://github.com/HanHan666666/codebuddy2openai) 深度二次开发，其版权声明见 [LICENSE](LICENSE)（Copyright (c) 2026 HanHan666666）。

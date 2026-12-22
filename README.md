@@ -326,34 +326,10 @@ curl -X POST http://127.0.0.1:8787/v1/chat/completions \
 
 ---
 
-## 🤝 致谢与生态溯源 (Credits & Inspirations)
-
-本项目基于 [HanHan666666/codebuddy2openai](https://github.com/HanHan666666/codebuddy2openai) 进行深度二次开发与架构重构，架构设计深度借鉴了优秀开源项目 [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) 的桌面端实践思路。
-
-同时，以下特性吸收了社区核心开源成果的智慧：
-* **设备风控头注入与空 delta 清洗**：借鉴 [xiaofan6ya/workbuddy2api](https://github.com/xiaofan6ya/workbuddy2api) 与 [DistPub/workbuddy2api](https://github.com/DistPub/workbuddy2api)（MIT）。
-* **Claude 指纹精准改写与多账号轮换**：借鉴 [IceeAn/codebuddy2api](https://github.com/IceeAn/codebuddy2api)（MIT）。
-* **桌面端加密凭据（`$wbEncrypted` 信封）解密**：格式与取密钥思路借鉴 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 与 [jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)（MIT），实现为本仓库独立的 Safe Rust crate `wb2a-atrest`。
-
-<details>
-<summary><b>📋 点击展开社区开源生态借鉴与技术溯源清单（10+ 衍生项目明细）</b></summary>
-
-| 借鉴 / 延续来源 | 协议 | 引入的设计思路与架构实践 |
-| :--- | :--- | :--- |
-| [ShouZhuo0413](https://github.com/ShouZhuo0413/codebuddy2api) · [hawklithm](https://github.com/hawklithm/workbuddy2api) | MIT | OpenAI Responses 协议原生端点 (`POST /v1/responses`) 请求响应状态机设计 |
-| [momo0410](https://github.com/momo0410/workbuddy-switch-gateway) · [iuuuuuuuu](https://github.com/iuuuuuuuu/workbuddy-switch-gateway) | MIT | 按积分到期日（日粒度）分层选号调度机制，优先消耗临期额度 |
-| [linguo2625469](https://github.com/linguo2625469/workbuddy2api-panel) · [HanawaBanana](https://github.com/HanawaBanana/workbuddy2api) | MIT | 413 请求体超限安全防护，ASGI 块级累计秒级熔断守卫 |
-| [ardeyouxipianyi](https://github.com/ardeyouxipianyi/workbuddy2api-hub) · [turbomind66](https://github.com/turbomind66/workbuddy2api-python) | MIT | 官方客户端 User-Agent 规范仿真与动态自定义机制 |
-| [xiaofan6ya](https://github.com/xiaofan6ya/workbuddy2api) | MIT | HTTP 200 内嵌错误识别拦截、14003 瞬时模型级限流秒级短冷却策略 |
-| [orangeboyChen](https://github.com/orangeboyChen/codebuddy2api) | MIT | 客户端用量提示剥离、Anthropic 内置 system 角色保真与尾部占位兜底 |
-| [neipor](https://github.com/neipor/codebuddy-cli2api) | MIT | 多模态远程图片异步下载内联转 Data-URI 与严格 SSRF 安全校验 |
-
-</details>
-
 > ⚠️ **免责声明**：本工具仅供个人学习、技术研究与工作流效率提升使用，请妥善保管个人授权凭据，遵循腾讯云相关产品服务协议。
 
 ---
 
 ## 📄 开源许可证
 
-本项目基于 [MIT License](LICENSE) 开源。第三方开源代码与移植说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目基于 [MIT License](LICENSE) 开源。第三方组件、版权声明与移植说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -220,6 +220,95 @@ function formatCstTime(date = new Date()) {
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
+const NOTICES_URL = 'https://github.com/3304711297/workbuddy2api/blob/main/THIRD_PARTY_NOTICES.md';
+
+export function buildReportMarkdown({
+  nowStr,
+  updates = [],
+  failures = [],
+  notFoundList = [],
+}) {
+  const reportLines = [
+    '# 🔔 WorkBuddy2API 借鉴项目上游更新报告',
+    '',
+    `> 生成时间：${nowStr}（北京时间） · 配置文件：\`tools/upstream-sources.json\``,
+    '>',
+    `> **跟进 SOP**：仅列出**有新提交**的活跃仓库；审查对应上游的新提交 Diff 是否有可借鉴机制。**每次吸收新改动落地时，必须同步更新 [\`THIRD_PARTY_NOTICES.md\`](${NOTICES_URL}) 的对应来源、借鉴项、提交哈希与落点说明**，并推进 \`tools/upstream-sources.json\` 中对应条目的 \`last_synced_commit\` / \`last_synced_sha\` 后推 \`main\`。无待跟进项且全部查询成功时，CI 会自动关闭本 Issue。`,
+    '>',
+    `> **溯源与归档**：历史已吸收内容、已归档仓库及 404 仓库统一维护于 [\`THIRD_PARTY_NOTICES.md\`](${NOTICES_URL})，本报告不再重复展示无新提交仓库与已吸收明细。`,
+  ];
+  if (failures.length > 0) {
+    reportLines.push(
+      `>\n> ⚠️ **注意**：本次巡检有 ${failures.length} 项上游仓库查询异常（受网络抖动或 GitHub API 限额影响），已标记为降级巡检并保留既有基线。`
+    );
+  }
+  if (notFoundList.length > 0) {
+    reportLines.push(
+      `>\n> ℹ️ **说明**：检测到 ${notFoundList.length} 项活跃仓库返回 404 Not Found（疑似删库、更名或设为私有）；请核实后将其迁入 [\`THIRD_PARTY_NOTICES.md\`](${NOTICES_URL}) 的归档/404 名录，并从 \`tools/upstream-sources.json\` 移除。`
+    );
+  }
+
+  if (updates.length > 0) {
+    reportLines.push('');
+    reportLines.push('## 概览（仅含新提交）');
+    reportLines.push('');
+    reportLines.push('| 项目 / 借鉴源 | 仓库 | 本地基线 | 上游最新 | 状态 |');
+    reportLines.push('|---------------|------|----------|----------|------|');
+    for (const r of updates) {
+      reportLines.push(`| ${r.name} | \`${r.repo}\` | \`${r.last_commit}\` | \`${r.latest_commit}\` | 🔴 有新提交 |`);
+    }
+
+    reportLines.push('');
+    reportLines.push('## 明细与对比链接');
+    reportLines.push('');
+    for (const r of updates) {
+      reportLines.push(`### ${r.name} (\`${r.repo}\`)`);
+      reportLines.push('');
+      reportLines.push(`- 上游最新：**\`${r.latest_commit}\`**（${r.commit_date}）${r.commit_msg}`);
+      reportLines.push(`- 本地基线：\`${r.last_commit}\``);
+      reportLines.push(`- 变更对比：${r.compare_url}`);
+      reportLines.push(
+        `- 跟进方式：审查 Diff；**若吸收新改动，必须同步更新 [\`THIRD_PARTY_NOTICES.md\`](${NOTICES_URL}) 相关内容**，并将 \`tools/upstream-sources.json\` 中该项的 \`last_synced_commit\` / \`last_synced_sha\` 推进为 \`${r.latest_commit}\` 后提交推送。`
+      );
+      reportLines.push('');
+    }
+  } else {
+    reportLines.push('');
+    reportLines.push('本次巡检无活跃仓库产生新提交。');
+    reportLines.push('');
+  }
+
+  if (failures.length > 0) {
+    reportLines.push('## 查询异常（降级保留，未自动收口）');
+    reportLines.push('');
+    for (const r of failures) {
+      reportLines.push(`- \`${r.repo}\`（本地基线 \`${r.last_commit}\`）：查询上游失败，保持当前基线。`);
+    }
+    reportLines.push('');
+  }
+
+  if (notFoundList.length > 0) {
+    reportLines.push('## 新发现 404 仓库（待核实并迁入 THIRD_PARTY_NOTICES.md）');
+    reportLines.push('');
+    for (const r of notFoundList) {
+      reportLines.push(`- \`${r.repo}\`（本地基线 \`${r.last_commit}\`）：返回 404 Not Found，请核实后登记至 [\`THIRD_PARTY_NOTICES.md\`](${NOTICES_URL}) §7.2 并从 \`tools/upstream-sources.json\` 移除。`);
+    }
+    reportLines.push('');
+  }
+
+  const footerParts = [`**待跟进项目数：${updates.length}**`];
+  if (failures.length > 0) {
+    footerParts.push(`**查询失败数：${failures.length}**`);
+  }
+  if (notFoundList.length > 0) {
+    footerParts.push(`**新 404 待迁出：${notFoundList.length}**`);
+  }
+  reportLines.push('---');
+  reportLines.push(footerParts.join(' · '));
+
+  return reportLines.join('\n');
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const data = JSON.parse(fs.readFileSync(SOURCES_FILE, 'utf8'));
   if (argv.includes('--lint')) {
@@ -271,81 +360,14 @@ export async function main(argv = process.argv.slice(2)) {
     `\n巡检结束：共发现 ${updates.length} 项存在上游新提交待评估，${notFoundList.length} 项仓库 404 挂起，${failures.length} 项查询失败，${archivedList.length} 项已归档。`
   );
 
-  const reportLines = [
-    '# 🔔 WorkBuddy2API 借鉴项目上游更新报告',
-    '',
-    `> 生成时间：${nowStr}（北京时间） · 配置文件：\`tools/upstream-sources.json\``,
-    '>',
-    '> **跟进 SOP**：审查对应上游的新提交 Diff 是否有可借鉴机制；若吸收落地，更新 `tools/upstream-sources.json` 对应条目的 `last_synced_commit` 并推 main，CI 会在无待跟进项时自动关闭本 Issue。',
-  ];
-  if (failures.length > 0) {
-    reportLines.push(
-      `>\n> ⚠️ **注意**：本次巡检有 ${failures.length} 项上游仓库查询异常（受网络抖动或 GitHub API 限额影响），已标记为降级巡检并保留既有基线。`
-    );
-  }
-  if (notFoundList.length > 0) {
-    reportLines.push(
-      `>\n> ℹ️ **说明**：本次巡检检测到 ${notFoundList.length} 项上游仓库返回 404 Not Found（疑似删库、更名或设为私有）；已锁定既有基线，若后续上游恢复公开，巡检将无缝自动恢复看门。`
-    );
-  }
-  reportLines.push('');
-  reportLines.push('## 概览');
-  reportLines.push('');
-  reportLines.push('| 项目 / 借鉴源 | 仓库 | 本地基线 | 上游最新 | 状态 |');
-  reportLines.push('|---------------|------|----------|----------|------|');
+  const report = buildReportMarkdown({
+    nowStr,
+    updates,
+    failures,
+    notFoundList,
+  });
 
-  for (const r of results) {
-    let st;
-    if (r.has_update) st = '🔴 有新提交';
-    else if (r.status === 'archived') st = '🗄️ 已归档（停更）';
-    else if (r.status === 'not_found') st = '⚠️ 404（挂起保留基线）';
-    else if (r.status === 'query_failed') st = '⚠️ 查询失败';
-    else st = '✅ 最新';
-    reportLines.push(`| ${r.name} | \`${r.repo}\` | \`${r.last_commit}\` | \`${r.latest_commit}\` | ${st} |`);
-  }
-
-  reportLines.push('');
-  reportLines.push('## 明细与对比链接');
-  reportLines.push('');
-
-  for (const r of results) {
-    reportLines.push(`### ${r.name} (\`${r.repo}\`)`);
-    reportLines.push('');
-    if (r.has_update) {
-      reportLines.push(`- 上游最新：**\`${r.latest_commit}\`**（${r.commit_date}）${r.commit_msg}`);
-      reportLines.push(`- 本地基线：\`${r.last_commit}\``);
-      reportLines.push(`- 变更对比：${r.compare_url}`);
-      reportLines.push(`- 本地已吸收：${r.absorbed || '无'}`);
-      reportLines.push(`- 监控关注点：${r.note || '无'}`);
-      reportLines.push(
-        `- 跟进方式：审查 Diff；若有采纳落地，将 \`tools/upstream-sources.json\` 中该项的 \`last_synced_commit\` 推进为 \`${r.latest_commit}\` 并提交推送。`
-      );
-    } else if (r.status === 'archived') {
-      reportLines.push('- 🗄️ **已归档**：上游已停止维护，看门移交下游；基线锁定，不参与待评估计数。');
-      reportLines.push(`- 本地基线：\`${r.last_commit}\`（历史溯源）`);
-      reportLines.push(`- 本地已吸收：${r.absorbed || '无'}`);
-      reportLines.push(`- 监控关注点：${r.note || '无'}`);
-    } else if (r.status === 'not_found') {
-      reportLines.push('- ⚠️ **上游仓库不可访问 (404 Not Found)**：疑似已删库、更名或设为私有。');
-      reportLines.push(`- 本地基线：\`${r.last_commit}\` → 🔒 锁定保留（不作误报；若上游后续恢复公开，将自动恢复看门并比对新提交）。`);
-      reportLines.push(`- 本地已吸收：${r.absorbed || '无'}`);
-      reportLines.push(`- 监控关注点：${r.note || '无'}`);
-      reportLines.push('- 跟进方式：保持基线挂起监听；若上游仓库重新变为公开或恢复，下轮巡检将自动探测最新 commit 并恢复正常看门。');
-    } else if (r.status === 'query_failed') {
-      reportLines.push('- ⚠️ 查询上游失败，可能受网络波动或 GitHub API 限额影响，保持当前基线。');
-    } else {
-      reportLines.push(`- 上游最新：**\`${r.latest_commit}\`**（${r.commit_date}）${r.commit_msg}`);
-      reportLines.push(`- 本地基线：\`${r.last_commit}\` → ✅ 一致（无未评估新提交）`);
-    }
-    reportLines.push('');
-  }
-
-  reportLines.push('---');
-  reportLines.push(
-    `**待跟进项目数：${updates.length}** · **404 挂起数：${notFoundList.length}** · **查询失败数：${failures.length}** · **已归档数：${archivedList.length}**`
-  );
-
-  fs.writeFileSync(REPORT_PATH, reportLines.join('\n'), 'utf8');
+  fs.writeFileSync(REPORT_PATH, report, 'utf8');
 
   const ghOutput = process.env.GITHUB_OUTPUT;
   if (ghOutput) {
