@@ -11,6 +11,7 @@ vi.mock('../../src/lib/api/tauri', () => ({
 }));
 
 import { app } from '../../src/lib/stores/app.svelte.ts';
+import { checkin } from '../../src/lib/stores/checkin.svelte.ts';
 import { settings } from '../../src/lib/stores/settings.svelte.ts';
 import { toast } from '../../src/lib/stores/toast.svelte.ts';
 import { updateStore } from '../../src/lib/stores/update.svelte.ts';
@@ -21,9 +22,11 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     mockInvoke.mockReset();
     mockListen.mockClear();
     sessionStorage.clear();
+    localStorage.clear();
     settings.resetForTest();
     updateStore.resetForTest();
     app.resetForTest();
+    checkin.resetForTest();
   });
 
   afterEach(() => {
@@ -47,6 +50,73 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
 
     expect(mockInvoke).toHaveBeenCalledWith('claim_initial_startup', {});
     expect(mockInvoke).toHaveBeenCalledWith('proxy_start', { port: 8787, desensitize: true });
+  });
+
+  test('首次启动且反代已在线时，默认自动执行一次全账号一键签到（不重复触发）', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return true;
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_checkin_claim_all') {
+        return { ok: true, total: 1, claimed: 1, already_claimed: 0, event_ended: 0, failed: 0, results: [] };
+      }
+      if (cmd === 'app_update_resume') return null;
+      if (cmd === 'check_app_update') return { supported: true, update_available: false, commits: [] };
+      return {};
+    });
+
+    await app.boot();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_checkin_claim_all', { port: 8787 });
+    await app.checkHealth();
+    await Promise.resolve();
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === 'proxy_checkin_claim_all').length
+    ).toBe(1);
+    expect(localStorage.getItem('workbuddy2api.auto_checkin_date')).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  test('同一天再次启动客户端时不重复自动签到', async () => {
+    const now = new Date();
+    const p = (n: number) => String(n).padStart(2, '0');
+    const today = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
+    localStorage.setItem('workbuddy2api.auto_checkin_date', today);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return true;
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'app_update_resume') return null;
+      return {};
+    });
+
+    await app.boot();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith('proxy_checkin_claim_all', expect.anything());
+  });
+
+  test('关闭 auto_checkin_on_start 时启动不自动签到', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return true;
+      if (cmd === 'get_app_settings') {
+        return { ...settings.DEFAULT_CONFIG, auto_checkin_on_start: false };
+      }
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'app_update_resume') return null;
+      return {};
+    });
+
+    await app.boot();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith('proxy_checkin_claim_all', expect.anything());
   });
 
   test('托盘重建窗口时 claim_initial_startup 返回 false：绝不自动拉起已被停止的内核，也不重复静默查更新', async () => {

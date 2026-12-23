@@ -259,6 +259,44 @@ impl CredentialManager {
         Ok(self.build_headers_for(&auth, &acct).await)
     }
 
+    /// 强制刷新指定账号的 token 并返回新的上游请求头（供一键签到等按 UID 操作使用）。
+    pub async fn force_refresh_headers_for_uid(&self, uid: &str) -> Result<HeaderMap, String> {
+        if uid.is_empty() {
+            return self.force_refresh_active().await;
+        }
+        let (_, accounts) = self.read_all_accounts(true);
+        let Some(session) = accounts.get(uid).cloned() else {
+            if accounts.is_empty() {
+                return self.force_refresh_active().await;
+            }
+            return Err(format!("未找到账号 {uid}"));
+        };
+        let has_rt = session
+            .get("auth")
+            .and_then(|a| a.get("refreshToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_rt {
+            return Err("账号未携带 refreshToken".to_owned());
+        }
+        self.refresh_session_tokens(uid, &session, true).await?;
+        let (_, updated) = self.read_all_accounts(true);
+        let Some(fresh) = updated.get(uid) else {
+            return Err(format!("刷新后未找到账号 {uid}"));
+        };
+        if let Some(reason) = fresh
+            .get("auth")
+            .and_then(|a| a.get("invalidReason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("账号授权已失效（{reason}）"));
+        }
+        let auth = fresh.get("auth").cloned().unwrap_or(Value::Null);
+        let acct = fresh.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
     pub async fn refresh_all_expiring(&self, threshold_secs: f64) {
         let threshold_ms = threshold_secs * 1000.0;
         let now_ms = now_epoch_ms() as f64;

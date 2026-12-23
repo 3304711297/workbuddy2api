@@ -10,8 +10,8 @@ use crate::models::ModelRegistry;
 use crate::pacer::RequestPacer;
 use crate::rotator::{all_cooldown_response_parts, AccountRotator, RotatorError, SelectOutcome};
 use crate::routes_api::{
-    api_checkin_claim, api_checkin_status, api_desensitize_check, api_rate_limit, api_snapshots,
-    api_usage_summary, health, list_models,
+    api_checkin_claim, api_checkin_claim_all, api_checkin_status, api_desensitize_check,
+    api_rate_limit, api_snapshots, api_usage_summary, health, list_models,
 };
 use crate::storage::{now_epoch_secs_f64, truncate_text, LogLevel, SnapshotContext, StorageService};
 use crate::stream_sink::StreamTransform;
@@ -749,6 +749,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/api/usage_summary", get(api_usage_summary))
         .route("/api/checkin/status", get(api_checkin_status))
         .route("/api/checkin/claim", post(api_checkin_claim))
+        .route("/api/checkin/claim_all", post(api_checkin_claim_all))
         .method_not_allowed_fallback(|| async {
             (StatusCode::METHOD_NOT_ALLOWED, Json(json!({ "detail": "Method Not Allowed" })))
         })

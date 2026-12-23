@@ -60,6 +60,9 @@ pub enum CloseAction {
 pub struct AppConfig {
     pub close_action: CloseAction,
     pub auto_start_proxy: bool,
+    /// 客户端启动后自动执行一次全账号一键签到（默认开启）
+    #[serde(default = "default_auto_checkin_on_start")]
+    pub auto_checkin_on_start: bool,
     pub show_debug_console: bool,
     /// 反代监听端口；serde default 保证旧 settings.json 缺字段时反序列化兼容
     #[serde(default = "default_proxy_port")]
@@ -135,11 +138,16 @@ fn default_snapshots_keep() -> u32 {
     200
 }
 
+fn default_auto_checkin_on_start() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             close_action: CloseAction::HideToTray,
             auto_start_proxy: false,
+            auto_checkin_on_start: default_auto_checkin_on_start(),
             show_debug_console: false, // 默认为静默不显示窗口
             port: default_proxy_port(),
             desensitize: default_desensitize(),
@@ -341,6 +349,7 @@ pub fn run_app() {
             commands::proxy_health,
             commands::proxy_rate_limit,
             commands::proxy_checkin_claim,
+            commands::proxy_checkin_claim_all,
             commands::proxy_checkin_status,
             commands::proxy_test_chat,
             // 日志目录打开（前端 invoke）

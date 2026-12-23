@@ -5,6 +5,7 @@
     AccountItem,
     AccountUsageSummary,
     AppConfig,
+    CheckinAllAccountResult,
     CheckinClaimResult,
     CheckinStatusResult,
     RateLimitPayload,
@@ -13,6 +14,7 @@
   import { createSeq } from '../lib/domain/guards';
   import { deriveRotationSummary } from '../lib/domain/rotation';
   import { app } from '../lib/stores/app.svelte.ts';
+  import { checkin } from '../lib/stores/checkin.svelte.ts';
   import { confirm } from '../lib/stores/confirm.svelte.ts';
   import { settings } from '../lib/stores/settings.svelte.ts';
   import { toast } from '../lib/stores/toast.svelte.ts';
@@ -61,6 +63,49 @@
   const checkinDisabled = $derived(
     !app.running || checkinPending || checkedInToday || checkinEventEnded
   );
+  const checkinAllDisabled = $derived(
+    !app.running || checkin.pending || accounts.length === 0
+  );
+  const checkinAllTitle = $derived.by(() => {
+    if (!app.running) return '请先启动反代服务后再进行一键签到';
+    if (accounts.length === 0) return '没有可签到的账号';
+    if (checkin.pending) return '正在为全部账号签到...';
+    return '为全部账号依次查询并领取今日签到积分';
+  });
+
+  function checkinResultLabel(r: CheckinAllAccountResult): string {
+    switch (r.status) {
+      case 'claimed':
+        return '签到成功';
+      case 'already_claimed':
+        return '今日已签到';
+      case 'event_ended':
+        return '活动已结束';
+      case 'not_eligible':
+        return '无签到资格';
+      default:
+        return '签到失败';
+    }
+  }
+
+  function checkinResultDetail(r: CheckinAllAccountResult): string {
+    if (r.status === 'claimed' || r.ok) {
+      const streak = r.streak_days ? `（连续 ${r.streak_days} 天）` : '';
+      return `+${r.credit ?? 0} 积分${streak}`;
+    }
+    if (r.status === 'already_claimed') return r.msg || '今天已签到，请明天再来';
+    if (r.status === 'event_ended') return r.msg || '签到活动已结束';
+    if (r.status === 'not_eligible') return r.msg || '当前账号不满足签到条件';
+    return r.error || r.msg || '未知错误';
+  }
+
+  function formatRunTime(ts: number | null): string {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
 
   const checkinLabel = $derived.by(() => {
     if (checkinPending) return '签到中...';
@@ -227,6 +272,15 @@
     }
   }
 
+  async function claimAllCheckins() {
+    if (checkinAllDisabled) return;
+    const res = await checkin.claimAll(app.effectivePort);
+    if (res && app.running) {
+      checkinSeq.invalidate();
+      await loadAll(true);
+    }
+  }
+
   async function refreshToken(uid?: string) {
     if (refreshingTokenUid !== null) return;
     const targetUid = uid ?? activeAccount?.uid ?? null;
@@ -346,6 +400,12 @@
     }
   });
 
+  $effect(() => {
+    if (checkin.lastResult && app.running) {
+      void refreshCheckinStatus();
+    }
+  });
+
   onMount(() => {
     if (!initialized) {
       initialized = true;
@@ -400,6 +460,16 @@
       >
         {checkinLabel}
       </button>
+      <button
+        id="btn-checkin-all"
+        type="button"
+        class="btn btn-secondary"
+        disabled={checkinAllDisabled}
+        title={checkinAllTitle}
+        onclick={() => void claimAllCheckins()}
+      >
+        {checkin.pending ? '一键签到中...' : '一键签到'}
+      </button>
     </div>
     <button
       id="btn-refresh-account-quota"
@@ -411,6 +481,54 @@
       {loading ? '同步中...' : '刷新全部'}
     </button>
   </div>
+
+  {#if checkin.lastResult && checkin.lastResult.results}
+    {@const result = checkin.lastResult}
+    <section id="checkin-result-card" class="card" aria-labelledby="checkin-result-title">
+      <div class="card-header">
+        <h2 id="checkin-result-title" class="card-title">
+          签到结果
+          <span class="muted" style="font-size: 12px; font-weight: normal;">
+            {checkin.lastAuto ? '启动自动签到' : '一键签到'} · {formatRunTime(checkin.lastRunAt)}
+          </span>
+        </h2>
+        <div class="toolbar-group">
+          <span class="badge badge-ok">成功 {result.claimed ?? 0}</span>
+          <span class="badge badge-accent">已签 {result.already_claimed ?? 0}</span>
+          {#if (result.event_ended ?? 0) > 0}
+            <span class="badge badge-warn">活动结束 {result.event_ended}</span>
+          {/if}
+          {#if (result.failed ?? 0) > 0}
+            <span class="badge badge-danger">失败 {result.failed}</span>
+          {/if}
+        </div>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        {#each result.results as r (r.uid)}
+          <div>
+            <div class="metric-row">
+              <span>
+                <strong>{r.nickname || r.uid}</strong>
+                <span class="mono muted" style="font-size: 11px;"> · {r.uid}</span>
+              </span>
+              <span
+                class="badge"
+                class:badge-ok={r.status === 'claimed' || r.ok}
+                class:badge-accent={r.status === 'already_claimed'}
+                class:badge-warn={r.status === 'event_ended' || r.status === 'not_eligible'}
+                class:badge-danger={r.status !== 'claimed' && r.status !== 'already_claimed' && r.status !== 'event_ended' && r.status !== 'not_eligible' && !r.ok}
+              >
+                {checkinResultLabel(r)}
+              </span>
+            </div>
+            <div class="card-desc" style="font-size: 11.5px; margin-top: 2px;">
+              {checkinResultDetail(r)}
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
 
   {#if accountsError}
     <section class="card" style="border-color: var(--danger);">

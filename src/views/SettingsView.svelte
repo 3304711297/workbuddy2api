@@ -101,6 +101,12 @@
     if (ok) toast.push(el.checked ? '已开启随应用自启反代' : '已关闭随应用自启', 'success');
   }
 
+  async function toggleAutoCheckinOnStart(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ auto_checkin_on_start: el.checked });
+    if (ok) toast.push(el.checked ? '已开启启动时自动一键签到' : '已关闭启动时自动一键签到', 'success');
+  }
+
   async function toggleLanAccess(e: Event) {
     const el = e.currentTarget as HTMLInputElement;
     if (el.checked && !settings.cfg.api_key.trim()) {
@@ -367,6 +373,22 @@
             type="checkbox"
             checked={settings.cfg.auto_start_proxy}
             onchange={(e) => void toggleAutoStart(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-auto-checkin" class="form-info">
+          <div class="form-label">启动客户端时自动一键签到</div>
+          <div class="form-hint">客户端首次启动且反代就绪后，自动为全部账号签到一次（默认开启）</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-auto-checkin"
+            type="checkbox"
+            checked={settings.cfg.auto_checkin_on_start}
+            onchange={(e) => void toggleAutoCheckinOnStart(e)}
           />
           <span class="switch-track"></span>
         </label>
