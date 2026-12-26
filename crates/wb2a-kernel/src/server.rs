@@ -39,8 +39,10 @@ use wb2a_protocol::anthropic::resp::translate_openai_response_to_anthropic;
 use wb2a_protocol::chat::resolve_chat_output_limit;
 use wb2a_protocol::error::ProtocolError;
 use wb2a_protocol::responses::projection::project_responses_chat_body;
-use wb2a_protocol::responses::req::{responses_request_to_chat_with_store, ResponseHistoryStore};
-use wb2a_protocol::responses::resp::chat_response_to_responses;
+use wb2a_protocol::responses::req::{
+    responses_request_to_chat_with_store_and_ns, ResponseHistoryStore,
+};
+use wb2a_protocol::responses::resp::chat_response_to_responses_with_ns;
 
 #[derive(Clone, Debug)]
 pub struct KernelConfig {
@@ -582,7 +584,8 @@ pub async fn openai_responses(
         request_body: raw_body.clone(),
     };
 
-    let mut chat_payload = match responses_request_to_chat_with_store(&raw_body, &state.history_store) {
+    let (mut chat_payload, ns_map) =
+        match responses_request_to_chat_with_store_and_ns(&raw_body, &state.history_store) {
         Ok(p) => p,
         Err(ProtocolError::PreviousResponseNotFound { response_id }) => {
             return (
@@ -683,6 +686,7 @@ pub async fn openai_responses(
                 mapped_model,
                 prompt_messages,
                 history_store: Arc::clone(&state.history_store),
+                ns_map,
             },
         )
         .await;
@@ -709,7 +713,12 @@ pub async fn openai_responses(
             requested_model,
             fallback_reason: _,
         } => {
-            let responses_obj = chat_response_to_responses(&collected, &requested_model, Utc::now().timestamp());
+            let responses_obj = chat_response_to_responses_with_ns(
+                &collected,
+                &requested_model,
+                Utc::now().timestamp(),
+                &ns_map,
+            );
             if let Some(resp_id) = responses_obj.get("id").and_then(Value::as_str) {
                 let mut hist = prompt_messages;
                 if let Some(out_msg) = collected.pointer("/choices/0/message") {

@@ -771,3 +771,116 @@ async fn responses_repacks_developer_inserted_before_first_tool_result() {
     mock_h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn responses_endpoint_round_trips_namespace_tools_stream_and_non_stream() {
+    let seen_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_bodies);
+
+    let mock_router = Router::new().route(
+        "/v2/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen_c = Arc::clone(&seen_c);
+            async move {
+                seen_c.lock().await.push(body);
+                let sse = concat!(
+                    "data: {\"id\":\"c_ns\",\"model\":\"glm-5.3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ml_1\",\"function\":{\"name\":\"mcp__muselink__muselink_claim_task\",\"arguments\":\"{\\\"id\\\":\\\"t1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                sse_ok(sse)
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_h = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let mock_base = format!("http://{mock_addr}");
+    let (base, dir, _state, h) = start_kernel(&mock_base, 4096).await;
+    let client = reqwest::Client::new();
+
+    let req_body = |stream: bool| {
+        json!({
+            "model": "glm-5.3",
+            "stream": stream,
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__muselink",
+                "description": "MuseLink local agent bridge",
+                "tools": [{
+                    "type": "function",
+                    "name": "muselink_claim_task",
+                    "description": "Claim a task",
+                    "parameters": { "type": "object", "properties": { "id": { "type": "string" } } },
+                    "strict": false,
+                    "defer_loading": true
+                }]
+            }],
+            "input": [
+                { "type": "function_call", "call_id": "prev_1", "namespace": "mcp__muselink", "name": "muselink_claim_task", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "prev_1", "output": "done" },
+                { "type": "message", "role": "user", "content": "claim t1" }
+            ]
+        })
+    };
+
+    // Non-streaming round-trip
+    let resp_ns = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&req_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_ns.status(), 200);
+    let body_ns: Value = resp_ns.json().await.unwrap();
+    let fc = body_ns["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .expect("function_call item missing");
+    assert_eq!(fc["namespace"], "mcp__muselink");
+    assert_eq!(fc["name"], "muselink_claim_task");
+    assert_eq!(fc["call_id"], "call_ml_1");
+
+    // Streaming round-trip
+    let resp_s = client
+        .post(format!("{base}/v1/responses"))
+        .header("authorization", "Bearer secret-k")
+        .json(&req_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_s.status(), 200);
+    let sse_text = resp_s.text().await.unwrap();
+    assert!(
+        sse_text.contains("\"namespace\":\"mcp__muselink\""),
+        "SSE missing restored namespace: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"name\":\"muselink_claim_task\""),
+        "SSE missing restored name: {sse_text}"
+    );
+
+    let recorded = seen_bodies.lock().await;
+    assert_eq!(recorded.len(), 2);
+    for sent in recorded.iter() {
+        assert_eq!(
+            sent["tools"][0]["function"]["name"],
+            "mcp__muselink__muselink_claim_task"
+        );
+        assert!(sent["tools"][0]["function"].get("defer_loading").is_none());
+        assert_eq!(
+            sent["messages"][0]["tool_calls"][0]["function"]["name"],
+            "mcp__muselink__muselink_claim_task"
+        );
+    }
+
+    h.abort();
+    mock_h.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -12,6 +12,7 @@ use wb2a_types::models::{DEFAULT_MODELS, MODEL_MAP};
 
 const WORKBUDDY_MODELS_URL: &str = "https://www.codebuddy.ai/v3/config";
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+const CATALOG_PROBE_MAX_ACCOUNTS: usize = 5;
 
 #[derive(Debug, Default)]
 struct CachedModelsEntry {
@@ -155,20 +156,28 @@ impl ModelRegistry {
     }
 
     pub async fn fetch_remote_models(&self) -> Vec<String> {
-        let mut token = String::new();
-        let mut uid = String::new();
-        let mut auth = Value::Null;
+        let mut active_uid = String::new();
+        let mut active_auth = Value::Null;
+        let mut active_token = String::new();
         if let Ok(sess) = self.cred.get_active_session().await {
-            auth = sess.get("auth").cloned().unwrap_or(Value::Null);
-            token = auth.get("accessToken").and_then(Value::as_str).unwrap_or("").to_owned();
-            uid = sess
+            active_auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+            active_token = active_auth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            active_uid = sess
                 .get("account")
                 .and_then(|a| a.get("uid"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
         }
-        let cache_key = if uid.trim().is_empty() { "default".to_owned() } else { uid.trim().to_owned() };
+        let cache_key = if active_uid.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            active_uid.trim().to_owned()
+        };
         let cached_models = {
             let guard = self.state.lock();
             if let Some(entry) = guard.by_uid.get(&cache_key) {
@@ -183,42 +192,79 @@ impl ModelRegistry {
             }
         };
 
-        if token.is_empty() && self.endpoint_overrides.is_none() {
+        let mut candidates: Vec<(String, Value, String)> = Vec::new();
+        if !active_token.is_empty() || self.endpoint_overrides.is_some() {
+            candidates.push((active_uid.clone(), active_auth, active_token));
+        }
+        let mut others: Vec<(String, Value)> = self.cred.list_all_accounts();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (uid, sess) in others {
+            if candidates.len() >= CATALOG_PROBE_MAX_ACCOUNTS {
+                break;
+            }
+            if uid == active_uid {
+                continue;
+            }
+            if sess.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+            let token = auth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if token.is_empty() && self.endpoint_overrides.is_none() {
+                continue;
+            }
+            let eff_uid = sess
+                .get("account")
+                .and_then(|a| a.get("uid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&uid)
+                .to_owned();
+            candidates.push((eff_uid, auth, token));
+        }
+
+        if candidates.is_empty() {
             return cached_models;
         }
-        let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
-        let (ep1, ep2) = match &self.endpoint_overrides {
-            Some((a, b)) => (a.clone(), b.clone()),
-            None => (
-                format!("{}/v2/enterprises/personal/models", upstream_base_for(&auth)),
-                WORKBUDDY_MODELS_URL.to_owned(),
-            ),
-        };
-        let (r1, r2) = tokio::join!(
-            self.fetch_source("CodeBuddy", &ep1, &token, &uid, &ua),
-            self.fetch_source("WorkBuddy", &ep2, &token, &uid, &ua),
-        );
-        let mut combined = Vec::new();
-        let mut seen = HashSet::new();
-        for mid in r1.0.into_iter().chain(r2.0) {
-            if seen.insert(mid.clone()) {
-                combined.push(mid);
-            }
-        }
-        if !combined.is_empty() {
-            let mut guard = self.state.lock();
-            for (mid, w) in r1.1.into_iter().chain(r2.1) {
-                let entry = guard.windows.entry(mid).or_insert(0);
-                *entry = (*entry).max(w);
-            }
-            guard.by_uid.insert(
-                cache_key,
-                CachedModelsEntry {
-                    models: combined.clone(),
-                    expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
-                },
+        for (uid, auth, token) in candidates {
+            let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
+            let (ep1, ep2) = match &self.endpoint_overrides {
+                Some((a, b)) => (a.clone(), b.clone()),
+                None => (
+                    format!("{}/v2/enterprises/personal/models", upstream_base_for(&auth)),
+                    WORKBUDDY_MODELS_URL.to_owned(),
+                ),
+            };
+            let (r1, r2) = tokio::join!(
+                self.fetch_source("CodeBuddy", &ep1, &token, &uid, &ua),
+                self.fetch_source("WorkBuddy", &ep2, &token, &uid, &ua),
             );
-            return combined;
+            let mut combined = Vec::new();
+            let mut seen = HashSet::new();
+            for mid in r1.0.into_iter().chain(r2.0) {
+                if seen.insert(mid.clone()) {
+                    combined.push(mid);
+                }
+            }
+            if !combined.is_empty() {
+                let mut guard = self.state.lock();
+                for (mid, w) in r1.1.into_iter().chain(r2.1) {
+                    let entry = guard.windows.entry(mid).or_insert(0);
+                    *entry = (*entry).max(w);
+                }
+                guard.by_uid.insert(
+                    cache_key,
+                    CachedModelsEntry {
+                        models: combined.clone(),
+                        expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
+                    },
+                );
+                return combined;
+            }
         }
         cached_models
     }
@@ -384,6 +430,87 @@ mod tests {
         let anth = reg.build_list_response("available", true).await;
         assert_eq!(anth["has_more"], false);
         assert!(anth["data"].as_array().unwrap().iter().any(|m| m["id"] == "cloud-only-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_probe_fails_over_to_next_healthy_account_when_active_returns_401() {
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_fo_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({
+                "active_uid": "u1",
+                "accounts": {
+                    "u1": {
+                        "auth": {"accessToken": "dead-tok", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "u1"}
+                    },
+                    "u1_disabled": {
+                        "disabled": true,
+                        "auth": {"accessToken": "disabled-tok", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "u1_disabled"}
+                    },
+                    "u2": {
+                        "auth": {"accessToken": "good-tok", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "u2"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hit_disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_disabled_srv = Arc::clone(&hit_disabled);
+        let app = Router::new().route(
+            "/models",
+            get(move |headers: axum::http::HeaderMap| {
+                let hit_disabled_srv = Arc::clone(&hit_disabled_srv);
+                async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if auth == "Bearer disabled-tok" {
+                        hit_disabled_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if auth != "Bearer good-tok" {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": 40001, "message": "unauthorized"})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"code": 0, "data": {"models": [{"id": "failover-model-ok"}]}})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let reg = ModelRegistry::new(stor, cred).with_endpoint_overrides(
+            format!("http://{addr}/models"),
+            format!("http://{addr}/models"),
+        );
+
+        let models = reg.fetch_remote_models().await;
+        assert!(
+            !hit_disabled.load(std::sync::atomic::Ordering::SeqCst),
+            "disabled account must be skipped during catalog probe failover"
+        );
+        assert!(
+            models.iter().any(|m| m == "failover-model-ok"),
+            "expected catalog failover to u2, got {models:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

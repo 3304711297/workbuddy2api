@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use wb2a_protocol::anthropic::stream::AnthropicStreamTranslator;
-use wb2a_protocol::responses::req::ResponseHistoryStore;
+use wb2a_protocol::responses::req::{NamespaceToolMap, ResponseHistoryStore};
 use wb2a_protocol::responses::stream::ResponsesStreamConverter;
 
 pub enum StreamTransform {
@@ -20,6 +20,7 @@ pub enum StreamTransform {
         mapped_model: String,
         prompt_messages: Vec<Value>,
         history_store: Arc<ResponseHistoryStore>,
+        ns_map: NamespaceToolMap,
     },
 }
 
@@ -91,12 +92,14 @@ impl StreamSink {
                 mapped_model,
                 prompt_messages,
                 history_store,
+                ns_map,
             } => AdapterKind::Responses {
                 line_buf: String::new(),
                 converter: ResponsesStreamConverter::new(
                     &mapped_model,
                     chrono::Utc::now().timestamp(),
-                ),
+                )
+                .with_namespace_map(ns_map),
                 prompt_messages,
                 history_store,
             },
