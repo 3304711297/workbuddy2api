@@ -344,6 +344,282 @@ pub async fn claim_checkin(
     )
 }
 
+fn account_display_name(sess: &Value, uid: &str) -> String {
+    let acct = sess.get("account");
+    for key in ["nickname", "phoneNumber", "phone_number", "uid"] {
+        if let Some(s) = acct.and_then(|a| a.get(key)).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    uid.to_string()
+}
+
+async fn checkin_post_with_retry_uid(
+    client: &reqwest::Client,
+    cred: &CredentialManager,
+    uid: &str,
+    headers: HeaderMap,
+    path: &str,
+    base_override: Option<&str>,
+) -> Result<(Value, HeaderMap), CheckinError> {
+    let url = checkin_target_url(path, &headers, base_override);
+    let sent_headers = headers.clone();
+    match checkin_post(client, &url, headers).await {
+        Ok(v) => Ok((v, sent_headers)),
+        Err(CheckinError::Other(e)) => Err(CheckinError::Other(e)),
+        Err(CheckinError::Auth(first_err)) => {
+            let new_headers = match cred.force_refresh_headers_for_uid(uid).await {
+                Ok(h) => h,
+                Err(ref_err) => {
+                    return Err(CheckinError::Auth(format!(
+                        "账号授权已失效或被吊销（上游返回 {first_err}），自动刷新失败（{ref_err}），请重新网页授权登录"
+                    )));
+                }
+            };
+            let retry_url = checkin_target_url(path, &new_headers, base_override);
+            let retry_sent = new_headers.clone();
+            match checkin_post(client, &retry_url, new_headers).await {
+                Ok(v) => Ok((v, retry_sent)),
+                Err(CheckinError::Auth(retry_err)) => Err(CheckinError::Auth(format!(
+                    "账号登录态已失效或被吊销（{retry_err}），请重新网页授权登录"
+                ))),
+                Err(CheckinError::Other(other_err)) => Err(CheckinError::Other(other_err)),
+            }
+        }
+    }
+}
+
+fn account_error_result(uid: &str, nickname: &str, msg: &str, auth_invalid: bool) -> Value {
+    json!({
+        "uid": uid,
+        "nickname": nickname,
+        "ok": false,
+        "status": "error",
+        "credit": 0,
+        "streak_days": 0,
+        "error": msg,
+        "auth_invalid": auth_invalid,
+    })
+}
+
+async fn claim_checkin_for_account(
+    client: &reqwest::Client,
+    cred: &CredentialManager,
+    uid: &str,
+    nickname: &str,
+    base_override: Option<&str>,
+) -> Value {
+    let headers = match cred.get_headers_for_uid(uid).await {
+        Ok(h) => h,
+        Err(e) => return account_error_result(uid, nickname, &e, true),
+    };
+
+    let (st_body, headers) =
+        match checkin_post_with_retry_uid(client, cred, uid, headers, CHECKIN_STATUS_PATH, base_override)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return account_error_result(uid, nickname, e.message(), e.is_auth()),
+        };
+
+    let st_code_ok = st_body
+        .get("code")
+        .is_none_or(|v| v.is_null() || v.as_i64() == Some(0));
+    let st = if st_code_ok {
+        st_body
+            .get("data")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+
+    if st
+        .get("today_checked_in")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || st
+            .get("today_checked_in")
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n != 0)
+    {
+        return json!({
+            "uid": uid,
+            "nickname": nickname,
+            "ok": false,
+            "status": "already_claimed",
+            "credit": val_or_zero(st.get("today_credit")),
+            "streak_days": val_or_zero(st.get("streak_days")),
+            "msg": "今天已签到，请明天再来",
+        });
+    }
+
+    if is_checkin_activity_closed(&st, None) {
+        return json!({
+            "uid": uid,
+            "nickname": nickname,
+            "ok": false,
+            "status": "event_ended",
+            "credit": 0,
+            "streak_days": val_or_zero(st.get("streak_days")),
+            "msg": "签到活动已结束",
+        });
+    }
+
+    let body = match checkin_post_with_retry_uid(
+        client,
+        cred,
+        uid,
+        headers,
+        CHECKIN_CLAIM_PATH,
+        base_override,
+    )
+    .await
+    {
+        Ok((b, _)) => b,
+        Err(e) => return account_error_result(uid, nickname, e.message(), e.is_auth()),
+    };
+
+    let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let payload = body
+        .get("data")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if code != 0 {
+        return json!({
+            "uid": uid,
+            "nickname": nickname,
+            "ok": false,
+            "code": code,
+            "status": checkin_code_status(code),
+            "credit": val_or_zero(payload.get("credit")),
+            "streak_days": val_or_zero(payload.get("streak_days")),
+            "msg": body.get("msg").and_then(Value::as_str).unwrap_or(""),
+        });
+    }
+
+    json!({
+        "uid": uid,
+        "nickname": nickname,
+        "ok": true,
+        "status": "claimed",
+        "credit": val_or_zero(payload.get("credit")),
+        "streak_days": val_or_zero(payload.get("streak_days")),
+    })
+}
+
+/// 一键为全部账号签到：逐账号查询状态并领取，返回每个账号的结果与汇总计数。
+pub async fn claim_checkin_all(
+    client: &reqwest::Client,
+    cred: Option<&CredentialManager>,
+    storage: &StorageService,
+    base_override: Option<&str>,
+) -> (u16, Value) {
+    let Some(c) = cred else {
+        let msg = "未找到登录凭据（请先在桌面端登录）";
+        storage.write_log(LogLevel::Info, &format!("✗ 一键签到失败: {msg}"));
+        return (
+            503,
+            json!({ "ok": false, "error": msg, "auth_invalid": false, "total": 0, "results": [] }),
+        );
+    };
+
+    let active_uid = c.get_active_uid();
+    let mut accounts: Vec<(String, Value)> = c.list_all_accounts();
+    if accounts.is_empty() {
+        let msg = "未找到登录凭据（请先在桌面端登录）";
+        storage.write_log(LogLevel::Info, &format!("✗ 一键签到失败: {msg}"));
+        return (
+            503,
+            json!({ "ok": false, "error": msg, "auth_invalid": false, "total": 0, "results": [] }),
+        );
+    }
+    // 活跃账号优先，其余按 UID 排序保证输出顺序稳定
+    accounts.sort_by(|(a, _), (b, _)| {
+        (a != &active_uid, a.as_str()).cmp(&(b != &active_uid, b.as_str()))
+    });
+
+    let mut results = Vec::with_capacity(accounts.len());
+    let mut claimed = 0usize;
+    let mut already_claimed = 0usize;
+    let mut event_ended = 0usize;
+    let mut failed = 0usize;
+
+    for (uid, sess) in accounts {
+        let nickname = account_display_name(&sess, &uid);
+        let result = claim_checkin_for_account(client, c, &uid, &nickname, base_override).await;
+        let status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("error")
+            .to_owned();
+        match status.as_str() {
+            "claimed" => {
+                claimed += 1;
+                let credit = result.get("credit").cloned().unwrap_or(json!(0));
+                let streak = result.get("streak_days").cloned().unwrap_or(json!(0));
+                storage.write_log(
+                    LogLevel::Info,
+                    &format!("✓ 一键签到 {nickname} 成功: +{credit} 积分（连续 {streak} 天）"),
+                );
+            }
+            "already_claimed" => {
+                already_claimed += 1;
+                storage.write_log(
+                    LogLevel::Info,
+                    &format!("- 一键签到 {nickname}: 今日已签到"),
+                );
+            }
+            "event_ended" => {
+                event_ended += 1;
+                storage.write_log(
+                    LogLevel::Info,
+                    &format!("- 一键签到 {nickname}: 签到活动已结束"),
+                );
+            }
+            _ => {
+                failed += 1;
+                let msg = result
+                    .get("error")
+                    .or_else(|| result.get("msg"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("未知错误");
+                storage.write_log(
+                    LogLevel::Info,
+                    &format!("✗ 一键签到 {nickname} 失败: {msg}"),
+                );
+            }
+        }
+        results.push(result);
+    }
+
+    let total = results.len();
+    storage.write_log(
+        LogLevel::Info,
+        &format!(
+            "一键签到完成: 共 {total} 个账号，成功 {claimed}，已签到 {already_claimed}，活动结束 {event_ended}，失败 {failed}"
+        ),
+    );
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "total": total,
+            "claimed": claimed,
+            "already_claimed": already_claimed,
+            "event_ended": event_ended,
+            "failed": failed,
+            "results": results,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +828,107 @@ mod tests {
             checkin_target_url(CHECKIN_CLAIM_PATH, &cn_hdrs, None),
             format!("{UPSTREAM_BASE_CN}{CHECKIN_CLAIM_PATH}")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claim_checkin_all_reports_each_account_and_skips_already_checked_in() {
+        let dir = std::env::temp_dir().join(format!("wb2a_chk_all_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claim_hits = Arc::new(AtomicUsize::new(0));
+        let claim_hits_c = Arc::clone(&claim_hits);
+
+        let app = Router::new()
+            .route(
+                CHECKIN_STATUS_PATH,
+                post(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer tok-already" {
+                        return Json(json!({
+                            "code": 0,
+                            "data": { "active": true, "today_checked_in": true, "today_credit": 20, "streak_days": 7 }
+                        }));
+                    }
+                    Json(json!({
+                        "code": 0,
+                        "data": { "active": true, "today_checked_in": false, "streak_days": 3 }
+                    }))
+                }),
+            )
+            .route(
+                CHECKIN_CLAIM_PATH,
+                post(move |headers: axum::http::HeaderMap| {
+                    let hits = Arc::clone(&claim_hits_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == "Bearer tok-good" {
+                            return Json(json!({
+                                "code": 0,
+                                "data": { "credit": 15, "streak_days": 4 }
+                            }));
+                        }
+                        Json(json!({ "code": 0, "data": { "credit": 0, "streak_days": 0 } }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let acc = json!({
+            "active_uid": "u-good",
+            "accounts": {
+                "u-good": {
+                    "auth": { "accessToken": "tok-good", "refreshToken": "rt-good", "expiresAt": now_ms },
+                    "account": { "uid": "u-good", "nickname": "GoodUser" }
+                },
+                "u-already": {
+                    "auth": { "accessToken": "tok-already", "refreshToken": "rt-already", "expiresAt": now_ms },
+                    "account": { "uid": "u-already", "nickname": "AlreadyUser" }
+                }
+            }
+        });
+        std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+        let storage = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let base = format!("http://{addr}");
+        let cred = CredentialManager::new(Arc::clone(&storage), turing, None)
+            .with_test_overrides(None, None, None);
+        let client = reqwest::Client::new();
+
+        let (code, body) = claim_checkin_all(&client, Some(&cred), &storage, Some(&base)).await;
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["claimed"], 1);
+        assert_eq!(body["already_claimed"], 1);
+        assert_eq!(body["failed"], 0);
+        assert_eq!(claim_hits.load(Ordering::SeqCst), 1, "已签到账号不得再发领取请求");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["uid"], "u-good");
+        assert_eq!(results[0]["nickname"], "GoodUser");
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["credit"], 15);
+        assert_eq!(results[1]["uid"], "u-already");
+        assert_eq!(results[1]["nickname"], "AlreadyUser");
+        assert_eq!(results[1]["status"], "already_claimed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

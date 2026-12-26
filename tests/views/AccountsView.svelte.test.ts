@@ -15,6 +15,7 @@ vi.mock('../../src/lib/api/tauri', () => ({
 
 import AccountsView from '../../src/views/AccountsView.svelte';
 import { app } from '../../src/lib/stores/app.svelte.ts';
+import { checkin } from '../../src/lib/stores/checkin.svelte.ts';
 import { settings } from '../../src/lib/stores/settings.svelte.ts';
 
 describe('AccountsView', () => {
@@ -22,6 +23,7 @@ describe('AccountsView', () => {
     mockInvoke.mockReset();
     settings.resetForTest();
     app.resetForTest();
+    checkin.resetForTest();
   });
 
   test('① 离线时签到按钮禁用且 title 含反代/启动；② accounts_list 失败显示错误卡而非未登录', async () => {
@@ -157,6 +159,62 @@ describe('AccountsView', () => {
     await tick();
     expect(btn).toBeDisabled();
     expect(btn.textContent).toContain('今日已签到');
+  });
+
+  test('一键签到：调用 proxy_checkin_claim_all 并展示每个账号的签到结果', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') {
+        return [
+          { uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+          { uid: 'u2', nickname: 'Bob', is_active: false, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: 'u1', nickname: 'Alice', total: 100, remain: 80, used: 20, is_paid_user: true, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') return null;
+      if (cmd === 'proxy_checkin_status') return { ok: true, data: { today_checked_in: false, active: true } };
+      if (cmd === 'proxy_checkin_claim_all') {
+        return {
+          ok: true,
+          total: 2,
+          claimed: 1,
+          already_claimed: 1,
+          event_ended: 0,
+          failed: 0,
+          results: [
+            { uid: 'u1', nickname: 'Alice', ok: true, status: 'claimed', credit: 15, streak_days: 4 },
+            { uid: 'u2', nickname: 'Bob', ok: false, status: 'already_claimed', credit: 20, streak_days: 7 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await app.checkHealth();
+    await tick();
+
+    const btn = document.getElementById('btn-checkin-all') as HTMLButtonElement;
+    expect(btn).toBeEnabled();
+    await fireEvent.click(btn);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_checkin_claim_all', { port: 8787 });
+    const resultCard = document.getElementById('checkin-result-card') as HTMLElement;
+    expect(resultCard).not.toBeNull();
+    expect(resultCard.textContent).toContain('签到结果');
+    expect(resultCard.textContent).toContain('Alice');
+    expect(resultCard.textContent).toContain('Bob');
+    expect(resultCard.textContent).toContain('今日已签到');
+    expect(resultCard.textContent).toContain('+15 积分');
   });
 
   test('服务停止或保存策略后，在途 proxy_rate_limit / proxy_checkin_status 迟到响应不得回写状态', async () => {

@@ -191,6 +191,19 @@ pub async fn proxy_checkin_status(port: u16) -> Result<serde_json::Value, String
     resp.json().await.map_err(|e| e.to_string())
 }
 
+/// 一键为全部账号签到：转发 POST /api/checkin/claim_all 到本地反代内核。
+/// 多账号逐个请求上游可能耗时较长，使用 120s 客户端超时。
+#[tauri::command]
+pub async fn proxy_checkin_claim_all(port: u16) -> Result<serde_json::Value, String> {
+    let url = format!("http://127.0.0.1:{port}/api/checkin/claim_all");
+    let req = authorize(shared::local_client(120).post(&url), configured_api_key().as_deref());
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if is_failure_status(resp.status().as_u16()) {
+        return Err(read_forward_failure(resp).await);
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
