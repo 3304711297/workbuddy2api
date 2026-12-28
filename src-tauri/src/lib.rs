@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Mutex;
 use tauri::{
-    Manager, State, WindowEvent,
+    Emitter, Manager, State, WindowEvent,
 };
 
 pub mod commands;
@@ -63,6 +63,9 @@ pub struct AppConfig {
     /// 客户端启动后自动执行一次全账号一键签到（默认关闭，需用户在设置页显式开启）
     #[serde(default = "default_auto_checkin_on_start")]
     pub auto_checkin_on_start: bool,
+    /// 登录 Windows 后自动启动本程序（写入当前用户 Run 启动项，默认关闭）
+    #[serde(default)]
+    pub start_on_boot: bool,
     pub show_debug_console: bool,
     /// 反代监听端口；serde default 保证旧 settings.json 缺字段时反序列化兼容
     #[serde(default = "default_proxy_port")]
@@ -148,6 +151,7 @@ impl Default for AppConfig {
             close_action: CloseAction::HideToTray,
             auto_start_proxy: false,
             auto_checkin_on_start: default_auto_checkin_on_start(),
+            start_on_boot: false,
             show_debug_console: false, // 默认为静默不显示窗口
             port: default_proxy_port(),
             desensitize: default_desensitize(),
@@ -223,16 +227,51 @@ where
     Ok("设置已成功保存".into())
 }
 
+pub(crate) fn save_app_settings_with_sync<F, S>(
+    settings: AppConfig,
+    state_lock: &std::sync::Mutex<AppConfig>,
+    writer: F,
+    sync_autostart: S,
+) -> Result<String, String>
+where
+    F: FnOnce(&AppConfig) -> Result<(), String>,
+    S: Fn(bool) -> Result<(), String>,
+{
+    // 持锁串行化：仅在 start_on_boot 实际变化时同步系统启动项；
+    // 若写盘失败则尽力回滚注册表，确保配置、内存与系统启动项一致，且无关设置不被注册表阻塞。
+    let mut guard = state_lock.lock().map_err(|e| e.to_string())?;
+    let prev_boot = guard.start_on_boot;
+    let boot_changed = prev_boot != settings.start_on_boot;
+    if boot_changed {
+        sync_autostart(settings.start_on_boot)?;
+    }
+    if let Err(err) = writer(&settings) {
+        if boot_changed {
+            let _ = sync_autostart(prev_boot);
+        }
+        return Err(err);
+    }
+    *guard = settings;
+    Ok("设置已成功保存".into())
+}
+
 #[tauri::command]
 fn save_app_settings(
     settings: AppConfig,
     state: State<'_, AppConfigState>,
 ) -> Result<String, String> {
-    save_app_settings_with_writer(settings, &state.0, save_app_config)
+    save_app_settings_with_sync(
+        settings,
+        &state.0,
+        save_app_config,
+        commands::apply_start_on_boot,
+    )
 }
 
 pub fn run_app() {
     let initial_config = load_app_config();
+    let launched_from_autostart = std::env::args().any(|a| a == commands::AUTOSTART_ARG);
+    let initial_start_on_boot = initial_config.start_on_boot;
 
     tauri::Builder::default()
         // 单实例锁必须最先注册：第二次启动进程会把参数转发给首个实例后自动退出，
@@ -247,14 +286,35 @@ pub fn run_app() {
         .manage(WindowSizeState::default())
         .manage(InitialStartupGate::new())
         .manage(ExitIntent::new())
-        .setup(|app| {
+        .setup(move |app| {
             setup_system_tray(app)?;
+
+            // 仅当配置已开启自启时后台校正路径（防止移动 exe 后陈旧），并在锁下复读当前值避免覆盖用户刚切换的状态。
+            if initial_start_on_boot {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let should_sync = handle
+                        .try_state::<AppConfigState>()
+                        .and_then(|st| st.0.lock().ok().map(|c| c.start_on_boot))
+                        .unwrap_or(false);
+                    if !should_sync {
+                        return;
+                    }
+                    if let Err(err) = commands::apply_start_on_boot(true) {
+                        let _ = handle.emit("autostart-sync-error", err);
+                    }
+                });
+            }
 
             // 窗口在 setup 前已按 tauri.conf.json 创建，此处恢复上次记忆的逻辑尺寸
             // （≥ 400×300 才生效；读取失败/无记录时保持配置默认值，静默跳过）
             if let Some(window) = app.get_webview_window("main") {
                 if let Some((w, h)) = load_window_size() {
                     let _ = window.set_size(tauri::LogicalSize::new(w, h));
+                }
+                // 开机自启拉起时静默藏到托盘（保留 WebView 以驱动 app.boot 的 auto_start_proxy）
+                if launched_from_autostart {
+                    let _ = window.hide();
                 }
             }
 
@@ -493,5 +553,47 @@ mod settings_tests {
         let py_cfg: AppConfig = serde_json::from_str(py).unwrap();
         assert_eq!(py_cfg.close_action, CloseAction::HideToTray);
         assert_eq!(py_cfg.port, 8787);
+    }
+
+    #[test]
+    fn save_app_settings_skips_unchanged_autostart_and_rolls_back_on_write_error() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        let lock = StdMutex::new(AppConfig::default());
+        let calls: Arc<StdMutex<Vec<bool>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        // 修改无关字段时不得调用注册表同步
+        let calls_c = Arc::clone(&calls);
+        let unchanged = AppConfig {
+            port: 9000,
+            ..AppConfig::default()
+        };
+        save_app_settings_with_sync(unchanged, &lock, |_| Ok(()), |v| {
+            calls_c.lock().unwrap().push(v);
+            Ok(())
+        })
+        .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // 切换 start_on_boot 后写盘失败必须回滚注册表且不篡改内存状态
+        let calls_c = Arc::clone(&calls);
+        let next = AppConfig {
+            start_on_boot: true,
+            port: 9001,
+            ..AppConfig::default()
+        };
+        let err = save_app_settings_with_sync(
+            next,
+            &lock,
+            |_| Err("disk full".into()),
+            |v| {
+                calls_c.lock().unwrap().push(v);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("disk full"));
+        assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+        assert!(!lock.lock().unwrap().start_on_boot);
+        assert_eq!(lock.lock().unwrap().port, 9000);
     }
 }

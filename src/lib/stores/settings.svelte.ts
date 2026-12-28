@@ -12,6 +12,7 @@ export const DEFAULT_CONFIG: Readonly<AppConfig> = Object.freeze({
   close_action: 'hide_to_tray',
   auto_start_proxy: false,
   auto_checkin_on_start: false,
+  start_on_boot: false,
   show_debug_console: false,
   port: 8787,
   desensitize: true,

@@ -36,6 +36,7 @@ windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    "Win32_System_Registry",
 ] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 

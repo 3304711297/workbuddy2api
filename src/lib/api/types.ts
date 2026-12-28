@@ -8,6 +8,7 @@ export interface AppConfig {
   close_action: CloseAction;
   auto_start_proxy: boolean;
   auto_checkin_on_start: boolean;
+  start_on_boot: boolean;
   show_debug_console: boolean;
   port: number;
   desensitize: boolean;
