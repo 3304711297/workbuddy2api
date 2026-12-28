@@ -66,7 +66,7 @@ export const checkin = {
       if (!runSeq.isCurrent(seq)) return null;
       if (!res || res.ok === false) {
         const msg = res?.error || '未知错误';
-        toast.push(`${auto ? '自动签到' : '一键签到'}失败: ${msg}`, 'error');
+        toast.push(`${auto ? '自动签到' : '一键签到'}失败: ${msg}`, auto ? 'warning' : 'error');
         return null;
       }
       lastResult = res;

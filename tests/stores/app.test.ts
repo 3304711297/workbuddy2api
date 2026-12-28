@@ -57,7 +57,11 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
       if (cmd === 'claim_initial_startup') return true;
       if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
       if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
-      if (cmd === 'accounts_list') return [];
+      if (cmd === 'accounts_list') {
+        return [
+          { uid: 'u1', nickname: 'Alice', is_active: true, token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
       if (cmd === 'proxy_checkin_claim_all') {
         return { ok: true, total: 1, claimed: 1, already_claimed: 0, event_ended: 0, failed: 0, results: [] };
       }
@@ -77,6 +81,28 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
       mockInvoke.mock.calls.filter(([cmd]) => cmd === 'proxy_checkin_claim_all').length
     ).toBe(1);
     expect(localStorage.getItem('workbuddy2api.auto_checkin_date')).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  test('0 账号时启动自动签到静默跳过：不发 claim_all 请求、不弹错误 Toast', async () => {
+    toast.clear();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'claim_initial_startup') return true;
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'proxy_health') return { status: 'ok', runtime_mode: 'Direct Proxy' };
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'app_update_resume') return null;
+      if (cmd === 'check_app_update') return { supported: true, update_available: false, commits: [] };
+      return {};
+    });
+
+    await app.boot();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith('proxy_checkin_claim_all', expect.anything());
+    expect(toast.list.some((t) => t.message.includes('自动签到'))).toBe(false);
   });
 
   test('同一天再次启动客户端时不重复自动签到', async () => {

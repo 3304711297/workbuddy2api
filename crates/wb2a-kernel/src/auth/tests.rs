@@ -496,3 +496,76 @@ async fn refresh_5xx_with_revoked_message_does_not_persist_invalid_reason() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn force_refresh_headers_for_uid_fails_closed_without_falling_back_to_active() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_uid_refresh_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&refresh_hits);
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(move || {
+            let h = Arc::clone(&hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "code": 0,
+                    "data": { "accessToken": "at-fresh", "refreshToken": "rt-fresh", "expiresIn": 3600 }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 1},
+                "account": {"uid": "u1"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(storage, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    let empty_err = mgr.force_refresh_headers_for_uid("").await.unwrap_err();
+    assert!(
+        empty_err.contains("UID"),
+        "空 UID 必须 fail-closed，不得回退 active_uid: {empty_err}"
+    );
+    let missing_err = mgr.force_refresh_headers_for_uid("ghost").await.unwrap_err();
+    assert!(
+        missing_err.contains("未找到账号"),
+        "缺失 UID 必须 fail-closed: {missing_err}"
+    );
+
+    // 0 账号场景同样不得回退刷新 active_uid
+    std::fs::write(
+        dir.join("accounts.json"),
+        serde_json::json!({"active_uid": "", "accounts": {}}).to_string(),
+    )
+    .unwrap();
+    let no_accounts_err = mgr.force_refresh_headers_for_uid("ghost").await.unwrap_err();
+    assert!(
+        no_accounts_err.contains("未找到账号"),
+        "accounts 为空时必须 fail-closed: {no_accounts_err}"
+    );
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        0,
+        "按 UID 刷新失败时不得静默刷新 active_uid 账号"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

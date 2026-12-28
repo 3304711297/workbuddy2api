@@ -74,6 +74,13 @@ function markAutoCheckinDone(): void {
 async function runAutoCheckinIfArmed(): Promise<void> {
   if (!autoCheckinArmed || autoCheckinStarted || !running) return;
   autoCheckinStarted = true;
+  // 未登录（0 账号）时静默跳过：不发 claim_all 请求，避免后端 503 弹出错误 Toast
+  try {
+    const accounts = await invokeTauri<AccountItem[]>('accounts_list', {});
+    if (!Array.isArray(accounts) || accounts.length === 0) return;
+  } catch {
+    return;
+  }
   const port = activePort ?? (settings.cfg.port || 8787);
   const res = await checkin.claimAll(port, { auto: true });
   if (!res) return;

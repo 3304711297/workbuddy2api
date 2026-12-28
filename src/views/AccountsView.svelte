@@ -277,7 +277,8 @@
     const res = await checkin.claimAll(app.effectivePort);
     if (res && app.running) {
       checkinSeq.invalidate();
-      await loadAll(true);
+      // 签到状态刷新由 $effect 监听 checkin.lastResult 触发，这里不再重复请求
+      await loadAll(false);
     }
   }
 
