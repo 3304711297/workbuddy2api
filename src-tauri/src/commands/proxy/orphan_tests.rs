@@ -42,6 +42,7 @@ pub(in crate::commands::proxy) mod test_helpers {
 mod process_kill_tests {
     use super::*;
     use super::test_helpers::{spawn_test_sleep_child};
+    use std::collections::HashMap;
 
     #[test]
     fn test_kill_process_tree_by_pid_nonexistent() {
@@ -111,6 +112,110 @@ mod process_kill_tests {
         table.insert(7000, ProcessLookup::NotFound);
         let lookup = |pid: u32| Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound));
         assert_eq!(climb_to_orphan_root_with(7001, lookup).unwrap(), Some(7001));
+    }
+
+    #[test]
+    fn legacy_python_backend_cmdline_detection() {
+        assert!(is_legacy_python_backend_cmdline(
+            r#""C:\Users\x\AppData\Local\workbuddy2api\runtime\python.exe" converter.py --port 8787"#
+        ));
+        assert!(is_legacy_python_backend_cmdline(
+            r"C:\Python311\python.exe -u converter.py --desensitize"
+        ));
+        assert!(is_legacy_python_backend_cmdline(
+            r"C:\Python311\pythonw.exe converter.py"
+        ));
+        assert!(!is_legacy_python_backend_cmdline(
+            "C:\\app\\workbuddy2api-core.exe --port 8787"
+        ));
+        assert!(!is_legacy_python_backend_cmdline("notepad.exe converter.py"));
+        assert!(!is_legacy_python_backend_cmdline("C:\\Python311\\python.exe main.py"));
+    }
+
+    #[test]
+    fn classify_listener_with_supports_kernel_legacy_and_other_owners() {
+        use super::orphan_killer::{classify_listener_with, PortOccupant, ProcessLookup};
+
+        // 孤儿内核：父进程已死
+        let mut table = HashMap::new();
+        table.insert(
+            100,
+            ProcessLookup::Alive {
+                cmdline: "C:\\app\\workbuddy2api-core.exe --port 8787".into(),
+                parent_pid: Some(50),
+            },
+        );
+        table.insert(50, ProcessLookup::NotFound);
+        let lookup = |pid: u32| Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound));
+        assert_eq!(
+            classify_listener_with(100, lookup).unwrap(),
+            PortOccupant::KernelOrphan { pid: 100 }
+        );
+
+        // 仍被存活 GUI 管理的内核：不杀，归类为占用
+        let mut table = HashMap::new();
+        table.insert(
+            101,
+            ProcessLookup::Alive {
+                cmdline: "C:\\app\\workbuddy2api-core.exe --port 8787".into(),
+                parent_pid: Some(60),
+            },
+        );
+        table.insert(
+            60,
+            ProcessLookup::Alive {
+                cmdline: "C:\\app\\workbuddy2api.exe".into(),
+                parent_pid: None,
+            },
+        );
+        let lookup = |pid: u32| Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound));
+        assert_eq!(
+            classify_listener_with(101, lookup).unwrap(),
+            PortOccupant::KernelManaged {
+                pid: 101,
+                label: "C:\\app\\workbuddy2api-core.exe".into(),
+            }
+        );
+
+        // 旧版 Python 后端
+        let mut table = HashMap::new();
+        table.insert(
+            102,
+            ProcessLookup::Alive {
+                cmdline: r#""C:\app\runtime\python.exe" converter.py --port 8787"#.into(),
+                parent_pid: Some(70),
+            },
+        );
+        table.insert(70, ProcessLookup::NotFound);
+        let lookup = |pid: u32| Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound));
+        assert_eq!(
+            classify_listener_with(102, lookup).unwrap(),
+            PortOccupant::LegacyPython { pid: 102 }
+        );
+
+        // 无关进程（nginx）：绝不误杀
+        let mut table = HashMap::new();
+        table.insert(
+            103,
+            ProcessLookup::Alive {
+                cmdline: "C:\\nginx\\nginx.exe -g daemon off;".into(),
+                parent_pid: Some(1),
+            },
+        );
+        let lookup = |pid: u32| Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound));
+        assert_eq!(
+            classify_listener_with(103, lookup).unwrap(),
+            PortOccupant::Other {
+                pid: 103,
+                label: "C:\\nginx\\nginx.exe".into(),
+            }
+        );
+
+        // 监听者瞬间消失 → 视为空闲
+        assert_eq!(
+            classify_listener_with(999, |_| Ok(ProcessLookup::NotFound)).unwrap(),
+            PortOccupant::Free
+        );
     }
 }
 

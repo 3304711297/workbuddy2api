@@ -114,9 +114,9 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     await vi.advanceTimersByTimeAsync(600);
     expect(mockInvoke).toHaveBeenCalledWith('proxy_health', { port: 8787 });
     resolveHealth({ status: 'ok' });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 12; i += 1) {
+      await Promise.resolve();
+    }
     expect(app.running).toBe(true);
     expect(app.canStart).toBe(false);
     expect(app.canStop).toBe(true);
@@ -484,6 +484,82 @@ describe('app store 生命周期、首次启动门控与并发守卫', () => {
     expect(app.canStop).toBe(true);
     expect(mockInvoke).not.toHaveBeenCalledWith('proxy_health', expect.anything());
     expect(toast.list.some((t) => t.type === 'error' && t.message.includes('重启未生效'))).toBe(true);
+  });
+
+  test('检测到缺少 kernel 字段的陈旧后端时自动清理并拉起当前内核，成功后提示已切换', async () => {
+    toast.clear();
+    const identity = { kernel: 'workbuddy2api-core', version: '0.5.2', build_sha: 'a'.repeat(40) };
+    let switched = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_kernel_identity') return identity;
+      if (cmd === 'proxy_health') {
+        return switched
+          ? { status: 'ok', runtime_mode: 'Direct Proxy', ...identity }
+          : { status: 'ok', authenticated: true };
+      }
+      if (cmd === 'proxy_start') {
+        switched = true;
+        return 'started(port 8787)';
+      }
+      if (cmd === 'accounts_list') return [];
+      if (cmd === 'proxy_stop') return 'stopped';
+      return {};
+    });
+
+    const ok = await app.checkHealth();
+    expect(ok).toBe(false);
+    expect(app.running).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockInvoke).toHaveBeenCalledWith('proxy_start', { port: 8787, desensitize: true });
+
+    await vi.advanceTimersByTimeAsync(600);
+    expect(app.running).toBe(true);
+    expect(
+      toast.list.some(
+        (t) => t.type === 'success' && t.message.includes('检测到旧版内核，已切换到当前版本')
+      )
+    ).toBe(true);
+  });
+
+  test('版本或 build_sha 不匹配的陈旧内核同样判定为陈旧，且每个会话只自动切换一次', async () => {
+    const identity = { kernel: 'workbuddy2api-core', version: '0.5.2', build_sha: 'a'.repeat(40) };
+    const stale = {
+      status: 'ok',
+      authenticated: true,
+      kernel: 'workbuddy2api-core',
+      version: '0.5.1',
+      build_sha: 'b'.repeat(40),
+    };
+    let startCalls = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'proxy_kernel_identity') return identity;
+      if (cmd === 'proxy_health') return stale;
+      if (cmd === 'proxy_start') {
+        startCalls += 1;
+        return 'started(port 8787)';
+      }
+      if (cmd === 'accounts_list') return [];
+      return {};
+    });
+
+    await app.checkHealth();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(startCalls).toBe(1);
+
+    const again = await app.checkHealth();
+    expect(again).toBe(false);
+    expect(app.running).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(startCalls).toBe(1);
   });
 });
 

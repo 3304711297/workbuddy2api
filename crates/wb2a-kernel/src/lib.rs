@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+/// 内核身份标识：`/health` 与 GUI 期望身份共用，用于区分本应用内核与陈旧后端
+pub const KERNEL_NAME: &str = "workbuddy2api-core";
+
 pub mod auth;
 pub mod billing;
 pub mod checkin;

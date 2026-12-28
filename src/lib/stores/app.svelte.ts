@@ -16,6 +16,22 @@ const HEALTH_POLL_INTERVAL_MS = 5000;
 const POST_ACTION_HEALTH_DELAY_MS = 600;
 const POST_ACTION_RETRY_DELAY_MS = 500;
 const POST_ACTION_MAX_RETRIES = 6;
+const STALE_SWITCH_TOAST = '检测到旧版内核，已切换到当前版本';
+
+interface HealthPayload {
+  status?: string;
+  mode?: string;
+  runtime_mode?: string;
+  kernel?: string;
+  version?: string;
+  build_sha?: string;
+}
+
+interface KernelIdentity {
+  kernel: string;
+  version: string;
+  build_sha: string;
+}
 
 let workspace = $state<Workspace>('overview');
 let modelsSub = $state<ModelsSub>('matrix');
@@ -43,6 +59,9 @@ let bootUpdateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenProxyStatus: (() => void) | null = null;
 let visibilityListener: (() => void) | null = null;
 let pollInFlight = false;
+let kernelIdentity: KernelIdentity | null = null;
+let staleSwitchAttempted = false;
+let staleSwitchToastPending = false;
 
 function setRunningState(next: boolean): void {
   if (running === next) return;
@@ -143,32 +162,131 @@ function parseHealthyStatus(res: { status?: string } | null | undefined): boolea
   return Boolean(res) && res?.status === 'ok';
 }
 
-function applyHealthyResult(
-  res: { mode?: string; runtime_mode?: string },
-  listeningPort: number
-): true {
+function isValidKernelIdentity(v: unknown): v is KernelIdentity {
+  if (!v || typeof v !== 'object') return false;
+  const o = v as Record<string, unknown>;
+  return (
+    typeof o.kernel === 'string' &&
+    o.kernel.length > 0 &&
+    typeof o.version === 'string' &&
+    o.version.length > 0 &&
+    typeof o.build_sha === 'string' &&
+    o.build_sha.length > 0
+  );
+}
+
+async function loadKernelIdentity(): Promise<KernelIdentity | null> {
+  if (kernelIdentity) return kernelIdentity;
+  try {
+    const res = await invokeTauri<unknown>('proxy_kernel_identity', {});
+    if (isValidKernelIdentity(res)) {
+      kernelIdentity = res;
+    }
+  } catch {
+    // 拿不到当前构建身份时不做陈旧判定（宁可漏判，不误判为陈旧）
+  }
+  return kernelIdentity;
+}
+
+function isStaleKernel(res: HealthPayload, expected: KernelIdentity | null): boolean {
+  if (!expected) return false;
+  return (
+    res.kernel !== expected.kernel ||
+    res.version !== expected.version ||
+    res.build_sha !== expected.build_sha
+  );
+}
+
+function applyHealthyResult(res: HealthPayload, listeningPort: number): true {
   awaitingPostActionHealth = false;
   activePort = listeningPort;
   writeStoredActivePort(listeningPort);
   setRunningState(true);
   runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
   lastHealthTime = formatNowTime();
+  if (staleSwitchToastPending) {
+    staleSwitchToastPending = false;
+    toast.push(STALE_SWITCH_TOAST, 'success');
+  }
   void refreshActiveAccountName();
   return true;
+}
+
+/// 端口有响应但身份缺失/不匹配：判定为陈旧后端，绝不谎报「运行中」。
+/// 每个 GUI 会话只自动清理并切换一次，避免异常情况下反复重启。
+function handleStaleKernel(listeningPort: number): false {
+  activePort = null;
+  writeStoredActivePort(null);
+  setRunningState(false);
+  runtimeModeLabel = '—';
+  if (!staleSwitchAttempted && !lifecyclePending) {
+    staleSwitchAttempted = true;
+    void switchStaleBackend(listeningPort);
+  }
+  return false;
+}
+
+async function switchStaleBackend(stalePort: number): Promise<void> {
+  clearPostActionTimer();
+  postActionGen += 1;
+  const gen = postActionGen;
+  healthSeq.invalidate();
+  lifecyclePending = true;
+  awaitingPostActionHealth = true;
+  staleSwitchToastPending = true;
+  const configuredPort = settings.cfg.port || 8787;
+  try {
+    if (stalePort !== configuredPort) {
+      try {
+        await invokeTauri('proxy_stop', { port: stalePort });
+      } catch {
+        // 旧端口清理失败不阻断：随后 proxy_start 的报错会如实呈现
+      }
+    }
+    if (gen !== postActionGen) return;
+    const msg = await invokeTauri<string>('proxy_start', {
+      port: settings.cfg.port,
+      desensitize: settings.cfg.desensitize,
+    });
+    if (gen !== postActionGen) return;
+    lifecyclePending = false;
+    const raw = String(msg ?? '');
+    if (raw.includes('already-running')) {
+      awaitingPostActionHealth = false;
+      staleSwitchToastPending = false;
+      postActionGen += 1;
+      toast.push('检测到旧版内核，但自动切换未生效，请手动重启反代服务', 'error');
+      return;
+    }
+    const startedMatch = raw.match(/started\(port\s+(\d+)\)/);
+    const startedPort = startedMatch ? Number(startedMatch[1]) : configuredPort;
+    if (Number.isInteger(startedPort)) {
+      activePort = startedPort;
+      writeStoredActivePort(startedPort);
+    }
+    schedulePostActionHealth(POST_ACTION_HEALTH_DELAY_MS, POST_ACTION_MAX_RETRIES);
+  } catch (err) {
+    if (gen !== postActionGen) return;
+    lifecyclePending = false;
+    awaitingPostActionHealth = false;
+    staleSwitchToastPending = false;
+    toast.push(`检测到旧版内核，自动切换失败: ${String(err)}`, 'error');
+  }
 }
 
 async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolean> {
   const seq = healthSeq.next();
   const configuredPort = settings.cfg.port || 8787;
   try {
-    const res = await invokeTauri<{
-      status?: string;
-      mode?: string;
-      runtime_mode?: string;
-    }>('proxy_health', { port: configuredPort });
+    const res = await invokeTauri<HealthPayload>('proxy_health', { port: configuredPort });
     if (!healthSeq.isCurrent(seq)) return running;
 
     if (parseHealthyStatus(res)) {
+      const expected = await loadKernelIdentity();
+      if (!healthSeq.isCurrent(seq)) return running;
+      if (isStaleKernel(res, expected)) {
+        return handleStaleKernel(configuredPort);
+      }
       return applyHealthyResult(res, configuredPort);
     }
   } catch {
@@ -179,14 +297,15 @@ async function runHealthCheck(preserveAwaitingOnFailure = false): Promise<boolea
   const fallbackPort = activePort ?? readStoredActivePort();
   if (fallbackPort !== null && fallbackPort !== configuredPort) {
     try {
-      const fallbackRes = await invokeTauri<{
-        status?: string;
-        mode?: string;
-        runtime_mode?: string;
-      }>('proxy_health', { port: fallbackPort });
+      const fallbackRes = await invokeTauri<HealthPayload>('proxy_health', { port: fallbackPort });
       if (!healthSeq.isCurrent(seq)) return running;
 
       if (parseHealthyStatus(fallbackRes)) {
+        const expected = await loadKernelIdentity();
+        if (!healthSeq.isCurrent(seq)) return running;
+        if (isStaleKernel(fallbackRes, expected)) {
+          return handleStaleKernel(fallbackPort);
+        }
         return applyHealthyResult(fallbackRes, fallbackPort);
       }
     } catch {
@@ -385,6 +504,7 @@ export const app = {
     clearPostActionTimer();
     postActionGen += 1;
     healthSeq.invalidate();
+    staleSwitchToastPending = false;
     lifecyclePending = true;
     awaitingPostActionHealth = true;
 
@@ -439,6 +559,7 @@ export const app = {
     clearPostActionTimer();
     postActionGen += 1;
     healthSeq.invalidate();
+    staleSwitchToastPending = false;
     lifecyclePending = true;
 
     try {
@@ -464,6 +585,7 @@ export const app = {
     clearPostActionTimer();
     postActionGen += 1;
     healthSeq.invalidate();
+    staleSwitchToastPending = false;
     lifecyclePending = true;
     awaitingPostActionHealth = true;
 
@@ -632,5 +754,8 @@ export const app = {
     activeAccountName = '';
     lastHealthTime = '';
     runtimeModeLabel = '—';
+    kernelIdentity = null;
+    staleSwitchAttempted = false;
+    staleSwitchToastPending = false;
   },
 };

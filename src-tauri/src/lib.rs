@@ -339,6 +339,7 @@ pub fn run_app() {
             commands::proxy_stop,
             commands::proxy_restart,
             commands::proxy_health,
+            commands::proxy_kernel_identity,
             commands::proxy_rate_limit,
             commands::proxy_checkin_claim,
             commands::proxy_checkin_status,

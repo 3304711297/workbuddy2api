@@ -70,10 +70,11 @@ test('两个日志文件共用同一轮转实现（参数化路径/阈值/保留
 test('轮转必须在 spawn 内核之前，且失败不得阻断启动', () => {
   // 剥离注释后断言（说明性注释里提到函数名不算接线）
   const code = PROXY_CODE;
-  const start = code.indexOf('pub fn proxy_start(');
+  const startMatch = /pub (?:async )?fn proxy_start\(/.exec(code);
+  const start = startMatch ? startMatch.index : -1;
   assert.ok(start > -1, '未找到 proxy_start');
   const body = code.slice(start, code.indexOf('\n}\n', start));
-  const rotateAt = body.indexOf('rotate_all_logs_if_oversized();');
+  const rotateAt = body.search(/rotate_all_logs_if_oversized\(\);/);
   const spawnAt = body.indexOf('.spawn()');
   assert.ok(rotateAt > -1, 'proxy_start 未在启动前轮转日志');
   assert.ok(spawnAt > -1, '未找到 spawn 调用');
