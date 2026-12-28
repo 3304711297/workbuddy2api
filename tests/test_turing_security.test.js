@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 
-const { looksLikeSdk } = require(path.join(rootDir, 'turing_helper.cjs'));
+const { looksLikeSdk, findNativeNode } = require(path.join(rootDir, 'turing_helper.cjs'));
 
 test('Turing SDK 供应链安全严格校验测试', async (t) => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turing-sec-test-'));
@@ -22,14 +22,38 @@ test('Turing SDK 供应链安全严格校验测试', async (t) => {
     } catch (_) {}
   });
 
-  await t.test('1. 缺少 index.cjs 入口无论如何都拒绝', () => {
-    const d = path.join(tmpBase, 'no-index');
+  await t.test('1. 缺少 index.cjs 且无 turing_sdk*.node（含任意 .node）无论如何都拒绝', () => {
+    const d = path.join(tmpBase, 'no-index-no-turing-node');
     fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'turing-fake' }));
-    fs.writeFileSync(path.join(d, 'turing_sdk.node'), '');
+    fs.writeFileSync(path.join(d, 'evil.node'), '');
 
     assert.strictEqual(looksLikeSdk(d, true), false);
     assert.strictEqual(looksLikeSdk(d, false), false);
+    assert.strictEqual(findNativeNode(d), null);
+  });
+
+  await t.test('1b. 裸 turing_sdk.node 回落：严格模式仍须含 Turing 标识或官方 DLL，宽松模式放行', () => {
+    const unmarked = path.join(tmpBase, 'bare-node-unmarked');
+    fs.mkdirSync(unmarked, { recursive: true });
+    fs.writeFileSync(path.join(unmarked, 'turing_sdk.node'), '');
+    fs.writeFileSync(path.join(unmarked, 'package.json'), JSON.stringify({ name: 'random-lib' }));
+    assert.strictEqual(looksLikeSdk(unmarked, true), false);
+    assert.strictEqual(looksLikeSdk(unmarked, false), true);
+
+    const validBare = path.join(tmpBase, 'bare-node-valid');
+    fs.mkdirSync(path.join(validBare, 'build', 'Release'), { recursive: true });
+    const nodePath = path.join(validBare, 'build', 'Release', 'turing_sdk.node');
+    fs.writeFileSync(nodePath, '');
+    fs.writeFileSync(path.join(validBare, 'package.json'), JSON.stringify({ name: 'workbuddy-turing-sdk' }));
+    assert.strictEqual(looksLikeSdk(validBare, true), true);
+    assert.strictEqual(findNativeNode(validBare), nodePath);
+
+    const dllBare = path.join(tmpBase, 'bare-node-dll');
+    fs.mkdirSync(dllBare, { recursive: true });
+    fs.writeFileSync(path.join(dllBare, 'turing_sdk.node'), '');
+    fs.writeFileSync(path.join(dllBare, 'TuringShieldSDK.dll'), '');
+    assert.strictEqual(looksLikeSdk(dllBare, true), true);
   });
 
   await t.test('2. 假冒目录：含 index.cjs + turing_sdk.node + 无 Turing 标识的 package.json，严格模式必须拦截！', () => {

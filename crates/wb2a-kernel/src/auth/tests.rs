@@ -638,3 +638,86 @@ async fn force_refresh_headers_for_uid_fails_closed_without_falling_back_to_acti
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_heartbeat_respects_toggle_interval_clamp_and_never_marks_invalid() {
+    use axum::http::StatusCode;
+    assert_eq!(clamp_heartbeat_interval_secs(None), 3600);
+    assert_eq!(clamp_heartbeat_interval_secs(Some(1)), 10);
+    assert_eq!(clamp_heartbeat_interval_secs(Some(9999)), 3600);
+    assert_eq!(clamp_heartbeat_interval_secs(Some(3554)), 3554);
+
+    let dir = std::env::temp_dir().join(format!("wb2a_hb_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h_c = Arc::clone(&hits);
+    let f_c = Arc::clone(&fail_mode);
+    let app = Router::new().route(
+        "/v2/plugin/auth/sessions/heartbeat",
+        post(move || {
+            let h = Arc::clone(&h_c);
+            let f = Arc::clone(&f_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if f.load(Ordering::SeqCst) {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "boom"})))
+                } else {
+                    (StatusCode::OK, Json(serde_json::json!({"next_heartbeat_seconds": 3554})))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {"accessToken": "at1", "refreshToken": "rt1", "expiresAt": 9_999_999_999_999i64, "domain": "www.codebuddy.cn"},
+                "account": {"uid": "u1"}
+            },
+            "u2_bad": {
+                "auth": {"accessToken": "at2", "invalidReason": "revoked"},
+                "account": {"uid": "u2_bad"}
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"session_heartbeat":false}"#).unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(storage, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    let mut due = std::collections::HashMap::new();
+    // 默认关闭：零请求
+    mgr.heartbeat_all_active(10_000, &mut due).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 热开启：只打健康账号 u1，跳过 invalidReason 账号 u2_bad
+    std::fs::write(dir.join("settings.json"), r#"{"session_heartbeat":true}"#).unwrap();
+    mgr.heartbeat_all_active(10_000, &mut due).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(due.get("u1").copied(), Some(10_000 + 3554 * 1000));
+
+    // 未到点不重发
+    mgr.heartbeat_all_active(10_000 + 120_000, &mut due).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 失败退避 300s，且绝不写 invalidReason
+    fail_mode.store(true, Ordering::SeqCst);
+    mgr.heartbeat_all_active(10_000 + 3554 * 1000, &mut due).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(due.get("u1").copied(), Some(10_000 + 3554 * 1000 + 300 * 1000));
+    let (_, after) = mgr.read_all_accounts(true);
+    assert!(after["u1"]["auth"].get("invalidReason").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

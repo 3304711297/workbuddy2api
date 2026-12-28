@@ -199,10 +199,16 @@ fn package_json_marks_turing(dir: &Path) -> bool {
 }
 
 /// Validate whether `dir` looks like a legitimate Turing SDK directory.
-/// When `strict = true`, `index.cjs` alone is rejected and either `TuringShieldSDK.dll`
-/// or (`turing[_-]?sdk*.node` + Turing metadata in `package.json`) is required.
+/// Accepts `index.cjs` (preferred) or bare `turing[_-]?sdk*.node` fallback.
+/// When `strict = true`, either `TuringShieldSDK.dll` or (`turing[_-]?sdk*.node` + Turing metadata in `package.json`) is required.
 pub fn looks_like_sdk(dir: &Path, strict: bool) -> bool {
-    if !dir.is_dir() || !dir.join("index.cjs").is_file() {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_index = dir.join("index.cjs").is_file();
+    let has_native = dir_has_turing_node_binary(dir)
+        || dir_has_turing_node_binary(&dir.join("build").join("Release"));
+    if !has_index && !has_native {
         return false;
     }
     if !strict {
@@ -211,8 +217,6 @@ pub fn looks_like_sdk(dir: &Path, strict: bool) -> bool {
     if dir_contains_ignore_case(dir, "TuringShieldSDK.dll") {
         return true;
     }
-    let has_native = dir_has_turing_node_binary(dir)
-        || dir_has_turing_node_binary(&dir.join("build").join("Release"));
     has_native && package_json_marks_turing(dir)
 }
 
@@ -852,14 +856,22 @@ mod tests {
         let latest_domestic = make_ver("5.13.2", Some("domestic"));
         let _overseas = make_ver("5.13.4", Some("overseas"));
 
-        // 无 index.cjs 的目录仍须严格/宽松双拒
-        let no_index = sandbox.join("bare-node");
-        std::fs::create_dir_all(&no_index).unwrap();
-        std::fs::write(no_index.join("turing_sdk.node"), "").unwrap();
-        std::fs::write(no_index.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#)
+        // 仅含任意非 turing .node（无 index.cjs）仍须严格/宽松双拒；合规裸 turing_sdk.node 允许回落
+        let evil_node = sandbox.join("evil-bare-node");
+        std::fs::create_dir_all(&evil_node).unwrap();
+        std::fs::write(evil_node.join("evil.node"), "").unwrap();
+        std::fs::write(evil_node.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#)
             .unwrap();
-        assert!(!looks_like_sdk(&no_index, true));
-        assert!(!looks_like_sdk(&no_index, false));
+        assert!(!looks_like_sdk(&evil_node, true));
+        assert!(!looks_like_sdk(&evil_node, false));
+
+        let bare_valid = sandbox.join("bare-node");
+        std::fs::create_dir_all(&bare_valid).unwrap();
+        std::fs::write(bare_valid.join("turing_sdk.node"), "").unwrap();
+        std::fs::write(bare_valid.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#)
+            .unwrap();
+        assert!(looks_like_sdk(&bare_valid, true));
+        assert!(looks_like_sdk(&bare_valid, false));
 
         let env = SdkSearchEnv {
             explicit_sdk_dir: None,
@@ -959,5 +971,31 @@ mod tests {
         );
         assert_eq!(dom_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ov_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn looks_like_sdk_allows_verified_bare_node_and_rejects_unmarked_node() {
+        let sandbox =
+            std::env::temp_dir().join(format!("wb2a_bare_node_{}", Uuid::new_v4().simple()));
+        let unmarked = sandbox.join("unmarked");
+        std::fs::create_dir_all(&unmarked).unwrap();
+        std::fs::write(unmarked.join("turing_sdk.node"), "").unwrap();
+        std::fs::write(unmarked.join("package.json"), r#"{"name":"unrelated"}"#).unwrap();
+        assert!(!looks_like_sdk(&unmarked, true));
+        assert!(looks_like_sdk(&unmarked, false));
+
+        let random = sandbox.join("random");
+        std::fs::create_dir_all(&random).unwrap();
+        std::fs::write(random.join("evil.node"), "").unwrap();
+        assert!(!looks_like_sdk(&random, true));
+        assert!(!looks_like_sdk(&random, false));
+
+        let valid_bare = sandbox.join("valid-bare");
+        std::fs::create_dir_all(valid_bare.join("build").join("Release")).unwrap();
+        std::fs::write(valid_bare.join("build").join("Release").join("turing_sdk.node"), "").unwrap();
+        std::fs::write(valid_bare.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#).unwrap();
+        assert!(looks_like_sdk(&valid_bare, true));
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

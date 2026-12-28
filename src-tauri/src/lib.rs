@@ -105,6 +105,9 @@ pub struct AppConfig {
     /// 是否向国际版（workbuddy.ai）账号发送本机 Turing SDK 的 X-Device-Token（默认关闭，防国内变体错配与跨号关联）
     #[serde(default)]
     pub device_token_intl: bool,
+    /// 低频会话保活心跳（POST /v2/plugin/auth/sessions/heartbeat，默认关闭，即时生效）
+    #[serde(default)]
+    pub session_heartbeat: bool,
 }
 
 fn default_listen_host() -> String {
@@ -168,6 +171,7 @@ impl Default for AppConfig {
             snapshots: default_snapshots(),
             snapshots_keep: default_snapshots_keep(),
             device_token_intl: false,
+            session_heartbeat: false,
         }
     }
 }

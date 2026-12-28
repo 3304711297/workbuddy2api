@@ -26,6 +26,7 @@ export const DEFAULT_CONFIG: Readonly<AppConfig> = Object.freeze({
   snapshots: true,
   snapshots_keep: 200,
   device_token_intl: false,
+  session_heartbeat: false,
 });
 
 const MODEL_LIST_MODE_NOTES: Record<ModelListMode, string> = {

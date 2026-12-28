@@ -2,6 +2,7 @@
 
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -9,6 +10,18 @@ use tokio_util::sync::CancellationToken;
 use wb2a_types::accounts::upstream_base_for;
 
 use crate::storage::{now_epoch_ms, LogLevel};
+
+const SESSION_HEARTBEAT_PATH: &str = "/v2/plugin/auth/sessions/heartbeat";
+const HEARTBEAT_MIN_SECS: i64 = 10;
+const HEARTBEAT_MAX_SECS: i64 = 3600;
+const HEARTBEAT_DEFAULT_SECS: i64 = 3600;
+const HEARTBEAT_FAIL_BACKOFF_SECS: i64 = 300;
+const HEARTBEAT_TIMEOUT_SECS: u64 = 15;
+
+pub(crate) fn clamp_heartbeat_interval_secs(raw: Option<i64>) -> i64 {
+    raw.map(|v| v.clamp(HEARTBEAT_MIN_SECS, HEARTBEAT_MAX_SECS))
+        .unwrap_or(HEARTBEAT_DEFAULT_SECS)
+}
 
 use super::accounts::{CredentialManager, RefreshError};
 use super::helpers::{
@@ -437,6 +450,108 @@ impl CredentialManager {
             }
         }
     }
+
+    /// 热读 `settings.json.session_heartbeat`（默认关闭），开启后按上游
+    /// `next_heartbeat_seconds`（钳位 10..=3600s）低频发送 `sessions/heartbeat`。
+    /// 心跳失败仅退避 5 分钟，绝不标记 `invalidReason`。
+    pub async fn heartbeat_all_active(
+        &self,
+        now_ms: i64,
+        next_due_ms: &mut HashMap<String, i64>,
+    ) {
+        let enabled = self
+            .storage
+            .load_app_settings(false)
+            .get("session_heartbeat")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let accounts = self.list_all_accounts();
+        next_due_ms.retain(|uid, _| accounts.iter().any(|(u, _)| u == uid));
+        for (uid, sess) in accounts {
+            if let Some(&due) = next_due_ms.get(&uid) {
+                if now_ms < due {
+                    continue;
+                }
+            }
+            let Some(auth) = sess.get("auth") else { continue };
+            if auth
+                .get("invalidReason")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            let Some(access_tok) = auth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let domain = auth
+                .get("domain")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("www.codebuddy.cn");
+            let ua = super::helpers::user_agent_for(Some(domain), self.ua_override.as_deref());
+            let base = self
+                .refresh_base_override
+                .as_deref()
+                .unwrap_or_else(|| upstream_base_for(auth));
+            let url = format!("{base}{SESSION_HEARTBEAT_PATH}");
+            let resp = self
+                .client
+                .post(&url)
+                .timeout(Duration::from_secs(HEARTBEAT_TIMEOUT_SECS))
+                .header("Authorization", format!("Bearer {access_tok}"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("X-User-Id", &uid)
+                .header("X-Domain", domain)
+                .header("User-Agent", ua)
+                .json(&serde_json::json!({}))
+                .send()
+                .await;
+            let short_uid: String = uid.chars().take(8).collect();
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    let body: Value = r.json().await.unwrap_or(Value::Null);
+                    let next_secs = clamp_heartbeat_interval_secs(
+                        body.get("next_heartbeat_seconds").and_then(Value::as_i64),
+                    );
+                    next_due_ms.insert(uid, now_ms.saturating_add(next_secs * 1000));
+                    self.storage.write_log(
+                        LogLevel::Info,
+                        &format!("💓 会话保活心跳成功 {short_uid}（{domain}），下次 {next_secs}s 后"),
+                    );
+                }
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    next_due_ms.insert(
+                        uid,
+                        now_ms.saturating_add(HEARTBEAT_FAIL_BACKOFF_SECS * 1000),
+                    );
+                    self.storage.write_log(
+                        LogLevel::Info,
+                        &format!("⚠️ 会话保活心跳 HTTP {status} {short_uid}（{domain}），退避 {HEARTBEAT_FAIL_BACKOFF_SECS}s"),
+                    );
+                }
+                Err(e) => {
+                    next_due_ms.insert(
+                        uid,
+                        now_ms.saturating_add(HEARTBEAT_FAIL_BACKOFF_SECS * 1000),
+                    );
+                    self.storage.write_log(
+                        LogLevel::Info,
+                        &format!("⚠️ 会话保活心跳网络失败 {short_uid}（{domain}）：{e}，退避 {HEARTBEAT_FAIL_BACKOFF_SECS}s"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub struct BackgroundTokenRefresher {
@@ -449,11 +564,13 @@ impl BackgroundTokenRefresher {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let handle = tokio::spawn(async move {
+            let mut heartbeat_due = HashMap::new();
             loop {
                 tokio::select! {
                     _ = token.cancelled() => break,
                     _ = tokio::time::sleep(interval) => {
                         cred.refresh_all_expiring(threshold_secs).await;
+                        cred.heartbeat_all_active(now_epoch_ms(), &mut heartbeat_due).await;
                     }
                 }
             }

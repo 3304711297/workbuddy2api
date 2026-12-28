@@ -10,8 +10,8 @@ use crate::storage::{now_epoch_ms, sanitize_log_text, truncate_text, KernelPaths
 
 const DEFAULT_DOMAIN: &str = "www.codebuddy.cn";
 const INTL_DOMAIN: &str = "www.workbuddy.ai";
-const DEFAULT_UA_CN: &str = "CLI/2.63.2 CodeBuddy/2.63.2";
-const DEFAULT_UA_INTL: &str = "WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/5.5.2";
+const DEFAULT_UA_CN: &str = "CLI/2.185.0 CodeBuddy/2.185.0";
+const DEFAULT_UA_INTL: &str = "WorkBuddy/5.13.4 WorkBuddy AI/5.13.4 CLI/2.185.0";
 
 pub fn user_agent_for(domain: Option<&str>, ua_override: Option<&str>) -> String {
     if let Some(ov) = ua_override.map(str::trim).filter(|s| !s.is_empty()) {

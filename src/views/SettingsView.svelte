@@ -230,6 +230,21 @@
     }
   }
 
+  async function toggleSessionHeartbeat(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ session_heartbeat: el.checked });
+    if (ok) {
+      toast.push(
+        el.checked
+          ? '已开启低频会话保活心跳（即时生效）'
+          : '已关闭低频会话保活心跳（即时生效）',
+        'success'
+      );
+    } else {
+      el.checked = settings.cfg.session_heartbeat;
+    }
+  }
+
   async function changeModelListMode(e: Event) {
     const el = e.currentTarget as HTMLSelectElement;
     const mode = el.value as ModelListMode;
@@ -542,6 +557,24 @@
             type="checkbox"
             checked={settings.cfg.device_token_intl}
             onchange={(e) => void toggleDeviceTokenIntl(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-session-heartbeat" class="form-info">
+          <div class="form-label">低频会话保活心跳（即时生效）</div>
+          <div class="form-hint">
+            默认关闭：开启后按上游 <code>next_heartbeat_seconds</code>（10–3600s，实测约 1 小时）发送低频 <code>sessions/heartbeat</code>，用于缓解闲置会话 <code>12153</code> 吊销；失败退避 5 分钟且绝不标记账号失效。
+          </div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-session-heartbeat"
+            type="checkbox"
+            checked={settings.cfg.session_heartbeat}
+            onchange={(e) => void toggleSessionHeartbeat(e)}
           />
           <span class="switch-track"></span>
         </label>

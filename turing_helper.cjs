@@ -34,14 +34,33 @@ const REL_SDK_PATHS = [
   "resources/native/turing-sdk",
 ];
 
-// SDK 目录校验：index.cjs 必须存在（require 的入口）。
-// strict=true（自动发现）：入口 + 官方 SDK 强特征双重确认，防止"目录恰好有个 index.cjs 就被 require 执行"的本地供应链风险。
-// strict=false（仅用于用户显式 WORKBUDDY_TURING_SDK_DIR 路径）：入口存在即接受（用户显式信任）。
+// 查找 turing[_-]?sdk*.node 原生绑定文件（根目录或 build/Release 子目录）
+function findNativeNode(dir) {
+  const scanDirs = [dir, path.join(dir, "build", "Release")];
+  for (const d of scanDirs) {
+    try {
+      const ents = fs.readdirSync(d).sort();
+      const hit = ents.find((n) => /^turing[_-]?sdk.*\.node$/i.test(n));
+      if (hit) return path.join(d, hit);
+    } catch (_) {
+      // ignore missing subdir
+    }
+  }
+  return null;
+}
+
+// SDK 目录校验：优先 index.cjs；缺失时允许回落到裸 turing[_-]?sdk*.node。
+// strict=true（自动发现）：必须满足官方 SDK 强特征（TuringShieldSDK.dll 或 package.json 含 turing 标识），
+//   且无 index.cjs 时必须含 turing[_-]?sdk*.node，防止任意目录/伪造 .node 被 require 执行。
+// strict=false（仅用于用户显式 WORKBUDDY_TURING_SDK_DIR 路径）：存在 index.cjs 或 turing[_-]?sdk*.node 即接受。
 function looksLikeSdk(dir, strict) {
   try {
     const ents = fs.readdirSync(dir);
     const has = (re) => ents.some((n) => re.test(n));
-    if (!has(/^index\.cjs$/i)) return false; // require(目录) 的入口文件
+    const hasIndex = has(/^index\.cjs$/i);
+    const nativeNode = findNativeNode(dir);
+    const hasNative = Boolean(nativeNode);
+    if (!hasIndex && !hasNative) return false;
     if (!strict) return true;
     // 原生模块/DLL 可能在根目录，也可能在 build/Release 子目录（桌面端实际布局）
     const scanDirs = [dir, path.join(dir, "build", "Release")];
@@ -52,7 +71,6 @@ function looksLikeSdk(dir, strict) {
         return false;
       }
     };
-    const hasNative = scanDirs.some((d) => hasIn(d, /turing[_-]?sdk.*\.node$/i));
     let pkgOk = false;
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
@@ -239,7 +257,16 @@ if (require.main === module) {
 
   let turing;
   try {
-    turing = require(sdkDir);
+    const indexPath = path.join(sdkDir, "index.cjs");
+    if (fs.existsSync(indexPath)) {
+      turing = require(sdkDir);
+    } else {
+      const nativeNode = findNativeNode(sdkDir);
+      if (!nativeNode) {
+        throw new Error("missing index.cjs and turing_sdk*.node");
+      }
+      turing = require(nativeNode);
+    }
   } catch (e) {
     process.stderr.write("require turing sdk failed: " + (e && e.message ? e.message : String(e)) + "\n");
     process.stderr.write("SDK dir: " + sdkDir + "\n");
@@ -297,5 +324,5 @@ if (require.main === module) {
     }
   })();
 } else {
-  module.exports = { looksLikeSdk, collectCandidateDirs, findSdkDir };
+  module.exports = { looksLikeSdk, findNativeNode, collectCandidateDirs, findSdkDir };
 }
