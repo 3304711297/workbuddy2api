@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const ENV_KEY: &str = "WORKBUDDY_AT_REST_KEY";
 pub const ENV_EXE: &str = "WORKBUDDY_APP_EXECUTABLE";
+pub const ENV_DRIVES: &str = "WORKBUDDY_TURING_DRIVES";
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -152,12 +153,138 @@ fn list_sorted_version_dirs(parent: &Path, prefix_filter: Option<&str>) -> Vec<P
     items.into_iter().map(|(_, _, p)| p).collect()
 }
 
-/// Return desktop executable candidate paths on Windows (versioned `*-app.exe` preferred).
-pub fn desktop_candidates() -> Vec<PathBuf> {
+fn parse_drive_letters(raw: &str) -> Vec<char> {
+    let mut drives = Vec::new();
+    for tok in raw.split([',', ';', ' ', '\t', '\r', '\n']) {
+        let trimmed = tok.trim();
+        if let Some(ch) = trimmed.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+            let upper = ch.to_ascii_uppercase();
+            if !drives.contains(&upper) {
+                drives.push(upper);
+            }
+        }
+    }
+    drives
+}
+
+fn is_workbuddy_desktop_display_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("workbuddy") && !lower.contains("workbuddy2api")
+}
+
+fn parse_uninstall_install_root(
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(loc) = install_location.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = loc.trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let mut s = display_icon?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        s = rest.split('"').next().unwrap_or("").trim();
+    } else if let Some((path_part, idx_part)) = s.rsplit_once(',') {
+        let idx = idx_part.trim();
+        if !idx.is_empty()
+            && idx
+                .strip_prefix('-')
+                .unwrap_or(idx)
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            s = path_part.trim();
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let p = Path::new(s);
+    if p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    Some(p.to_path_buf())
+}
+
+#[cfg(target_os = "windows")]
+fn uninstall_install_roots() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    let mut roots = Vec::new();
+    let hives = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    for (hive, subkey) in hives {
+        let Ok(parent) = RegKey::predef(hive).open_subkey_with_flags(subkey, KEY_READ) else {
+            continue;
+        };
+        for name in parent.enum_keys().flatten() {
+            let Ok(entry) = parent.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            let display_name: String = match entry.get_value("DisplayName") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if !is_workbuddy_desktop_display_name(&display_name) {
+                continue;
+            }
+            let install_location: Option<String> = entry.get_value("InstallLocation").ok();
+            let display_icon: Option<String> = entry.get_value("DisplayIcon").ok();
+            if let Some(root) = parse_uninstall_install_root(
+                install_location.as_deref(),
+                display_icon.as_deref(),
+            ) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(not(target_os = "windows"))]
+fn uninstall_install_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn push_unique_path(
+    out: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    cand: PathBuf,
+) {
+    let key = cand
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if seen.insert(key) {
+        out.push(cand);
+    }
+}
+
+fn standard_env_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let app_names = ["WorkBuddy-app.exe", "WorkBuddyAI-app.exe"];
-    let root_names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
-    let mut bases = Vec::new();
     for env_name in [
         "LOCALAPPDATA",
         "APPDATA",
@@ -166,31 +293,87 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
         "USERPROFILE",
     ] {
         if let Some(root) = wb2a_types::env_nonempty(env_name) {
-            for name in ["WorkBuddy", "workbuddy", "WorkBuddyAI", "workbuddyai"] {
-                bases.push(Path::new(&root).join(name));
-                bases.push(Path::new(&root).join("Programs").join(name));
-            }
-        }
-    }
-    for base in bases {
-        for ver_dir in list_sorted_version_dirs(&base.join("versions"), None) {
-            for exe in app_names {
-                out.push(ver_dir.join(exe));
-            }
-            if ver_dir.join("resources").is_dir() {
-                for exe in ["WorkBuddy.exe", "WorkBuddyAI.exe"] {
-                    out.push(ver_dir.join(exe));
-                }
-            }
-        }
-        for exe in app_names {
-            out.push(base.join(exe));
-        }
-        for exe in root_names {
-            out.push(base.join(exe));
+            out.push(PathBuf::from(root));
         }
     }
     out
+}
+
+/// Build candidate desktop executable paths from explicit roots, optional `WORKBUDDY_TURING_DRIVES`,
+/// and exact Windows Uninstall registry install directories.
+/// Blind drive-root scanning stays disabled unless `drives` is explicitly provided.
+pub fn desktop_candidates_from_env(
+    env_roots: &[PathBuf],
+    drives: Option<&str>,
+    registry_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let app_dirs = ["WorkBuddy", "workbuddy", "WorkBuddyAI", "workbuddyai"];
+    let app_names = ["WorkBuddy-app.exe", "WorkBuddyAI-app.exe"];
+    let root_names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
+
+    let mut bases = Vec::new();
+    let mut seen_bases = std::collections::HashSet::new();
+    for root in env_roots {
+        for name in app_dirs {
+            push_unique_path(&mut bases, &mut seen_bases, root.join(name));
+            push_unique_path(
+                &mut bases,
+                &mut seen_bases,
+                root.join("Programs").join(name),
+            );
+        }
+    }
+    if let Some(drives_raw) = drives.filter(|s| !s.trim().is_empty()) {
+        for drive in parse_drive_letters(drives_raw) {
+            let root = PathBuf::from(format!("{drive}:\\"));
+            for name in app_dirs {
+                push_unique_path(&mut bases, &mut seen_bases, root.join(name));
+                push_unique_path(
+                    &mut bases,
+                    &mut seen_bases,
+                    root.join("Programs").join(name),
+                );
+            }
+        }
+    }
+    for root in registry_roots {
+        push_unique_path(&mut bases, &mut seen_bases, root.clone());
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Pass 1: versioned Electron binaries across ALL bases (never let a root stub shadow them).
+    for base in &bases {
+        for ver_dir in list_sorted_version_dirs(&base.join("versions"), None) {
+            for exe in app_names {
+                push_unique_path(&mut out, &mut seen, ver_dir.join(exe));
+            }
+            if ver_dir.join("resources").is_dir() {
+                for exe in ["WorkBuddy.exe", "WorkBuddyAI.exe"] {
+                    push_unique_path(&mut out, &mut seen, ver_dir.join(exe));
+                }
+            }
+        }
+    }
+    // Pass 2: root executables as fallback.
+    for base in &bases {
+        for exe in app_names {
+            push_unique_path(&mut out, &mut seen, base.join(exe));
+        }
+        for exe in root_names {
+            push_unique_path(&mut out, &mut seen, base.join(exe));
+        }
+    }
+    out
+}
+
+/// Return desktop executable candidate paths on Windows (versioned `*-app.exe` preferred).
+/// Scans standard env locations, optional `WORKBUDDY_TURING_DRIVES`, and exact Uninstall registry entries.
+pub fn desktop_candidates() -> Vec<PathBuf> {
+    let env_roots = standard_env_roots();
+    let drives = wb2a_types::env_nonempty(ENV_DRIVES);
+    let registry_roots = uninstall_install_roots();
+    desktop_candidates_from_env(&env_roots, drives.as_deref(), &registry_roots)
 }
 
 /// Locate the installed WorkBuddy desktop executable if present.
@@ -419,7 +602,8 @@ mod tests {
 
     #[test]
     fn desktop_candidates_omits_drive_root_scan_while_keeping_env_locations() {
-        let cands = desktop_candidates();
+        let env_roots = standard_env_roots();
+        let cands = desktop_candidates_from_env(&env_roots, None, &[]);
         assert!(!cands.is_empty());
         #[cfg(target_os = "windows")]
         {
@@ -441,6 +625,69 @@ mod tests {
                 "standard env-based desktop candidates should remain"
             );
         }
+    }
+
+    #[test]
+    fn desktop_candidates_includes_explicit_drives_and_registry_roots_with_versioned_first() {
+        let tmp = std::env::temp_dir().join(format!("wb2a_atrest_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let reg_root = tmp.join("WorkBuddyAI");
+        let ver_dir = reg_root.join("versions").join("5.13.4");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let env_base = tmp.join("env_base");
+        std::fs::create_dir_all(&env_base).unwrap();
+
+        let cands = desktop_candidates_from_env(
+            std::slice::from_ref(&env_base),
+            Some("D"),
+            std::slice::from_ref(&reg_root),
+        );
+        let norm: Vec<String> = cands
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        let ver_idx = norm
+            .iter()
+            .position(|s| s.ends_with("/workbuddyai/versions/5.13.4/workbuddyai-app.exe"))
+            .expect("registry versioned exe must be discovered");
+        let stub_idx = norm
+            .iter()
+            .position(|s| s.ends_with("/env_base/workbuddy/workbuddy.exe"))
+            .expect("env fallback exe must remain");
+        assert!(
+            ver_idx < stub_idx,
+            "versioned app.exe from registry must precede root stub fallback"
+        );
+        assert!(
+            norm.iter().any(|s| s == "d:/workbuddyai/workbuddyai.exe"),
+            "explicit WORKBUDDY_TURING_DRIVES=D must include D:\\WorkBuddyAI"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_uninstall_install_root_and_display_name_filter() {
+        assert!(is_workbuddy_desktop_display_name("WorkBuddy AI 5.13.4"));
+        assert!(is_workbuddy_desktop_display_name("WorkBuddy 5.12.3"));
+        assert!(!is_workbuddy_desktop_display_name("workbuddy2api"));
+        assert!(!is_workbuddy_desktop_display_name("Other App"));
+
+        assert_eq!(
+            parse_uninstall_install_root(
+                Some(r#"  "D:\workbuddyai"  "#),
+                Some(r"C:\ignored\WorkBuddy.exe,0"),
+            ),
+            Some(PathBuf::from(r"D:\workbuddyai"))
+        );
+        assert_eq!(
+            parse_uninstall_install_root(None, Some(r#"D:\workbuddy\WorkBuddy.exe,0"#)),
+            Some(PathBuf::from(r"D:\workbuddy"))
+        );
+        assert_eq!(
+            parse_uninstall_install_root(None, Some(r#""D:\workbuddyai\WorkBuddyAI.exe",0"#)),
+            Some(PathBuf::from(r"D:\workbuddyai"))
+        );
+        assert_eq!(parse_uninstall_install_root(Some("  "), Some("")), None);
     }
 
     #[test]

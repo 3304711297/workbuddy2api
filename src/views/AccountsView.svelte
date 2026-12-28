@@ -342,10 +342,10 @@
       } else {
         toast.push('未发现更新的桌面端账号', 'info');
       }
-      await loadAll();
     } catch (err) {
       toast.push(`导入桌面端账号失败: ${String(err)}`, 'error');
     } finally {
+      await loadAll();
       importingDesktop = false;
     }
   }

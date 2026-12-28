@@ -450,41 +450,21 @@ fn pick_freshest_desktop_sessions(
         .collect()
 }
 
-#[tauri::command]
-pub fn accounts_import_desktop() -> Result<Vec<AccountItem>, String> {
-    let mut parsed_entries: Vec<(String, serde_json::Value)> = Vec::new();
-    let mut last_err: Option<String> = None;
-
-    for (path, default_domain, default_intl) in desktop_import_candidates() {
-        if !path.is_file() {
-            continue;
-        }
-        let raw = match super::shared::read_text_strip_bom(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                last_err = Some(format!("{}: {e}", path.display()));
-                continue;
-            }
-        };
-        match extract_clean_desktop_session(&raw, default_domain, default_intl) {
-            Ok(entry) => parsed_entries.push(entry),
-            Err(e) => {
-                last_err = Some(format!("{}: {e}", path.display()));
-            }
-        }
+fn format_desktop_import_error(errors: &[String], imported_count: usize) -> String {
+    let detail = errors.join("；");
+    if imported_count > 0 {
+        format!("已导入 {imported_count} 个账号，但部分桌面端凭据读取失败：{detail}")
+    } else {
+        format!("未发现可更新的桌面端账号，且部分凭据读取失败：{detail}")
     }
+}
 
-    let imported_entries = pick_freshest_desktop_sessions(parsed_entries);
-    if imported_entries.is_empty() {
-        return Err(match last_err {
-            Some(err) => format!("未找到可导入的本机桌面端账号（{err}）"),
-            None => "未在本机发现 WorkBuddy / WorkBuddy AI 桌面端登录凭据".into(),
-        });
-    }
-
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let guard = super::shared::lock_accounts()?;
-    let mut st = load_accounts_state_locked(&guard);
+fn finalize_desktop_import(
+    st: &mut super::shared::AccountsState,
+    imported_entries: Vec<(String, serde_json::Value)>,
+    errors: &[String],
+    now_ms: i64,
+) -> (Vec<AccountItem>, bool, Option<String>) {
     let mut items = Vec::new();
     let mut changed = false;
     for (uid, sess) in imported_entries {
@@ -529,8 +509,53 @@ pub fn accounts_import_desktop() -> Result<Vec<AccountItem>, String> {
             is_intl,
         });
     }
+    let err = (!errors.is_empty()).then(|| format_desktop_import_error(errors, items.len()));
+    (items, changed, err)
+}
+
+#[tauri::command]
+pub fn accounts_import_desktop() -> Result<Vec<AccountItem>, String> {
+    let mut parsed_entries: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (path, default_domain, default_intl) in desktop_import_candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = match super::shared::read_text_strip_bom(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        match extract_clean_desktop_session(&raw, default_domain, default_intl) {
+            Ok(entry) => parsed_entries.push(entry),
+            Err(e) => {
+                errors.push(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+
+    let imported_entries = pick_freshest_desktop_sessions(parsed_entries);
+    if imported_entries.is_empty() {
+        return Err(if !errors.is_empty() {
+            format!("未找到可导入的本机桌面端账号（{}）", errors.join("；"))
+        } else {
+            "未在本机发现 WorkBuddy / WorkBuddy AI 桌面端登录凭据".into()
+        });
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let guard = super::shared::lock_accounts()?;
+    let mut st = load_accounts_state_locked(&guard);
+    let (items, changed, err) =
+        finalize_desktop_import(&mut st, imported_entries, &errors, now_ms);
     if changed {
         save_accounts_state_locked(&guard, &st)?;
+    }
+    if let Some(msg) = err {
+        return Err(msg);
     }
     Ok(items)
 }
@@ -1102,6 +1127,35 @@ mod tests {
         assert!(should_replace_existing_session(Some(&stale_cn), &fresh_cn));
         assert!(should_replace_existing_session(Some(&revoked_cn), &stale_cn));
         assert!(should_replace_existing_session(None, &fresh_cn));
+
+        // 国际版凭据解密失败且国内版为同代旧会话时，绝不静默返回 Ok([])（误报“未发现更新”）
+        let mut st = super::super::shared::AccountsState {
+            active_uid: "cn-u1".into(),
+            accounts: std::collections::HashMap::from([("cn-u1".into(), fresh_cn.clone())]),
+        };
+        let errs = vec!["workbuddy-desktop-ai.info: 无法读取桌面端加密凭据".to_string()];
+        let (items, changed, err) = finalize_desktop_import(
+            &mut st,
+            vec![("cn-u1".into(), stale_cn.clone())],
+            &errs,
+            5000,
+        );
+        assert!(items.is_empty());
+        assert!(!changed);
+        let msg = err.expect("partial decryption failure must not be swallowed");
+        assert!(msg.contains("workbuddy-desktop-ai.info"));
+
+        // 一方成功写入、另一方解密失败时，保留有效写入并仍回报错误
+        let mut st2 = super::super::shared::AccountsState::default();
+        let (items2, changed2, err2) = finalize_desktop_import(
+            &mut st2,
+            vec![("cn-u1".into(), fresh_cn.clone())],
+            &errs,
+            5000,
+        );
+        assert_eq!(items2.len(), 1);
+        assert!(changed2);
+        assert!(err2.unwrap().contains("已导入 1 个账号"));
     }
 
     #[test]

@@ -4853,6 +4853,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "wb2a-types",
+ "winreg",
 ]
 
 [[package]]

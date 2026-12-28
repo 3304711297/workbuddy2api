@@ -13,8 +13,8 @@ pub use envelope::{
     seal_frame, Framing, ENVELOPE_KEY, SCHEME, SUITE,
 };
 pub use key_resolver::{
-    desktop_candidates, find_desktop_exe, forget_key, key_from_env, key_from_secret_text,
-    resolve_key, ENV_EXE, ENV_KEY,
+    desktop_candidates, desktop_candidates_from_env, find_desktop_exe, forget_key, key_from_env,
+    key_from_secret_text, resolve_key, ENV_DRIVES, ENV_EXE, ENV_KEY,
 };
 
 /// Actionable error raised when decrypting at-rest credentials fails.
