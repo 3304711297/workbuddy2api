@@ -7,10 +7,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wb2a_types::accounts::upstream_base_for;
+use wb2a_types::accounts::{upstream_base_for, UPSTREAM_BASE_INTL};
 use wb2a_types::models::{DEFAULT_MODELS, MODEL_MAP};
 
-const WORKBUDDY_MODELS_URL: &str = "https://www.codebuddy.ai/v3/config";
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 const CATALOG_PROBE_MAX_ACCOUNTS: usize = 5;
 
@@ -20,10 +19,29 @@ struct CachedModelsEntry {
     expires_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ModelRegionFlags {
+    in_cn: bool,
+    in_intl: bool,
+}
+
+impl ModelRegionFlags {
+    fn owned_by(self) -> &'static str {
+        match (self.in_cn, self.in_intl) {
+            (true, true) => "workbuddy",
+            (true, false) => "workbuddy-cn",
+            (false, true) => "workbuddy-intl",
+            (false, false) => "codebuddy",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct RegistryState {
     by_uid: HashMap<String, CachedModelsEntry>,
     windows: HashMap<String, u64>,
+    regions: HashMap<String, ModelRegionFlags>,
+    region_uids: (Option<String>, Option<String>),
 }
 
 pub struct ModelRegistry {
@@ -105,7 +123,11 @@ impl ModelRegistry {
     }
 
     async fn fetch_source(&self, label: &str, url: &str, token: &str, uid: &str, ua: &str) -> (Vec<String>, HashMap<String, u64>) {
-        let effective_ua = if url.contains("codebuddy.ai") || label.eq_ignore_ascii_case("WorkBuddy") {
+        let effective_ua = if url.contains("codebuddy.ai")
+            || url.contains("workbuddy.ai")
+            || label.eq_ignore_ascii_case("WorkBuddy")
+            || label.eq_ignore_ascii_case("intl")
+        {
             "WorkBuddy/2.0.0"
         } else {
             ua
@@ -155,6 +177,31 @@ impl ModelRegistry {
         (models, windows)
     }
 
+    fn region_models_url(auth: &Value, is_intl: bool) -> String {
+        if is_intl {
+            format!("{}/v3/config", upstream_base_for(auth))
+        } else {
+            format!("{}/v2/enterprises/personal/models", upstream_base_for(auth))
+        }
+    }
+
+    async fn probe_region_candidates(
+        &self,
+        label: &str,
+        candidates: Vec<(String, Value, String)>,
+        is_intl: bool,
+    ) -> (Option<String>, Vec<String>, HashMap<String, u64>) {
+        for (uid, auth, token) in candidates {
+            let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
+            let url = Self::region_models_url(&auth, is_intl);
+            let (models, windows) = self.fetch_source(label, &url, &token, &uid, &ua).await;
+            if !models.is_empty() {
+                return (Some(uid), models, windows);
+            }
+        }
+        (None, Vec::new(), HashMap::new())
+    }
+
     pub async fn fetch_remote_models(&self) -> Vec<String> {
         let mut active_uid = String::new();
         let mut active_auth = Value::Null;
@@ -173,35 +220,28 @@ impl ModelRegistry {
                 .unwrap_or("")
                 .to_owned();
         }
-        let cache_key = if active_uid.trim().is_empty() {
-            "default".to_owned()
-        } else {
-            active_uid.trim().to_owned()
-        };
-        let cached_models = {
-            let guard = self.state.lock();
-            if let Some(entry) = guard.by_uid.get(&cache_key) {
-                if !entry.models.is_empty()
-                    && entry.expires_at.is_some_and(|exp| Instant::now() < exp)
-                {
-                    return entry.models.clone();
-                }
-                entry.models.clone()
-            } else {
-                Vec::new()
-            }
-        };
+        let active_is_intl = upstream_base_for(&active_auth) == UPSTREAM_BASE_INTL;
 
-        let mut candidates: Vec<(String, Value, String)> = Vec::new();
-        if !active_token.is_empty() || self.endpoint_overrides.is_some() {
-            candidates.push((active_uid.clone(), active_auth, active_token));
-        }
         let mut others: Vec<(String, Value)> = self.cred.list_all_accounts();
         others.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut pool_key_parts = Vec::new();
+        let mut enabled_candidates: Vec<(String, Value, String, bool)> = Vec::new();
+        if !active_token.is_empty() || self.endpoint_overrides.is_some() {
+            let key_uid = if active_uid.trim().is_empty() {
+                "default"
+            } else {
+                active_uid.trim()
+            };
+            pool_key_parts.push(format!("{key_uid}:{}", if active_is_intl { "i" } else { "c" }));
+            enabled_candidates.push((
+                active_uid.clone(),
+                active_auth.clone(),
+                active_token,
+                active_is_intl,
+            ));
+        }
         for (uid, sess) in others {
-            if candidates.len() >= CATALOG_PROBE_MAX_ACCOUNTS {
-                break;
-            }
             if uid == active_uid {
                 continue;
             }
@@ -224,47 +264,121 @@ impl ModelRegistry {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&uid)
                 .to_owned();
-            candidates.push((eff_uid, auth, token));
+            let is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
+            pool_key_parts.push(format!("{eff_uid}:{}", if is_intl { "i" } else { "c" }));
+            enabled_candidates.push((eff_uid, auth, token, is_intl));
         }
 
-        if candidates.is_empty() {
+        let cache_key = if pool_key_parts.is_empty() {
+            "default".to_owned()
+        } else {
+            pool_key_parts.join("|")
+        };
+        let cached_models = {
+            let guard = self.state.lock();
+            if let Some(entry) = guard.by_uid.get(&cache_key) {
+                if !entry.models.is_empty()
+                    && entry.expires_at.is_some_and(|exp| Instant::now() < exp)
+                {
+                    return entry.models.clone();
+                }
+                entry.models.clone()
+            } else {
+                Vec::new()
+            }
+        };
+
+        if enabled_candidates.is_empty() {
             return cached_models;
         }
-        for (uid, auth, token) in candidates {
-            let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
-            let (ep1, ep2) = match &self.endpoint_overrides {
-                Some((a, b)) => (a.clone(), b.clone()),
-                None => (
-                    format!("{}/v2/enterprises/personal/models", upstream_base_for(&auth)),
-                    WORKBUDDY_MODELS_URL.to_owned(),
-                ),
-            };
-            let (r1, r2) = tokio::join!(
-                self.fetch_source("CodeBuddy", &ep1, &token, &uid, &ua),
-                self.fetch_source("WorkBuddy", &ep2, &token, &uid, &ua),
-            );
-            let mut combined = Vec::new();
-            let mut seen = HashSet::new();
-            for mid in r1.0.into_iter().chain(r2.0) {
-                if seen.insert(mid.clone()) {
-                    combined.push(mid);
-                }
-            }
-            if !combined.is_empty() {
-                let mut guard = self.state.lock();
-                for (mid, w) in r1.1.into_iter().chain(r2.1) {
-                    let entry = guard.windows.entry(mid).or_insert(0);
-                    *entry = (*entry).max(w);
-                }
-                guard.by_uid.insert(
-                    cache_key,
-                    CachedModelsEntry {
-                        models: combined.clone(),
-                        expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
-                    },
+
+        if let Some((ep1, ep2)) = &self.endpoint_overrides {
+            for (uid, auth, token, _) in enabled_candidates.into_iter().take(CATALOG_PROBE_MAX_ACCOUNTS) {
+                let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
+                let (r1, r2) = tokio::join!(
+                    self.fetch_source("CodeBuddy", ep1, &token, &uid, &ua),
+                    self.fetch_source("WorkBuddy", ep2, &token, &uid, &ua),
                 );
-                return combined;
+                let mut combined = Vec::new();
+                let mut seen = HashSet::new();
+                for mid in r1.0.into_iter().chain(r2.0) {
+                    if seen.insert(mid.clone()) {
+                        combined.push(mid);
+                    }
+                }
+                if !combined.is_empty() {
+                    let mut guard = self.state.lock();
+                    for (mid, w) in r1.1.into_iter().chain(r2.1) {
+                        let entry = guard.windows.entry(mid).or_insert(0);
+                        *entry = (*entry).max(w);
+                    }
+                    guard.by_uid.insert(
+                        cache_key,
+                        CachedModelsEntry {
+                            models: combined.clone(),
+                            expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
+                        },
+                    );
+                    return combined;
+                }
             }
+            return cached_models;
+        }
+
+        let mut cn_candidates = Vec::new();
+        let mut intl_candidates = Vec::new();
+        for (uid, auth, token, is_intl) in enabled_candidates {
+            if is_intl {
+                if intl_candidates.len() < CATALOG_PROBE_MAX_ACCOUNTS {
+                    intl_candidates.push((uid, auth, token));
+                }
+            } else if cn_candidates.len() < CATALOG_PROBE_MAX_ACCOUNTS {
+                cn_candidates.push((uid, auth, token));
+            }
+        }
+
+        let ((cn_uid, cn_models, cn_windows), (intl_uid, intl_models, intl_windows)) = tokio::join!(
+            self.probe_region_candidates("cn", cn_candidates, false),
+            self.probe_region_candidates("intl", intl_candidates, true),
+        );
+
+        let mut regions: HashMap<String, ModelRegionFlags> = HashMap::new();
+        for mid in &cn_models {
+            regions.entry(mid.clone()).or_default().in_cn = true;
+        }
+        for mid in &intl_models {
+            regions.entry(mid.clone()).or_default().in_intl = true;
+        }
+
+        let mut combined = Vec::new();
+        let mut seen = HashSet::new();
+        let ordered = if active_is_intl {
+            intl_models.into_iter().chain(cn_models)
+        } else {
+            cn_models.into_iter().chain(intl_models)
+        };
+        for mid in ordered {
+            if seen.insert(mid.clone()) {
+                combined.push(mid);
+            }
+        }
+
+        if !combined.is_empty() {
+            let mut guard = self.state.lock();
+            for (mid, w) in cn_windows.into_iter().chain(intl_windows) {
+                let entry = guard.windows.entry(mid).or_insert(0);
+                *entry = (*entry).max(w);
+            }
+            guard.regions = regions;
+            guard.region_uids = (cn_uid, intl_uid);
+            guard.by_uid.insert(
+                cache_key,
+                CachedModelsEntry {
+                    models: combined.clone(),
+                    expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
+                },
+            );
+            return combined;
         }
         cached_models
     }
@@ -301,11 +415,29 @@ impl ModelRegistry {
             .unwrap_or(default_list_mode);
         let list_mode = Self::normalize_list_mode(Some(mode_raw));
         let active_uid = self.cred.get_active_uid();
-        let unavailable = self.storage.effective_unavailable(&active_uid);
+        let active_unavailable = self.storage.effective_unavailable(&active_uid);
+        let (region_map, cn_uid, intl_uid) = {
+            let guard = self.state.lock();
+            (
+                guard.regions.clone(),
+                guard.region_uids.0.clone(),
+                guard.region_uids.1.clone(),
+            )
+        };
+        let cn_unavailable = cn_uid.as_deref().map(|u| self.storage.effective_unavailable(u));
+        let intl_unavailable = intl_uid.as_deref().map(|u| self.storage.effective_unavailable(u));
 
         let mut data = Vec::new();
         for m in all_models {
-            let is_unavail = unavailable.contains(&m);
+            let flags = region_map.get(&m).copied().unwrap_or_default();
+            let unavail_set = if flags.in_cn && !flags.in_intl {
+                cn_unavailable.as_ref().unwrap_or(&active_unavailable)
+            } else if flags.in_intl && !flags.in_cn {
+                intl_unavailable.as_ref().unwrap_or(&active_unavailable)
+            } else {
+                &active_unavailable
+            };
+            let is_unavail = unavail_set.contains(&m);
             if list_mode == "available" && is_unavail {
                 continue;
             }
@@ -313,7 +445,7 @@ impl ModelRegistry {
                 "id": m,
                 "object": "model",
                 "created": 1_700_000_000i64,
-                "owned_by": "codebuddy",
+                "owned_by": flags.owned_by(),
                 "availability": if is_unavail { "unavailable" } else { "available" },
             });
             if let Some(ctx) = self.reported_context_length(&m) {
@@ -511,6 +643,103 @@ mod tests {
             models.iter().any(|m| m == "failover-model-ok"),
             "expected catalog failover to u2, got {models:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn region_url_owned_by_and_scoped_availability_distinguish_cn_and_intl() {
+        let cn_auth = json!({"domain": "www.codebuddy.cn"});
+        let intl_auth = json!({"realm": "global", "domain": "www.workbuddy.ai"});
+        assert_eq!(
+            ModelRegistry::region_models_url(&cn_auth, false),
+            format!("{}/v2/enterprises/personal/models", wb2a_types::accounts::UPSTREAM_BASE_CN)
+        );
+        assert_eq!(
+            ModelRegistry::region_models_url(&intl_auth, true),
+            format!("{}/v3/config", UPSTREAM_BASE_INTL)
+        );
+        assert_eq!(
+            ModelRegionFlags { in_cn: true, in_intl: false }.owned_by(),
+            "workbuddy-cn"
+        );
+        assert_eq!(
+            ModelRegionFlags { in_cn: false, in_intl: true }.owned_by(),
+            "workbuddy-intl"
+        );
+        assert_eq!(
+            ModelRegionFlags { in_cn: true, in_intl: true }.owned_by(),
+            "workbuddy"
+        );
+        assert_eq!(ModelRegionFlags::default().owned_by(), "codebuddy");
+
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_reg_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({
+                "active_uid": "intl-u1",
+                "accounts": {
+                    "intl-u1": {
+                        "auth": {"accessToken": "tok-i", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "intl-u1"}
+                    },
+                    "cn-u1": {
+                        "auth": {"accessToken": "tok-c", "domain": "www.codebuddy.cn", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "cn-u1"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model_availability.json"),
+            json!({
+                "accounts": {
+                    "cn-u1": {
+                        "cn-only-m": {"source": "runtime-11102", "firstSeenMs": 1, "lastSeenMs": 1}
+                    },
+                    "intl-u1": {
+                        "shared-m": {"source": "runtime-11102", "firstSeenMs": 1, "lastSeenMs": 1}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let reg = ModelRegistry::new(stor, cred);
+
+        {
+            let mut guard = reg.state.lock();
+            guard.regions.insert("cn-only-m".into(), ModelRegionFlags { in_cn: true, in_intl: false });
+            guard.regions.insert("intl-only-m".into(), ModelRegionFlags { in_cn: false, in_intl: true });
+            guard.regions.insert("shared-m".into(), ModelRegionFlags { in_cn: true, in_intl: true });
+            guard.region_uids = (Some("cn-u1".into()), Some("intl-u1".into()));
+            guard.by_uid.insert(
+                "intl-u1:i|cn-u1:c".into(),
+                CachedModelsEntry {
+                    models: vec!["intl-only-m".into(), "shared-m".into(), "cn-only-m".into()],
+                    expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
+                },
+            );
+        }
+
+        let resp = reg.build_list_response("all", false).await;
+        let data = resp["data"].as_array().unwrap();
+        let find = |id: &str| data.iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!(find("cn-only-m")["owned_by"], "workbuddy-cn");
+        assert_eq!(find("cn-only-m")["availability"], "unavailable");
+        assert_eq!(find("intl-only-m")["owned_by"], "workbuddy-intl");
+        assert_eq!(find("intl-only-m")["availability"], "available");
+        assert_eq!(find("shared-m")["owned_by"], "workbuddy");
+        assert_eq!(find("shared-m")["availability"], "unavailable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

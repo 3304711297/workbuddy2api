@@ -269,8 +269,10 @@ export function computeTagCounts(list: readonly ModelMultiplierInput[]): TagCoun
   const priority: Record<string, number> = {
     需授权: 0,
     双端: 1,
-    WorkBuddy: 2,
-    CodeBuddy: 3,
+    国内版: 2,
+    国际版: 3,
+    WorkBuddy: 4,
+    CodeBuddy: 5,
   };
   return Object.keys(counts)
     .sort((a, b) => {
@@ -285,7 +287,7 @@ export function computeTagCounts(list: readonly ModelMultiplierInput[]): TagCoun
 export interface BadgeAppearance {
   text: string;
   title: string;
-  variant: 'night_free' | 'night_discount' | 'limited_free' | 'exclusive' | 'default';
+  variant: 'night_free' | 'night_discount' | 'limited_free' | 'exclusive' | 'intl' | 'cn' | 'dual' | 'default';
   customHexColor: string | null;
   active: boolean;
 }
@@ -334,6 +336,36 @@ export function resolveBadgeAppearance(
       text: `✨ ${tag}`,
       title: '专属特惠超低倍率',
       variant: 'exclusive',
+      customHexColor,
+      active: true,
+    };
+  }
+
+  if (tag === '国际版') {
+    return {
+      text: tag,
+      title: '国际版账号可用（www.workbuddy.ai）',
+      variant: 'intl',
+      customHexColor,
+      active: true,
+    };
+  }
+
+  if (tag === '国内版') {
+    return {
+      text: tag,
+      title: '国内版账号可用（copilot.tencent.com）',
+      variant: 'cn',
+      customHexColor,
+      active: false,
+    };
+  }
+
+  if (tag === '双端') {
+    return {
+      text: tag,
+      title: '国内版与国际版账号均可用',
+      variant: 'dual',
       customHexColor,
       active: true,
     };

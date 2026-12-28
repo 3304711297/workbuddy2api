@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
+  computeTagCounts,
   filterModelTags,
   getModelMultiplierInfo,
   getMultiplierNum,
@@ -95,5 +96,36 @@ describe('models 夜间窗口与三态倍率计算', () => {
     );
     expect(res.customHexColor).toBe('#ff5500');
     expect(res.text).toContain('独家优惠');
+  });
+
+  test('computeTagCounts 按 需授权/双端/国内版/国际版 顺序排列且 resolveBadgeAppearance 区分区域语义', () => {
+    const list = [
+      { tags: ['国际版', '夜间免费'], availability: 'available' },
+      { tags: ['国内版'], availability: 'unavailable' },
+      { tags: ['双端'], availability: 'available' },
+      { tags: ['国际版'], availability: 'available' },
+    ];
+    expect(computeTagCounts(list)).toEqual([
+      { tag: '需授权', count: 1 },
+      { tag: '双端', count: 1 },
+      { tag: '国内版', count: 1 },
+      { tag: '国际版', count: 2 },
+      { tag: '夜间免费', count: 1 },
+    ]);
+    expect(resolveBadgeAppearance('国际版', null, false)).toMatchObject({
+      variant: 'intl',
+      text: '国际版',
+      active: true,
+    });
+    expect(resolveBadgeAppearance('国内版', null, false)).toMatchObject({
+      variant: 'cn',
+      text: '国内版',
+      active: false,
+    });
+    expect(resolveBadgeAppearance('双端', null, false)).toMatchObject({
+      variant: 'dual',
+      text: '双端',
+      active: true,
+    });
   });
 });

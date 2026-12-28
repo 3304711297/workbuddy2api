@@ -433,8 +433,8 @@
                       {@const appBadge = resolveBadgeAppearance(tag, m, isNight)}
                       <span
                         class="badge"
-                        class:badge-ok={appBadge.variant === 'night_free' && appBadge.active}
-                        class:badge-accent={appBadge.variant === 'exclusive'}
+                        class:badge-ok={(appBadge.variant === 'night_free' && appBadge.active) || appBadge.variant === 'dual'}
+                        class:badge-accent={appBadge.variant === 'exclusive' || appBadge.variant === 'intl'}
                         style={appBadge.customHexColor
                           ? `color: ${appBadge.customHexColor}; border-color: ${appBadge.customHexColor}44;`
                           : undefined}

@@ -158,4 +158,82 @@ describe('ModelsView', () => {
     await tick();
     expect(document.querySelector('.tag-menu')).toBeNull();
   });
+
+  test('models_fetch_all 渲染 国内版/国际版/双端 标签并区分国际版与双端样式', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'models_fetch_all') {
+        return [
+          {
+            id: 'deepseek-v4.1-flash',
+            name: 'DS Flash',
+            credits: '0.1x',
+            max_input_tokens: 1_000_000,
+            max_output_tokens: 32768,
+            supports_reasoning: true,
+            can_disable_thinking: true,
+            supported_efforts: ['low', 'high'],
+            default_effort: 'high',
+            description: 'dual',
+            tags: ['双端'],
+            badges: [],
+            efforts_source: 'upstream',
+            availability: 'available',
+          },
+          {
+            id: 'deepseek-v4-pro',
+            name: 'DS Pro CN',
+            credits: '0.5x',
+            max_input_tokens: 200_000,
+            max_output_tokens: 16384,
+            supports_reasoning: true,
+            can_disable_thinking: true,
+            supported_efforts: ['high'],
+            default_effort: 'high',
+            description: 'cn',
+            tags: ['国内版'],
+            badges: [],
+            efforts_source: 'upstream',
+            availability: 'available',
+          },
+          {
+            id: 'gpt-6.3-astra',
+            name: 'GPT Astra',
+            credits: '1.0x',
+            max_input_tokens: 400_000,
+            max_output_tokens: 32768,
+            supports_reasoning: true,
+            can_disable_thinking: true,
+            supported_efforts: ['high'],
+            default_effort: 'high',
+            description: 'intl',
+            tags: ['国际版'],
+            badges: [],
+            efforts_source: 'upstream',
+            availability: 'available',
+          },
+        ];
+      }
+      return {};
+    });
+
+    render(ModelsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.getByText('双端')).toHaveClass('badge-ok');
+    expect(screen.getByText('国际版')).toHaveClass('badge-accent');
+    expect(screen.getByText('国内版')).toHaveClass('badge');
+
+    const tagTrigger = document.getElementById('btn-tag-filter')!;
+    await fireEvent.click(tagTrigger);
+    const intlItem = document.querySelector('[role="button"][data-tag="国际版"]') as HTMLElement;
+    expect(intlItem).not.toBeNull();
+    await fireEvent.click(intlItem);
+    await tick();
+
+    expect(screen.getByText('gpt-6.3-astra')).toBeInTheDocument();
+    expect(screen.queryByText('deepseek-v4-pro')).not.toBeInTheDocument();
+    expect(screen.queryByText('deepseek-v4.1-flash')).not.toBeInTheDocument();
+  });
 });

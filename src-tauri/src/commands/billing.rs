@@ -447,25 +447,24 @@ fn combine_dual_endpoint_models(
     }
 }
 
-fn models_urls_for_account(
-    auth: &serde_json::Value,
-    explicit_region: Option<super::shared::AccountRegion>,
-) -> (String, Option<String>) {
-    match explicit_region {
-        Some(super::shared::AccountRegion::Cn) => (
-            "https://copilot.tencent.com/v2/enterprises/personal/models".to_string(),
-            None,
-        ),
-        Some(super::shared::AccountRegion::Intl) => {
-            ("https://www.workbuddy.ai/v3/config".to_string(), None)
-        }
-        None => (
-            format!(
-                "{}/v2/enterprises/personal/models",
-                super::shared::upstream_base_for(auth)
-            ),
-            Some("https://www.codebuddy.ai/v3/config".to_string()),
-        ),
+fn models_url_for_auth(auth: &serde_json::Value) -> String {
+    // 国内站走 /v2/enterprises/personal/models，国际站走 /v3/config；
+    // 禁止跨区探测必然 404/401 的端点（避免模型来源被误标为单端）。
+    let base = super::shared::upstream_base_for(auth);
+    if base == wb2a_types::UPSTREAM_BASE_INTL {
+        format!("{base}/v3/config")
+    } else {
+        format!("{base}/v2/enterprises/personal/models")
+    }
+}
+
+fn resolve_region_source_tag(in_cn: bool, in_intl: bool) -> &'static str {
+    if in_cn && in_intl {
+        "双端"
+    } else if in_intl {
+        "国际版"
+    } else {
+        "国内版"
     }
 }
 
@@ -486,117 +485,83 @@ async fn fetch_models_single_url(
     read_models_endpoint_result(label, res).await
 }
 
-async fn fetch_models_from_urls(
+async fn fetch_dual_region_models(
     client: &reqwest::Client,
-    cb_url: &str,
-    wb_url: &str,
-    token: &str,
-    acct_uid: &str,
+    cn: (&str, &str, &str),
+    intl: (&str, &str, &str),
 ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
-    let cb_future = client
-        .get(cb_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-User-Id", acct_uid)
-        .header("User-Agent", "WorkBuddy/2.0.0")
-        .send();
-
-    let wb_future = client
-        .get(wb_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("X-User-Id", acct_uid)
-        .header("User-Agent", "WorkBuddy/2.0.0")
-        .send();
-
-    let (res_cb, res_wb) = futures_util::join!(cb_future, wb_future);
-    let (cb_parsed, wb_parsed) = futures_util::join!(
-        read_models_endpoint_result("CodeBuddy", res_cb),
-        read_models_endpoint_result("WorkBuddy", res_wb),
+    let (cn_parsed, intl_parsed) = futures_util::join!(
+        fetch_models_single_url(client, "国内版", cn.0, cn.1, cn.2),
+        fetch_models_single_url(client, "国际版", intl.0, intl.1, intl.2),
     );
-    combine_dual_endpoint_models(cb_parsed, wb_parsed)
+    combine_dual_endpoint_models(cn_parsed, intl_parsed)
 }
 
-#[tauri::command]
-pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaItem>, String> {
-    let st = load_accounts_state()?;
-    let explicit_region = match region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(super::shared::AccountRegion::parse(raw)?),
-        None => None,
-    };
-    let (target_uid, mut session) = match explicit_region {
-        Some(r) => {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            super::shared::select_account_for_region(&st, r, now_ms).ok_or_else(|| {
-                format!(
-                    "当前没有可用的{}账号，请先授权登录或导入{}账号",
-                    r.label(),
-                    r.label()
-                )
-            })?
-        }
-        None => {
-            let s = st
-                .accounts
-                .get(&st.active_uid)
-                .cloned()
-                .ok_or_else(|| "当前未登录任何账号".to_string())?;
-            (st.active_uid.clone(), s)
-        }
-    };
-    super::shared::ensure_session_decrypted(&mut session)?;
+fn extract_model_request_target(
+    session: &mut serde_json::Value,
+) -> Result<(String, String, String), String> {
+    super::shared::ensure_session_decrypted(session)?;
     let auth = session.get("auth").ok_or("auth 数据不存在")?;
     let account = session.get("account").ok_or("account 数据不存在")?;
-    let token = auth.get("accessToken").and_then(|v| v.as_str()).ok_or("缺少 accessToken")?;
-    let acct_uid = account.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
+    let token = auth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .ok_or("缺少 accessToken")?
+        .to_string();
+    let acct_uid = account
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok((models_url_for_auth(auth), token, acct_uid))
+}
 
-    // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401，且 v2 models 在国际站为 404），绕过环境代理避免节点故障
-    let client = super::shared::upstream_client(30);
-    let (cb_url, wb_url_opt) = models_urls_for_account(auth, explicit_region);
-    let (cb_models, wb_models) = match (explicit_region, wb_url_opt) {
-        (Some(super::shared::AccountRegion::Intl), None) => {
-            let list = fetch_models_single_url(&client, "WorkBuddy", &cb_url, token, acct_uid).await?;
-            (Vec::new(), list)
-        }
-        (Some(super::shared::AccountRegion::Cn), None) => {
-            let list = fetch_models_single_url(&client, "CodeBuddy", &cb_url, token, acct_uid).await?;
-            (list, Vec::new())
-        }
-        (_, Some(wb_url)) => {
-            fetch_models_from_urls(&client, &cb_url, &wb_url, token, acct_uid).await?
-        }
-        (None, None) => (Vec::new(), Vec::new()),
-    };
+struct RegionModelsInput<'a> {
+    models: Vec<serde_json::Value>,
+    unavailable: Option<&'a std::collections::HashSet<String>>,
+}
 
-    let custom_settings = load_model_settings();
-    // 可用性：目标账号运行时证据 + GPT_FALLBACK_MAP 预标记
-    let unavailable = load_unavailable_models(&target_uid);
-    let mut list = Vec::new();
+fn build_model_meta_items(
+    cn: RegionModelsInput<'_>,
+    intl: RegionModelsInput<'_>,
+    active_region: super::shared::AccountRegion,
+    custom_settings: &HashMap<String, serde_json::Value>,
+    fallback_unavailable: &std::collections::HashSet<String>,
+) -> Vec<ModelMetaItem> {
+    let cn_models: Vec<serde_json::Value> = cn
+        .models
+        .into_iter()
+        .filter(|m| !is_model_entry_dropped(m))
+        .collect();
+    let intl_models: Vec<serde_json::Value> = intl
+        .models
+        .into_iter()
+        .filter(|m| !is_model_entry_dropped(m))
+        .collect();
 
-    let cb_id_set: std::collections::HashSet<String> = cb_models
+    let cn_id_set: std::collections::HashSet<String> = cn_models
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
-    let wb_id_set: std::collections::HashSet<String> = wb_models
+    let intl_id_set: std::collections::HashSet<String> = intl_models
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
 
-    // 合并列表（P1-4）：保持顺序（CB 优先，WB 补充独有），同 ID 模型并集融合 tags 与 badges
+    // 合并双区域列表：当前活跃区域优先提供元数据（倍率/窗口/思考档位），另一区域补充独有模型，
+    // 同 ID 模型并集融合 tags 与 badges，来源标签明确区分 国内版 / 国际版 / 双端。
     let mut ordered_ids = Vec::new();
     let mut primary_map = std::collections::HashMap::new();
-    let mut raw_tags_map: std::collections::HashMap<String, Vec<serde_json::Value>> = std::collections::HashMap::new();
+    let mut raw_tags_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
+        std::collections::HashMap::new();
 
-    let mut all_models = Vec::new();
-    for m in cb_models {
-        all_models.push(m);
-    }
-    for m in wb_models {
-        all_models.push(m);
-    }
+    let iter_ordered = if active_region == super::shared::AccountRegion::Intl {
+        intl_models.into_iter().chain(cn_models)
+    } else {
+        cn_models.into_iter().chain(intl_models)
+    };
 
-    for m in all_models {
-        if is_model_entry_dropped(&m) {
-            continue;
-        }
+    for m in iter_ordered {
         let id = m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         if id.is_empty() {
             continue;
@@ -610,21 +575,21 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
         }
     }
 
+    let mut list = Vec::new();
     for id in ordered_ids {
         let m = match primary_map.get(&id) {
             Some(v) => v,
             None => continue,
         };
 
-        let in_cb = cb_id_set.contains(&id);
-        let in_wb = wb_id_set.contains(&id);
+        let in_cn = cn_id_set.contains(&id);
+        let in_intl = intl_id_set.contains(&id);
 
         let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
         let credits = m.get("credits").and_then(|v| v.as_str()).unwrap_or("—").to_string();
         // 上下文窗口两个字段并存：
         //   max_input_tokens           = 客户端默认窗口（contextWindow.defaultLength 优先）
         //   upstream_max_input_tokens  = 上游硬上限（maxInputTokens / maxAllowedSize）
-        // 旧实现只读后者当默认窗口上报，导致 12 个模型把默认 300000 谎报成 1000000。
         let (max_input, upstream_max_input) = resolve_context_windows(m);
         let max_output = m.get("maxOutputTokens").and_then(|v| v.as_i64()).unwrap_or(32000);
 
@@ -632,7 +597,6 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
         let supports_reasoning = m.get("supportsReasoning").and_then(|v| v.as_bool()).unwrap_or(false);
         let catalog = lookup_effort_catalog(&id);
 
-        // 上游显式下发的 canDisableThinking 优先；缺失时先看内置覆盖表，再退回 onlyReasoning 推断
         let upstream_can_disable = reasoning_obj
             .and_then(|r| r.get("canDisableThinking"))
             .and_then(|v| v.as_bool());
@@ -654,11 +618,11 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
             .and_then(|r| r.get("effort"))
             .and_then(|v| v.as_str());
 
-        // 档位矩阵来源判定：上游非子集矩阵 > 半截矩阵按覆盖表补全(merged) > 覆盖表 > 扁平值
         let (supported_efforts, efforts_source) =
             resolve_reasoning_matrix(upstream_efforts, flat_effort, catalog);
 
-        let default_effort = reasoning_obj.and_then(|r| r.get("defaultEffort"))
+        let default_effort = reasoning_obj
+            .and_then(|r| r.get("defaultEffort"))
             .or_else(|| reasoning_obj.and_then(|r| r.get("effort")))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
@@ -666,25 +630,29 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
             .unwrap_or_else(|| "auto".to_string());
 
         let desc = truncate_description(
-            m.get("descriptionZh").and_then(|v| v.as_str())
+            m.get("descriptionZh")
+                .and_then(|v| v.as_str())
                 .or_else(|| m.get("descriptionEn").and_then(|v| v.as_str()))
                 .unwrap_or(""),
         );
 
-        let source_tag = if in_cb && in_wb {
-            "双端"
-        } else if in_wb {
-            "WorkBuddy"
-        } else {
-            "CodeBuddy"
-        };
+        let source_tag = resolve_region_source_tag(in_cn, in_intl);
         let (tags, badges) = parse_model_tags_and_badges(raw_tags_map.get(&id), source_tag);
 
-        // 读取用户个性化覆盖设置（上下文手改已废除，仅保留思考强度）
         let mut custom_effort = None;
         if let Some(cfg) = custom_settings.get(&id) {
             custom_effort = cfg.get("reasoning_effort").and_then(|v| v.as_str()).map(|s| s.to_string());
         }
+
+        let unavail_set = if in_cn && !in_intl {
+            cn.unavailable.unwrap_or(fallback_unavailable)
+        } else if in_intl && !in_cn {
+            intl.unavailable.unwrap_or(fallback_unavailable)
+        } else if active_region == super::shared::AccountRegion::Intl {
+            intl.unavailable.or(cn.unavailable).unwrap_or(fallback_unavailable)
+        } else {
+            cn.unavailable.or(intl.unavailable).unwrap_or(fallback_unavailable)
+        };
 
         list.push(ModelMetaItem {
             id: id.clone(),
@@ -703,11 +671,130 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
             custom_context_window: None,
             custom_reasoning_effort: custom_effort,
             efforts_source,
-            availability: if unavailable.contains(&id) { "unavailable".to_string() } else { "available".to_string() },
+            availability: if unavail_set.contains(&id) {
+                "unavailable".to_string()
+            } else {
+                "available".to_string()
+            },
         });
     }
 
-    Ok(list)
+    list
+}
+
+#[tauri::command]
+pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaItem>, String> {
+    use super::shared::AccountRegion;
+
+    let st = load_accounts_state()?;
+    let explicit_region = match region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(AccountRegion::parse(raw)?),
+        None => None,
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401，且 v2 models 在国际站为 404），绕过环境代理避免节点故障
+    let client = super::shared::upstream_client(30);
+    let custom_settings = load_model_settings();
+
+    if let Some(r) = explicit_region {
+        let (target_uid, mut session) = super::shared::select_account_for_region(&st, r, now_ms)
+            .ok_or_else(|| {
+                format!(
+                    "当前没有可用的{}账号，请先授权登录或导入{}账号",
+                    r.label(),
+                    r.label()
+                )
+            })?;
+        let (url, token, acct_uid) = extract_model_request_target(&mut session)?;
+        let list = fetch_models_single_url(&client, r.label(), &url, &token, &acct_uid).await?;
+        let unavail = load_unavailable_models(&target_uid);
+        let (cn, intl) = match r {
+            AccountRegion::Cn => (
+                RegionModelsInput { models: list, unavailable: Some(&unavail) },
+                RegionModelsInput { models: Vec::new(), unavailable: None },
+            ),
+            AccountRegion::Intl => (
+                RegionModelsInput { models: Vec::new(), unavailable: None },
+                RegionModelsInput { models: list, unavailable: Some(&unavail) },
+            ),
+        };
+        return Ok(build_model_meta_items(cn, intl, r, &custom_settings, &unavail));
+    }
+
+    let mut cn_acct = super::shared::select_account_for_region(&st, AccountRegion::Cn, now_ms);
+    let mut intl_acct = super::shared::select_account_for_region(&st, AccountRegion::Intl, now_ms);
+    if cn_acct.is_none() && intl_acct.is_none() {
+        let mut s = st
+            .accounts
+            .get(&st.active_uid)
+            .cloned()
+            .ok_or_else(|| "当前未登录任何账号".to_string())?;
+        super::shared::ensure_session_decrypted(&mut s)?;
+        match super::shared::account_region_of(s.get("auth")) {
+            AccountRegion::Cn => cn_acct = Some((st.active_uid.clone(), s)),
+            AccountRegion::Intl => intl_acct = Some((st.active_uid.clone(), s)),
+        }
+    }
+
+    let active_region = super::shared::account_region_of(
+        st.accounts.get(&st.active_uid).and_then(|s| s.get("auth")),
+    );
+    let fallback_unavail = load_unavailable_models(&st.active_uid);
+    let cn_uid = cn_acct.as_ref().map(|(u, _)| u.clone());
+    let intl_uid = intl_acct.as_ref().map(|(u, _)| u.clone());
+
+    let (cn_models, intl_models) = match (cn_acct, intl_acct) {
+        (Some((_, mut cn_sess)), Some((_, mut intl_sess))) => {
+            let cn_target = extract_model_request_target(&mut cn_sess);
+            let intl_target = extract_model_request_target(&mut intl_sess);
+            match (cn_target, intl_target) {
+                (Ok((cn_url, ct, cu)), Ok((intl_url, it, iu))) => {
+                    fetch_dual_region_models(&client, (&cn_url, &ct, &cu), (&intl_url, &it, &iu))
+                        .await?
+                }
+                (Ok((cn_url, ct, cu)), Err(ie)) => {
+                    let cn_res =
+                        fetch_models_single_url(&client, "国内版", &cn_url, &ct, &cu).await;
+                    combine_dual_endpoint_models(cn_res, Err(ie))?
+                }
+                (Err(ce), Ok((intl_url, it, iu))) => {
+                    let intl_res =
+                        fetch_models_single_url(&client, "国际版", &intl_url, &it, &iu).await;
+                    combine_dual_endpoint_models(Err(ce), intl_res)?
+                }
+                (Err(ce), Err(ie)) => {
+                    return Err(format!("获取模型列表失败：{ce}；{ie}"));
+                }
+            }
+        }
+        (Some((_, mut cn_sess)), None) => {
+            let (url, token, acct_uid) = extract_model_request_target(&mut cn_sess)?;
+            let list = fetch_models_single_url(&client, "国内版", &url, &token, &acct_uid).await?;
+            (list, Vec::new())
+        }
+        (None, Some((_, mut intl_sess))) => {
+            let (url, token, acct_uid) = extract_model_request_target(&mut intl_sess)?;
+            let list = fetch_models_single_url(&client, "国际版", &url, &token, &acct_uid).await?;
+            (Vec::new(), list)
+        }
+        (None, None) => return Err("当前未登录任何账号".to_string()),
+    };
+
+    let cn_unavail = cn_uid.as_deref().map(load_unavailable_models);
+    let intl_unavail = intl_uid.as_deref().map(load_unavailable_models);
+    Ok(build_model_meta_items(
+        RegionModelsInput {
+            models: cn_models,
+            unavailable: cn_unavail.as_ref(),
+        },
+        RegionModelsInput {
+            models: intl_models,
+            unavailable: intl_unavail.as_ref(),
+        },
+        active_region,
+        &custom_settings,
+        &fallback_unavail,
+    ))
 }
 
 #[tauri::command]
@@ -1141,8 +1228,12 @@ mod reasoning_matrix_tests {
         // 1. 双端 401 / 502：必须暴露真实 HTTP 状态与鉴权提示，而不是吞成泛化错误
         let (cb_401, h1) = spawn_single_http_response("401 Unauthorized", r#"{"code":401,"msg":"bad token"}"#);
         let (wb_502, h2) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
-        let err = tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_401, &wb_502, "tok", "u1"))
-            .unwrap_err();
+        let err = tauri::async_runtime::block_on(fetch_dual_region_models(
+            &client,
+            (&cb_401, "cn-tok", "cn-u1"),
+            (&wb_502, "intl-tok", "intl-u1"),
+        ))
+        .unwrap_err();
         let _ = h1.join();
         let _ = h2.join();
         assert!(err.contains("401") && err.contains("鉴权"), "应透传 401 鉴权提示: {err}");
@@ -1151,9 +1242,12 @@ mod reasoning_matrix_tests {
         // 2. 一端失败 + 另一端可用：保留可用端结果（部分合并）
         let (cb_500, h3) = spawn_single_http_response("500 Internal Server Error", "{}");
         let (wb_ok, h4) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[{"id":"wb-only"}]}}"#);
-        let (cb_list, wb_list) =
-            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_500, &wb_ok, "tok", "u1"))
-                .expect("单端可用时不应整体报错");
+        let (cb_list, wb_list) = tauri::async_runtime::block_on(fetch_dual_region_models(
+            &client,
+            (&cb_500, "cn-tok", "cn-u1"),
+            (&wb_ok, "intl-tok", "intl-u1"),
+        ))
+        .expect("单端可用时不应整体报错");
         let _ = h3.join();
         let _ = h4.join();
         assert!(cb_list.is_empty());
@@ -1163,18 +1257,21 @@ mod reasoning_matrix_tests {
         // 3. 双端均正常返回 200 空列表：返回 Ok(([], [])) 而非报错
         let (cb_empty, h5) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
         let (wb_empty, h6) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
-        let (c0, w0) =
-            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_empty, &wb_empty, "tok", "u1"))
-                .expect("双端 200 空列表不应误报网络失败");
+        let (c0, w0) = tauri::async_runtime::block_on(fetch_dual_region_models(
+            &client,
+            (&cb_empty, "cn-tok", "cn-u1"),
+            (&wb_empty, "intl-tok", "intl-u1"),
+        ))
+        .expect("双端 200 空列表不应误报网络失败");
         let _ = h5.join();
         let _ = h6.join();
         assert!(c0.is_empty() && w0.is_empty());
 
         // 4. code != 0 / 非法 JSON / 连接拒绝均给出明确错误信息
-        assert!(parse_models_endpoint_payload("CodeBuddy", 200, r#"{"code":11128,"msg":"denied"}"#)
+        assert!(parse_models_endpoint_payload("国内版", 200, r#"{"code":11128,"msg":"denied"}"#)
             .unwrap_err()
             .contains("denied"));
-        assert!(parse_models_endpoint_payload("WorkBuddy", 200, "not-json")
+        assert!(parse_models_endpoint_payload("国际版", 200, "not-json")
             .unwrap_err()
             .contains("JSON"));
         let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1183,12 +1280,10 @@ mod reasoning_matrix_tests {
             .unwrap()
             .port();
         let closed_url = format!("http://127.0.0.1:{unused_port}");
-        let net_err = tauri::async_runtime::block_on(fetch_models_from_urls(
+        let net_err = tauri::async_runtime::block_on(fetch_dual_region_models(
             &client,
-            &closed_url,
-            &closed_url,
-            "tok",
-            "u1",
+            (&closed_url, "cn-tok", "cn-u1"),
+            (&closed_url, "intl-tok", "intl-u1"),
         ))
         .unwrap_err();
         assert!(net_err.contains("请求失败"), "网络故障应透传连接失败信息: {net_err}");
@@ -1196,18 +1291,24 @@ mod reasoning_matrix_tests {
         // 5. 一端返回 200 空列表 + 另一端失败（502）：空列表不能遮蔽另一端真实错误
         let (cb_e5, h7) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
         let (wb_502b, h8) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
-        let half_empty_err =
-            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_e5, &wb_502b, "tok", "u1"))
-                .unwrap_err();
+        let half_empty_err = tauri::async_runtime::block_on(fetch_dual_region_models(
+            &client,
+            (&cb_e5, "cn-tok", "cn-u1"),
+            (&wb_502b, "intl-tok", "intl-u1"),
+        ))
+        .unwrap_err();
         let _ = h7.join();
         let _ = h8.join();
         assert!(half_empty_err.contains("502"), "空列表端不应吞掉另一端 502: {half_empty_err}");
 
         let (cb_502b, h9) = spawn_single_http_response("502 Bad Gateway", "bad gateway");
         let (wb_e5, h10) = spawn_single_http_response("200 OK", r#"{"code":0,"data":{"models":[]}}"#);
-        let half_empty_err2 =
-            tauri::async_runtime::block_on(fetch_models_from_urls(&client, &cb_502b, &wb_e5, "tok", "u1"))
-                .unwrap_err();
+        let half_empty_err2 = tauri::async_runtime::block_on(fetch_dual_region_models(
+            &client,
+            (&cb_502b, "cn-tok", "cn-u1"),
+            (&wb_e5, "intl-tok", "intl-u1"),
+        ))
+        .unwrap_err();
         let _ = h9.join();
         let _ = h10.join();
         assert!(half_empty_err2.contains("502"), "空列表端不应吞掉另一端 502: {half_empty_err2}");
@@ -1270,25 +1371,72 @@ mod reasoning_matrix_tests {
     }
 
     #[test]
-    fn models_urls_split_explicit_cn_and_intl_without_cross_region_noise() {
-        use super::super::shared::AccountRegion;
+    fn models_url_for_auth_routes_cn_and_intl_without_cross_region_noise() {
         let cn_auth = serde_json::json!({"domain": "www.codebuddy.cn"});
         let intl_auth = serde_json::json!({"realm": "global", "domain": "www.workbuddy.ai"});
 
         assert_eq!(
-            models_urls_for_account(&cn_auth, Some(AccountRegion::Cn)),
-            ("https://copilot.tencent.com/v2/enterprises/personal/models".to_string(), None)
+            models_url_for_auth(&cn_auth),
+            "https://copilot.tencent.com/v2/enterprises/personal/models"
         );
         assert_eq!(
-            models_urls_for_account(&intl_auth, Some(AccountRegion::Intl)),
-            ("https://www.workbuddy.ai/v3/config".to_string(), None)
+            models_url_for_auth(&intl_auth),
+            "https://www.workbuddy.ai/v3/config"
         );
-        assert_eq!(
-            models_urls_for_account(&cn_auth, None),
-            (
-                "https://copilot.tencent.com/v2/enterprises/personal/models".to_string(),
-                Some("https://www.codebuddy.ai/v3/config".to_string()),
-            )
+    }
+
+    #[test]
+    fn merge_dual_region_models_labels_cn_intl_dual_and_scoped_availability() {
+        use super::super::shared::AccountRegion;
+        use std::collections::HashSet;
+
+        assert_eq!(resolve_region_source_tag(true, false), "国内版");
+        assert_eq!(resolve_region_source_tag(false, true), "国际版");
+        assert_eq!(resolve_region_source_tag(true, true), "双端");
+
+        let cn_models = vec![
+            serde_json::json!({"id": "shared", "credits": "1x", "tags": ["badge:夜间免费:#1E90FF"]}),
+            serde_json::json!({"id": "cn-only", "credits": "0.5x"}),
+            serde_json::json!({"id": "intl-only-dropped-cn", "disabled": true}),
+        ];
+        let intl_models = vec![
+            serde_json::json!({"id": "shared", "credits": "2x", "tags": ["badge:夜间折扣:#1E90FF"]}),
+            serde_json::json!({"id": "intl-only", "credits": "3x"}),
+            serde_json::json!({"id": "intl-only-dropped-cn", "credits": "1x"}),
+        ];
+
+        let mut cn_unavail = HashSet::new();
+        cn_unavail.insert("cn-only".to_string());
+        let mut intl_unavail = HashSet::new();
+        intl_unavail.insert("shared".to_string());
+        let fallback_unavail = HashSet::new();
+        let custom_settings = HashMap::new();
+
+        let items = build_model_meta_items(
+            RegionModelsInput { models: cn_models, unavailable: Some(&cn_unavail) },
+            RegionModelsInput { models: intl_models, unavailable: Some(&intl_unavail) },
+            AccountRegion::Intl,
+            &custom_settings,
+            &fallback_unavail,
         );
+
+        let by_id: HashMap<&str, &ModelMetaItem> = items.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert_eq!(by_id.len(), 4);
+
+        let shared = by_id["shared"];
+        assert_eq!(shared.credits, "2x", "活跃区域（国际版）元数据应优先");
+        assert_eq!(shared.tags, vec!["双端", "夜间折扣", "夜间免费"]);
+        assert_eq!(shared.availability, "unavailable", "双端模型应跟随活跃区域账号可用性");
+
+        let cn_only = by_id["cn-only"];
+        assert_eq!(cn_only.tags, vec!["国内版"]);
+        assert_eq!(cn_only.availability, "unavailable", "国内独有模型应检查国内账号可用性");
+
+        let intl_only = by_id["intl-only"];
+        assert_eq!(intl_only.tags, vec!["国际版"]);
+        assert_eq!(intl_only.availability, "available");
+
+        let dropped_in_cn = by_id["intl-only-dropped-cn"];
+        assert_eq!(dropped_in_cn.tags, vec!["国际版"], "一端 disabled 的条目不应被计入双端");
     }
 }
