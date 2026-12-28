@@ -41,6 +41,99 @@ struct HelperOutput {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct VariantMeta {
+    variant: Option<String>,
+}
+
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    let mut nums = Vec::new();
+    let mut cur: Option<u32> = None;
+    for ch in name.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = cur.take() {
+            nums.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        nums.push(n);
+    }
+    if nums.is_empty() {
+        nums.push(0);
+    }
+    nums
+}
+
+fn read_sdk_variant(dir: &Path) -> Option<String> {
+    for p in [
+        dir.join("build").join("Release").join("turing-sdk-variant.json"),
+        dir.join("turing-sdk-variant.json"),
+    ] {
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        if let Ok(meta) = serde_json::from_str::<VariantMeta>(&raw) {
+            if let Some(v) = meta
+                .variant
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn list_sorted_version_dirs(parent: &Path, prefix_filter: Option<&str>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(Vec<u32>, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            if let Some(prefix) = prefix_filter {
+                if !name.to_ascii_lowercase().starts_with(prefix) {
+                    return None;
+                }
+            }
+            Some((parse_version_tuple(&name), name, path))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.into_iter().map(|(_, _, p)| p).collect()
+}
+
+fn append_app_root_candidates(
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    app_root: &Path,
+) {
+    let versions_dir = app_root.join("versions");
+    for ver_dir in list_sorted_version_dirs(&versions_dir, None) {
+        for rel in REL_SDK_PATHS {
+            push_unique_candidate(out, seen, join_rel(&ver_dir, rel));
+        }
+    }
+    for rel in REL_SDK_PATHS {
+        push_unique_candidate(out, seen, join_rel(app_root, rel));
+    }
+    for ver_dir in list_sorted_version_dirs(app_root, Some("app-")) {
+        for rel in REL_SDK_PATHS {
+            push_unique_candidate(out, seen, join_rel(&ver_dir, rel));
+        }
+    }
+}
+
 fn dir_contains_ignore_case(dir: &Path, target: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -125,9 +218,7 @@ fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, can
 fn append_install_base_variants(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, base: &Path) {
     for app_dir in ["WorkBuddy", "workbuddy"] {
         let app_root = base.join(app_dir);
-        for rel in REL_SDK_PATHS {
-            push_unique_candidate(out, seen, join_rel(&app_root, rel));
-        }
+        append_app_root_candidates(out, seen, &app_root);
     }
 }
 
@@ -181,9 +272,7 @@ fn explicit_sdk_base_and_candidates(env: &SdkSearchEnv) -> (Option<PathBuf>, Vec
     if looks_like_sdk(&explicit, false) {
         push_unique_candidate(&mut cands, &mut seen, explicit.clone());
     } else {
-        for rel in REL_SDK_PATHS {
-            push_unique_candidate(&mut cands, &mut seen, join_rel(&explicit, rel));
-        }
+        append_app_root_candidates(&mut cands, &mut seen, &explicit);
     }
     (Some(explicit), cands)
 }
@@ -227,6 +316,7 @@ pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
         .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase());
     let candidates = collect_candidate_dirs_with(env);
 
+    let mut fallback_unspecified: Option<PathBuf> = None;
     for cand in &candidates {
         if let Some(ref exp_key) = explicit_key {
             let cand_key = cand
@@ -237,9 +327,21 @@ pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
                 continue;
             }
         }
-        if looks_like_sdk(cand, true) {
-            return Some(cand.clone());
+        if !looks_like_sdk(cand, true) {
+            continue;
         }
+        match read_sdk_variant(cand).as_deref() {
+            Some("domestic") => return Some(cand.clone()),
+            Some("overseas") => continue,
+            _ => {
+                if fallback_unspecified.is_none() {
+                    fallback_unspecified = Some(cand.clone());
+                }
+            }
+        }
+    }
+    if fallback_unspecified.is_some() {
+        return fallback_unspecified;
     }
 
     if let Some(exp) = explicit_root {
@@ -268,7 +370,33 @@ pub enum NodeRuntime {
     ElectronAsNode(PathBuf),
 }
 
-/// Resolve Node runtime cleanly: PATH `node` -> managed `.workbuddy/binaries/node` -> `WorkBuddy.exe` (`ELECTRON_RUN_AS_NODE=1`).
+/// Push Electron runtimes from `dir`, preferring `WorkBuddy-app.exe` and only
+/// accepting `WorkBuddy.exe` when sibling `resources/` exists (avoids outer Squirrel stubs).
+fn append_electron_runtimes_in_dir(dir: &Path, push: &mut impl FnMut(NodeRuntime)) {
+    let has_resources = dir.join("resources").is_dir();
+    let app_exe = dir.join("WorkBuddy-app.exe");
+    if app_exe.is_file() {
+        push(NodeRuntime::ElectronAsNode(app_exe));
+    }
+    if has_resources {
+        let wb_exe = dir.join("WorkBuddy.exe");
+        if wb_exe.is_file() {
+            push(NodeRuntime::ElectronAsNode(wb_exe));
+        }
+    }
+}
+
+fn append_electron_runtimes_under_app_root(app_root: &Path, push: &mut impl FnMut(NodeRuntime)) {
+    for ver_dir in list_sorted_version_dirs(&app_root.join("versions"), None) {
+        append_electron_runtimes_in_dir(&ver_dir, push);
+    }
+    append_electron_runtimes_in_dir(app_root, push);
+    for ver_dir in list_sorted_version_dirs(app_root, Some("app-")) {
+        append_electron_runtimes_in_dir(&ver_dir, push);
+    }
+}
+
+/// Resolve Node runtime cleanly: PATH `node` -> managed `.workbuddy/binaries/node` -> `WorkBuddy-app.exe` / `WorkBuddy.exe` (`ELECTRON_RUN_AS_NODE=1`).
 pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
     let mut runtimes = Vec::new();
     let mut seen = HashSet::new();
@@ -303,37 +431,22 @@ pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
                 push(NodeRuntime::Standard(cand));
             }
         }
-        for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
-            let wb_exe = Path::new(&local).join("WorkBuddy").join(name);
-            if wb_exe.is_file() {
-                push(NodeRuntime::ElectronAsNode(wb_exe));
-            }
-            let prog_exe = Path::new(&local).join("Programs").join("WorkBuddy").join(name);
-            if prog_exe.is_file() {
-                push(NodeRuntime::ElectronAsNode(prog_exe));
-            }
-        }
+        append_electron_runtimes_under_app_root(&Path::new(&local).join("WorkBuddy"), &mut push);
+        append_electron_runtimes_under_app_root(
+            &Path::new(&local).join("Programs").join("WorkBuddy"),
+            &mut push,
+        );
     }
 
     if let Some(sdk) = sdk_dir {
         for anc in sdk.ancestors().take(6) {
-            for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
-                let wb_exe = anc.join(name);
-                if wb_exe.is_file() {
-                    push(NodeRuntime::ElectronAsNode(wb_exe));
-                }
-            }
+            append_electron_runtimes_in_dir(anc, &mut push);
         }
     }
 
     for key in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = env_nonempty(key) {
-            for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
-                let wb_exe = Path::new(&base).join("WorkBuddy").join(name);
-                if wb_exe.is_file() {
-                    push(NodeRuntime::ElectronAsNode(wb_exe));
-                }
-            }
+            append_electron_runtimes_under_app_root(&Path::new(&base).join("WorkBuddy"), &mut push);
         }
     }
     runtimes
@@ -637,5 +750,104 @@ mod tests {
         assert!(!is_valid_device_token("v3:bad token"));
         assert!(!is_valid_device_token("v3:bad\ntoken"));
         assert!(!is_valid_device_token("v3:中文"));
+    }
+
+    #[test]
+    fn find_sdk_dir_scans_versions_desc_prefers_domestic_and_rejects_no_index_cjs() {
+        let sandbox =
+            std::env::temp_dir().join(format!("wb2a_ver_sdk_{}", Uuid::new_v4().simple()));
+        let app_root = sandbox.join("WorkBuddy");
+        let make_ver = |ver: &str, variant: Option<&str>| {
+            let sdk = app_root
+                .join("versions")
+                .join(ver)
+                .join("resources")
+                .join("app.asar.unpacked")
+                .join("native")
+                .join("turing-sdk");
+            std::fs::create_dir_all(sdk.join("build").join("Release")).unwrap();
+            std::fs::write(sdk.join("index.cjs"), "").unwrap();
+            std::fs::write(sdk.join("turing_sdk.node"), "").unwrap();
+            std::fs::write(sdk.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#).unwrap();
+            if let Some(v) = variant {
+                std::fs::write(
+                    sdk.join("build").join("Release").join("turing-sdk-variant.json"),
+                    format!(r#"{{"variant":"{v}"}}"#),
+                )
+                .unwrap();
+            }
+            sdk
+        };
+        let _stub = make_ver(".5.13.9.stub", Some("domestic"));
+        let _older = make_ver("5.9.9", Some("domestic"));
+        let latest_domestic = make_ver("5.13.2", Some("domestic"));
+        let _overseas = make_ver("5.13.4", Some("overseas"));
+
+        // 无 index.cjs 的目录仍须严格/宽松双拒
+        let no_index = sandbox.join("bare-node");
+        std::fs::create_dir_all(&no_index).unwrap();
+        std::fs::write(no_index.join("turing_sdk.node"), "").unwrap();
+        std::fs::write(no_index.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#)
+            .unwrap();
+        assert!(!looks_like_sdk(&no_index, true));
+        assert!(!looks_like_sdk(&no_index, false));
+
+        let env = SdkSearchEnv {
+            explicit_sdk_dir: None,
+            drives: None,
+            base_dirs: vec![sandbox.to_string_lossy().into_owned()],
+        };
+        assert_eq!(find_sdk_dir_with(&env).as_deref(), Some(latest_domestic.as_path()));
+
+        // 外层 Squirrel WorkBuddy.exe（无同级 resources/）必须跳过；同级 WorkBuddy-app.exe 优先
+        std::fs::write(app_root.join("WorkBuddy.exe"), "stub").unwrap();
+        let ver_dir = app_root.join("versions").join("5.13.2");
+        let app_exe = ver_dir.join("WorkBuddy-app.exe");
+        let inner_wb = ver_dir.join("WorkBuddy.exe");
+        std::fs::write(&app_exe, "electron").unwrap();
+        std::fs::write(&inner_wb, "electron").unwrap();
+
+        let mut found = Vec::new();
+        append_electron_runtimes_under_app_root(&app_root, &mut |rt| found.push(rt));
+        assert_eq!(
+            found,
+            vec![
+                NodeRuntime::ElectronAsNode(app_exe),
+                NodeRuntime::ElectronAsNode(inner_wb),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn find_sdk_dir_skips_overseas_only_in_strict_round() {
+        let sandbox =
+            std::env::temp_dir().join(format!("wb2a_overseas_{}", Uuid::new_v4().simple()));
+        let sdk = sandbox
+            .join("WorkBuddy")
+            .join("versions")
+            .join("5.13.4")
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("native")
+            .join("turing-sdk");
+        std::fs::create_dir_all(sdk.join("build").join("Release")).unwrap();
+        std::fs::write(sdk.join("index.cjs"), "").unwrap();
+        std::fs::write(sdk.join("turing_sdk.node"), "").unwrap();
+        std::fs::write(sdk.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#).unwrap();
+        std::fs::write(
+            sdk.join("build").join("Release").join("turing-sdk-variant.json"),
+            r#"{"variant":"overseas"}"#,
+        )
+        .unwrap();
+
+        let env = SdkSearchEnv {
+            explicit_sdk_dir: None,
+            drives: None,
+            base_dirs: vec![sandbox.to_string_lossy().into_owned()],
+        };
+        assert_eq!(find_sdk_dir_with(&env), None);
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

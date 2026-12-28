@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub snapshots: bool,
     #[serde(default = "default_snapshots_keep")]
     pub snapshots_keep: u32,
+    #[serde(default)]
+    pub device_token_intl: bool,
 }
 
 fn default_proxy_port() -> u16 {
@@ -90,6 +92,7 @@ impl Default for AppConfig {
             listen_host: default_listen_host(),
             snapshots: default_snapshots(),
             snapshots_keep: default_snapshots_keep(),
+            device_token_intl: false,
         }
     }
 }

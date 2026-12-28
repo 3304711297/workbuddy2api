@@ -21,6 +21,7 @@ export interface AppConfig {
   listen_host: string;
   snapshots: boolean;
   snapshots_keep: number;
+  device_token_intl: boolean;
 }
 
 export interface LoginState {

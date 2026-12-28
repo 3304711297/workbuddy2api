@@ -135,10 +135,46 @@ async fn intl_headers_and_revoked_invalid_reason_persist_while_html_does_not() {
         .await;
     assert_eq!(intl_hdrs.get("x-no-enterprise-id").unwrap(), "1");
     assert_eq!(intl_hdrs.get("origin").unwrap(), "https://www.workbuddy.ai");
+    assert!(intl_hdrs.get("x-device-token").is_none());
 
     assert!(mgr.get_active_session().await.is_err());
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
     assert!(saved["accounts"]["u1"]["auth"]["invalidReason"].as_str().unwrap().contains("12153"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn device_token_intl_setting_gates_intl_without_blocking_cn() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_dt_intl_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stor = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| {
+        Box::pin(async { Some("v3:domestic-tok".into()) })
+    }));
+    let mgr = CredentialManager::new(Arc::clone(&stor), turing, None);
+    let cn_auth = serde_json::json!({"accessToken": "a", "domain": "www.codebuddy.cn"});
+    let intl_auth = serde_json::json!({"accessToken": "a", "domain": "www.workbuddy.ai"});
+    let acct = serde_json::json!({"uid": "u1"});
+
+    assert!(should_send_device_token(&cn_auth, false));
+    assert!(!should_send_device_token(&intl_auth, false));
+    assert!(should_send_device_token(&intl_auth, true));
+
+    // 默认（无 settings.json 或 device_token_intl=false）：CN 带头，Intl 不带头
+    let cn_hdrs = mgr.build_headers_for(&cn_auth, &acct).await;
+    assert_eq!(cn_hdrs.get("x-device-token").and_then(|v| v.to_str().ok()), Some("v3:domestic-tok"));
+    let intl_off = mgr.build_headers_for(&intl_auth, &acct).await;
+    assert!(intl_off.get("x-device-token").is_none());
+
+    // 热读开启 device_token_intl=true 后，Intl 开始带头
+    std::fs::write(dir.join("settings.json"), r#"{"device_token_intl":true}"#).unwrap();
+    let _ = stor.load_app_settings(true);
+    let intl_on = mgr.build_headers_for(&intl_auth, &acct).await;
+    assert_eq!(intl_on.get("x-device-token").and_then(|v| v.to_str().ok()), Some("v3:domestic-tok"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

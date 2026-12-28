@@ -102,6 +102,9 @@ pub struct AppConfig {
     /// 快照保留条数（默认 200，超 2*keep 轮转保留 keep 条）
     #[serde(default = "default_snapshots_keep")]
     pub snapshots_keep: u32,
+    /// 是否向国际版（workbuddy.ai）账号发送本机 Turing SDK 的 X-Device-Token（默认关闭，防国内变体错配与跨号关联）
+    #[serde(default)]
+    pub device_token_intl: bool,
 }
 
 fn default_listen_host() -> String {
@@ -164,6 +167,7 @@ impl Default for AppConfig {
             listen_host: default_listen_host(),
             snapshots: default_snapshots(),
             snapshots_keep: default_snapshots_keep(),
+            device_token_intl: false,
         }
     }
 }

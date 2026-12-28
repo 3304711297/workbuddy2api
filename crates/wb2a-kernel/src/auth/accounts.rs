@@ -461,7 +461,17 @@ impl CredentialManager {
     }
 
     pub async fn build_headers_for(&self, auth: &Value, account: &Value) -> HeaderMap {
-        let dev_tok = self.turing.get_token().await;
+        let intl_enabled = self
+            .storage
+            .load_app_settings(false)
+            .get("device_token_intl")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dev_tok = if super::helpers::should_send_device_token(auth, intl_enabled) {
+            self.turing.get_token().await
+        } else {
+            None
+        };
         build_upstream_headers(auth, account, self.ua_override.as_deref(), dev_tok.as_deref())
     }
 }

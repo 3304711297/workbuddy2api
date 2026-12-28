@@ -30,6 +30,16 @@ pub fn user_agent_for(domain: Option<&str>, ua_override: Option<&str>) -> String
     }
 }
 
+/// Whether `X-Device-Token` should be sent for the account's realm.
+/// CN accounts always attempt to attach the device token; Intl accounts require explicit opt-in.
+pub fn should_send_device_token(auth: &Value, device_token_intl: bool) -> bool {
+    if upstream_base_for(auth) == UPSTREAM_BASE_INTL {
+        device_token_intl
+    } else {
+        true
+    }
+}
+
 /// Build the full upstream request header map for CN/Global accounts.
 pub fn build_upstream_headers(
     auth: &Value,

@@ -88,7 +88,7 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
     fs.mkdirSync(sdk, { recursive: true });
     writeStrictSdk(sdk);
 
-    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined }, () => {
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined, WORKBUDDY_TURING_DRIVES: undefined }, () => {
       assert.strictEqual(findSdkDir(), sdk, '应选中带强特征的 SDK 目录');
     });
   });
@@ -102,7 +102,7 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
 
     const looseOnly = writeLooseOnly(makeDir(sandbox, 'loose-b'));
 
-    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: looseOnly }, () => {
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: looseOnly, WORKBUDDY_TURING_DRIVES: undefined }, () => {
       // 严格轮必须赢：即便显式目录存在，也只能被第二轮（宽松）选中
       assert.strictEqual(findSdkDir(), strictSdk,
         '严格特征目录必须优先于显式宽松目录（否则宽松入口会劫持选择，严格校验形同虚设）');
@@ -122,7 +122,7 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
     const explicitStrong = makeDir(sandbox, 'explicit-strong-b2');
     writeStrictSdk(explicitStrong);
 
-    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeB2, WORKBUDDY_TURING_SDK_DIR: explicitStrong }, () => {
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeB2, WORKBUDDY_TURING_SDK_DIR: explicitStrong, WORKBUDDY_TURING_DRIVES: undefined }, () => {
       assert.strictEqual(findSdkDir(), regularSdk,
         '两个强特征目录并存时，应由常规安装位胜出（显式 env 属于第二轮兜底，不参与第一轮严格扫描）');
     });
@@ -203,6 +203,46 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
     const missing = path.join(sandbox, 'does-not-exist-at-all');
     assert.strictEqual(looksLikeSdk(missing, true), false, '不存在的目录必须返回 false 而非抛错');
     assert.strictEqual(looksLikeSdk(missing, false), false, '同一路径宽松模式也不得抛错');
+  });
+
+  await t.test('J. versions/<ver>/ 布局按数字版本号降序扫描，忽略 .stub，且优先 domestic 变体跳过 overseas', () => {
+    const fakeLocal = makeDir(sandbox, 'base-j');
+    const appRoot = path.join(fakeLocal, 'WorkBuddy');
+    const makeVerSdk = (ver, variant) => {
+      const sdk = path.join(appRoot, 'versions', ver, 'resources', 'app.asar.unpacked', 'native', 'turing-sdk');
+      fs.mkdirSync(path.join(sdk, 'build', 'Release'), { recursive: true });
+      writeStrictSdk(sdk);
+      if (variant) {
+        fs.writeFileSync(
+          path.join(sdk, 'build', 'Release', 'turing-sdk-variant.json'),
+          JSON.stringify({ variant })
+        );
+      }
+      return sdk;
+    };
+    makeVerSdk('.5.13.9.stub', 'domestic');
+    makeVerSdk('5.9.9', 'domestic');
+    const latestDomestic = makeVerSdk('5.13.2', 'domestic');
+    makeVerSdk('5.13.4', 'overseas');
+
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined, WORKBUDDY_TURING_DRIVES: undefined }, () => {
+      assert.strictEqual(findSdkDir(), latestDomestic, '应选中最新版本号的 domestic 变体，忽略 .stub 与 overseas');
+    });
+  });
+
+  await t.test('K. 仅存在 overseas 变体时第一轮自动扫描跳过（返回 null），不误用于国内号', () => {
+    const fakeLocal = makeDir(sandbox, 'base-k');
+    const sdk = path.join(fakeLocal, 'WorkBuddy', 'versions', '5.13.4', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk');
+    fs.mkdirSync(path.join(sdk, 'build', 'Release'), { recursive: true });
+    writeStrictSdk(sdk);
+    fs.writeFileSync(
+      path.join(sdk, 'build', 'Release', 'turing-sdk-variant.json'),
+      JSON.stringify({ variant: 'overseas' })
+    );
+
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined, WORKBUDDY_TURING_DRIVES: undefined }, () => {
+      assert.strictEqual(findSdkDir(), null, '自动扫描不应选中 overseas 变体');
+    });
   });
 });
 

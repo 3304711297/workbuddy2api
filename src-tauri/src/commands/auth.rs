@@ -113,15 +113,17 @@ pub async fn auth_begin(platform: String) -> Result<LoginState, String> {
     )
     .map_err(|e| e.to_string())?;
     // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
+    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": "www.codebuddy.cn" })).await;
     let client = super::shared::upstream_client(30);
-    let resp = client
+    let req = client
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-No-Authorization", "true")
         .header("X-No-User-Id", "true")
         .header("X-No-Enterprise-Id", "true")
         .header("X-No-Department-Info", "true")
-        .body("")
+        .body("");
+    let resp = apply_optional_device_token(req, dev_tok.as_deref())
         .send()
         .await
         .map_err(|e| format!("auth/state 请求失败: {e}"))?;
@@ -151,13 +153,15 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
     )
     .map_err(|e| e.to_string())?;
     // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
+    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": "www.codebuddy.cn" })).await;
     let client = super::shared::upstream_client(30);
-    let resp = client
+    let req = client
         .get(url)
         .header("X-No-Authorization", "true")
         .header("X-No-User-Id", "true")
         .header("X-No-Enterprise-Id", "true")
-        .header("X-No-Department-Info", "true")
+        .header("X-No-Department-Info", "true");
+    let resp = apply_optional_device_token(req, dev_tok.as_deref())
         .send()
         .await
         .map_err(|e| format!("auth/token 轮询失败: {e}"))?;
@@ -377,6 +381,26 @@ fn mark_account_invalid_reason(uid: &str, detail: &str) {
 static SHARED_TURING: std::sync::OnceLock<wb2a_kernel::turing::TuringTokenProvider> =
     std::sync::OnceLock::new();
 
+pub(crate) fn apply_optional_device_token(
+    req: reqwest::RequestBuilder,
+    device_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(tok) = device_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req.header("X-Device-Token", tok)
+    } else {
+        req
+    }
+}
+
+async fn shared_turing_token_for_auth(auth: &serde_json::Value) -> Option<String> {
+    let intl_enabled = crate::load_app_config().device_token_intl;
+    if !wb2a_kernel::auth::should_send_device_token(auth, intl_enabled) {
+        return None;
+    }
+    let turing = SHARED_TURING.get_or_init(wb2a_kernel::turing::TuringTokenProvider::new);
+    turing.get_token().await
+}
+
 pub(crate) fn build_manual_refresh_headers(
     auth: &serde_json::Value,
     account: &serde_json::Value,
@@ -391,8 +415,7 @@ async fn refresh_headers_for_account(
     account: &serde_json::Value,
     refresh_token: &str,
 ) -> reqwest::header::HeaderMap {
-    let turing = SHARED_TURING.get_or_init(wb2a_kernel::turing::TuringTokenProvider::new);
-    let dev_tok = turing.get_token().await;
+    let dev_tok = shared_turing_token_for_auth(auth).await;
     build_manual_refresh_headers(auth, account, refresh_token, dev_tok.as_deref())
 }
 
@@ -701,6 +724,46 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("WorkBuddy/"));
+    }
+
+    #[test]
+    fn oauth_device_token_attaches_when_present_and_skips_account_endpoint() {
+        let client = reqwest::Client::new();
+        let req_with = apply_optional_device_token(
+            client.get("http://127.0.0.1/v2/plugin/auth/token"),
+            Some("  v3:oauth-tok  "),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            req_with.headers().get("x-device-token").and_then(|v| v.to_str().ok()),
+            Some("v3:oauth-tok")
+        );
+
+        let req_empty = apply_optional_device_token(
+            client.get("http://127.0.0.1/v2/plugin/auth/token"),
+            Some("   "),
+        )
+        .build()
+        .unwrap();
+        assert!(req_empty.headers().get("x-device-token").is_none());
+
+        let src = include_str!("auth.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let begin_start = production.find("pub async fn auth_begin").expect("缺少 auth_begin");
+        let poll_start = production.find("pub async fn auth_poll").expect("缺少 auth_poll");
+        let acct_marker = production[poll_start..]
+            .find("let acct_url =")
+            .map(|i| poll_start + i)
+            .expect("缺少 acct_url");
+        let acct_end = production[acct_marker..]
+            .find("// 多账号管理")
+            .map(|i| acct_marker + i)
+            .expect("缺少 auth_poll 结束边界");
+        assert!(production[begin_start..poll_start].contains("apply_optional_device_token("));
+        assert!(production[poll_start..acct_marker].contains("apply_optional_device_token("));
+        assert!(!production[acct_marker..acct_end].contains("x-device-token"));
+        assert!(!production[acct_marker..acct_end].contains("apply_optional_device_token("));
     }
 
     #[test]

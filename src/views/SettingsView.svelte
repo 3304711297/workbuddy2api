@@ -215,6 +215,21 @@
     if (ok) toast.push(el.checked ? '已开启敏感内容脱敏' : '已关闭脱敏', 'success');
   }
 
+  async function toggleDeviceTokenIntl(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ device_token_intl: el.checked });
+    if (ok) {
+      toast.push(
+        el.checked
+          ? '已开启国际版发送 X-Device-Token（即时生效）'
+          : '已关闭国际版发送 X-Device-Token（即时生效）',
+        'success'
+      );
+    } else {
+      el.checked = settings.cfg.device_token_intl;
+    }
+  }
+
   async function changeModelListMode(e: Event) {
     const el = e.currentTarget as HTMLSelectElement;
     const mode = el.value as ModelListMode;
@@ -509,6 +524,24 @@
             type="checkbox"
             checked={settings.cfg.desensitize}
             onchange={(e) => void toggleDesensitize(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-device-token-intl" class="form-info">
+          <div class="form-label">国际版账号发送 X-Device-Token（即时生效）</div>
+          <div class="form-hint">
+            默认关闭：国内版始终尝试携带本机 Turing SDK 设备令牌；国际版开启后会发送当前本机令牌，可能造成国内变体错配或多账号关联。保存后即时生效，无需重启内核。
+          </div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-device-token-intl"
+            type="checkbox"
+            checked={settings.cfg.device_token_intl}
+            onchange={(e) => void toggleDeviceTokenIntl(e)}
           />
           <span class="switch-track"></span>
         </label>

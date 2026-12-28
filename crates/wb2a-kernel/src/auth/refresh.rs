@@ -28,7 +28,17 @@ impl CredentialManager {
                 fatal: true,
             });
         }
-        let dev_tok = self.turing.get_token().await;
+        let intl_enabled = self
+            .storage
+            .load_app_settings(false)
+            .get("device_token_intl")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dev_tok = if super::helpers::should_send_device_token(&auth, intl_enabled) {
+            self.turing.get_token().await
+        } else {
+            None
+        };
         let headers = build_refresh_headers(
             &auth,
             &account,

@@ -67,6 +67,68 @@ function looksLikeSdk(dir, strict) {
   }
 }
 
+function versionTuple(name) {
+  const parts = String(name || "").match(/\d+/g);
+  return parts ? parts.map((n) => parseInt(n, 10)) : [0];
+}
+
+function compareVersionDesc(a, b) {
+  const va = versionTuple(a);
+  const vb = versionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i += 1) {
+    const da = va[i] || 0;
+    const db = vb[i] || 0;
+    if (da !== db) return db - da;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function listSortedVersionDirs(parent, prefixFilter) {
+  try {
+    return fs.readdirSync(parent, { withFileTypes: true })
+      .filter((ent) => {
+        if (!ent.isDirectory()) return false;
+        if (ent.name.startsWith(".")) return false;
+        if (prefixFilter && !ent.name.toLowerCase().startsWith(prefixFilter)) return false;
+        return true;
+      })
+      .map((ent) => ent.name)
+      .sort(compareVersionDesc)
+      .map((name) => path.join(parent, name));
+  } catch (_) {
+    return [];
+  }
+}
+
+function readSdkVariant(dir) {
+  const candidates = [
+    path.join(dir, "build", "Release", "turing-sdk-variant.json"),
+    path.join(dir, "turing-sdk-variant.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (meta && typeof meta.variant === "string" && meta.variant.trim()) {
+        return meta.variant.trim().toLowerCase();
+      }
+    } catch (_) {
+      // ignore missing or malformed variant marker
+    }
+  }
+  return null;
+}
+
+function appendAppRootCandidates(add, appRoot) {
+  for (const verDir of listSortedVersionDirs(path.join(appRoot, "versions"), null)) {
+    for (const rel of REL_SDK_PATHS) add(path.join(verDir, rel));
+  }
+  for (const rel of REL_SDK_PATHS) add(path.join(appRoot, rel));
+  for (const verDir of listSortedVersionDirs(appRoot, "app-")) {
+    for (const rel of REL_SDK_PATHS) add(path.join(verDir, rel));
+  }
+}
+
 function collectCandidateDirs() {
   const out = [];
   const add = (d) => { if (d && !out.includes(d)) out.push(d); };
@@ -78,8 +140,8 @@ function collectCandidateDirs() {
     if (looksLikeSdk(e)) {
       add(e);
     } else {
-      // 当作安装基目录，拼上已知相对路径再试
-      for (const rel of REL_SDK_PATHS) add(path.join(e, rel));
+      // 当作安装基目录，展开 versions/<ver>、常规相对路径与 app-<ver>
+      appendAppRootCandidates(add, e);
     }
   }
 
@@ -118,19 +180,26 @@ function collectCandidateDirs() {
   }
 
   for (const base of bases) {
-    for (const rel of REL_SDK_PATHS) add(path.join(base, rel));
+    appendAppRootCandidates(add, base);
   }
   return out;
 }
 
 function findSdkDir() {
   const dirs = collectCandidateDirs();
-  // 第一轮：跳过显式 env 路径，用严格特征扫描常规安装位置
+  // 第一轮：跳过显式 env 路径，用严格特征扫描常规安装位置；
+  // 优先匹配 domestic 变体，其次无变体标记目录，跳过 overseas 变体防错配。
   const explicit = process.env.WORKBUDDY_TURING_SDK_DIR ? path.resolve(process.env.WORKBUDDY_TURING_SDK_DIR) : null;
+  let fallbackUnspecified = null;
   for (const dir of dirs) {
     if (explicit && path.resolve(dir) === explicit) continue;
-    if (looksLikeSdk(dir, true)) return dir;
+    if (!looksLikeSdk(dir, true)) continue;
+    const variant = readSdkVariant(dir);
+    if (variant === "domestic") return dir;
+    if (variant === "overseas") continue;
+    if (!fallbackUnspecified) fallbackUnspecified = dir;
   }
+  if (fallbackUnspecified) return fallbackUnspecified;
   // 第二轮：显式 env 路径走用户显式信任（宽松特征：index.cjs 存在即可）
   if (explicit && looksLikeSdk(explicit, false)) return explicit;
   return null;
