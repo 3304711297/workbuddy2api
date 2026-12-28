@@ -126,6 +126,13 @@ pub fn backfill_reasoning_content(body: &mut Value) {
         if obj.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
+        // Leave malformed non-string non-null `reasoning` untouched so upstream still rejects it (11101).
+        if obj
+            .get("reasoning")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            continue;
+        }
 
         let rc = match obj.get("reasoning_content").and_then(Value::as_str) {
             Some(existing) => existing.to_string(),
@@ -190,5 +197,23 @@ mod tests {
         assert_eq!(body["messages"][0]["reasoning_content"], "");
         assert_eq!(body["messages"][0]["reasoning"], " ");
         assert_eq!(body["messages"][1]["reasoning"], "thought");
+    }
+
+    #[test]
+    fn backfill_reasoning_content_preserves_non_string_reasoning() {
+        let mut body = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [
+                { "role": "assistant", "content": "ok", "reasoning": {}, "reasoning_content": "rc" },
+                { "role": "assistant", "content": "num", "reasoning": 123 },
+                { "role": "assistant", "content": "step2", "reasoning_content": "thought" }
+            ]
+        });
+        backfill_reasoning_content(&mut body);
+        assert_eq!(body["messages"][0]["reasoning"], json!({}));
+        assert_eq!(body["messages"][0]["reasoning_content"], "rc");
+        assert_eq!(body["messages"][1]["reasoning"], 123);
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(body["messages"][2]["reasoning"], "thought");
     }
 }

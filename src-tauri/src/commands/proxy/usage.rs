@@ -297,10 +297,30 @@ fn load_usage_records_cached(
     arc
 }
 
+const MIN_GEN_WINDOW_MS: i64 = 200;
+const MAX_PLAUSIBLE_TPS: f64 = 600.0;
+const MAX_TTFB_GEN_RATIO: i64 = 20;
+
+/// 生成窗口（latency - ttft）可信度守卫：
+/// 长 TTFB + 短窗口攒批回吐会除出幻数，退回端到端 latency_ms 保留样本。
+fn tps_duration_ms(output_tokens: i64, latency_ms: i64, ttft_ms: i64) -> i64 {
+    if output_tokens >= 0 && ttft_ms >= 0 && latency_ms > ttft_ms {
+        let gen_ms = latency_ms.saturating_sub(ttft_ms);
+        if gen_ms >= MIN_GEN_WINDOW_MS {
+            let rate = output_tokens as f64 * 1000.0 / gen_ms as f64;
+            let ratio_ok = (ttft_ms as i128) <= (MAX_TTFB_GEN_RATIO as i128) * (gen_ms as i128);
+            if ratio_ok && rate <= MAX_PLAUSIBLE_TPS {
+                return gen_ms;
+            }
+        }
+    }
+    latency_ms
+}
+
 /// 聚合用量记录（纯函数，便于单测）：
 /// - today 按「本地今日零点」epoch 毫秒（local_midnight_ms）切分；
 /// - hourly 按 UTC 整点分桶（前端按本地时区渲染标签），固定最近 48 个含空桶；
-/// - TPS = Σ输出tokens×1000 / Σ(latency−ttft)，仅统计 ok 且 ttft 有效的样本。
+/// - TPS = Σ输出tokens×1000 / Σ有效时长，生成窗口过短或疑似攒批回吐时退回端到端 latency_ms。
 fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: i64) -> serde_json::Value {
     let (mut t_req, mut t_ok, mut t_fail, mut t_in, mut t_out) = (0i64, 0i64, 0i64, 0i64, 0i64);
     let (mut d_req, mut d_ok, mut d_fail, mut d_in, mut d_out) = (0i64, 0i64, 0i64, 0i64, 0i64);
@@ -326,9 +346,12 @@ fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: 
         t_out += o;
         lat_sum += r.latency_ms;
         if let Some(ttft) = r.ttft_ms.filter(|&t| r.ok && r.latency_ms > t && r.output_tokens.is_some()) {
-            tps_out_sum += o;
-            tps_dur_sum += r.latency_ms - ttft;
-            tps_samples += 1;
+            let dur = tps_duration_ms(o, r.latency_ms, ttft);
+            if dur > 0 {
+                tps_out_sum += o;
+                tps_dur_sum += dur;
+                tps_samples += 1;
+            }
         }
         if r.ts >= local_midnight_ms {
             d_req += 1;

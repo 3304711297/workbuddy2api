@@ -283,6 +283,36 @@ fn tps_buckets_and_today_split() {
 }
 
 #[test]
+fn tps_burst_guard_falls_back_to_end_to_end_latency() {
+    let now: i64 = 1_700_000_000_000;
+    let h0 = now.div_euclid(3_600_000) * 3_600_000;
+    let cases = [
+        // 攒批样本（TTFB 34.005s + 251ms 窗口，1554 tok -> 6191 tok/s）退回端到端 34256ms
+        ("burst", 1554, 34_256, 34_005, 1554.0 * 1000.0 / 34_256.0),
+        // 速率超上限（406ms 吐 347 tok -> 854.7 tok/s）退回端到端 3881ms
+        ("rate_cap", 347, 3_881, 3_475, 347.0 * 1000.0 / 3_881.0),
+        // TTFB/窗口比超 20（28s / 1s = 28）退回端到端 29000ms
+        ("ratio_cap", 45, 29_000, 28_000, 45.0 * 1000.0 / 29_000.0),
+        // 短窗口 < 200ms 退回端到端 1050ms
+        ("sub_min_window", 100, 1_050, 1_000, 100.0 * 1000.0 / 1_050.0),
+        // 正常短回答（比值 12.9 <= 20，速率 26.9 <= 600）保留生成窗口 372ms
+        ("valid_short", 10, 5_172, 4_800, 10.0 * 1000.0 / 372.0),
+        // 负 TTFB 不得放大生成窗口，退回端到端 1000ms
+        ("negative_ttft", 100, 1_000, -50, 100.0),
+    ];
+    for (name, out, lat, ttft, want) in cases {
+        let v = aggregate_usage(&[rec(h0, true, Some(out), lat, Some(ttft))], now, h0);
+        assert_eq!(v["overall"]["tps_samples"], 1, "{name}: should keep sample");
+        let got = v["overall"]["tps"].as_f64().unwrap();
+        assert!((got - want).abs() < 0.05, "{name}: got={got}, want={want}");
+    }
+    // 端到端时长 <= 0 时不计入样本，防止除零或负分母
+    let zero = aggregate_usage(&[rec(h0, true, Some(10), 0, Some(-10))], now, h0);
+    assert_eq!(zero["overall"]["tps_samples"], 0);
+    assert_eq!(zero["overall"]["tps"].as_f64().unwrap(), 0.0);
+}
+
+#[test]
 fn usage_records_cache_hits_when_file_unchanged_and_invalidates_on_change() {
     let dir = std::env::temp_dir().join(format!("wb2a_usage_cache_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
