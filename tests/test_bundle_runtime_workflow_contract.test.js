@@ -64,6 +64,13 @@ test('已退役的 Python 内核、运行时与脚本不得存在于仓库', () 
 
 test('tauri.conf.json 与 build.rs 仅打包 Rust sidecar 与 turing_helper.cjs', () => {
   const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
+  const beforeBuild = String(conf.build?.beforeBuildCommand ?? '');
+  const scIdx = beforeBuild.indexOf('npm run build:sidecar');
+  const feIdx = beforeBuild.indexOf('npm run build', scIdx === -1 ? 0 : scIdx + 'npm run build:sidecar'.length);
+  assert.ok(
+    scIdx !== -1 && feIdx !== -1 && scIdx < feIdx,
+    `beforeBuildCommand 必须先执行 npm run build:sidecar 再执行 npm run build（当前: ${beforeBuild}）`
+  );
   const bundle = conf.bundle ?? {};
   assert.deepEqual(bundle.externalBin, ['binaries/workbuddy2api-core']);
   assert.deepEqual(bundle.resources, { '../turing_helper.cjs': 'turing_helper.cjs' });

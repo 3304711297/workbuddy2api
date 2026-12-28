@@ -166,7 +166,7 @@ jobs:
 
       - name: 构建安装包（NSIS，必须带 bundle）
         # 必须走 tauri CLI：裸 cargo build 会产出无前端的空壳 exe（见 AGENTS.md）
-        # tauri.conf.json 的 beforeBuildCommand 会自动先跑 npm run build
+        # tauri.conf.json 的 beforeBuildCommand 会自动先跑 npm run build:sidecar && npm run build
         run: npm run tauri build
 
       - name: 校验主程序不是无前端空壳
