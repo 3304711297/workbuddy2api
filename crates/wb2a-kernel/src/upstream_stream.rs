@@ -34,11 +34,15 @@ use wb2a_protocol::sse::{
 const TOOL_ARGS_OBS_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Default)]
+struct ToolSlotObs {
+    id: Option<String>,
+    args: String,
+    skipped: bool,
+}
+
+#[derive(Default)]
 struct ToolCallArgsObserver {
-    slots: BTreeMap<String, String>,
-    skipped: BTreeMap<String, bool>,
-    last_key: Option<String>,
-    anon_seq: usize,
+    slots: BTreeMap<usize, ToolSlotObs>,
 }
 
 impl ToolCallArgsObserver {
@@ -49,31 +53,37 @@ impl ToolCallArgsObserver {
         if args.is_empty() {
             return;
         }
-        let key = resolve_tool_slot_key(tc, self.last_key.as_deref(), &mut self.anon_seq);
-        self.last_key = Some(key.clone());
-        if self.skipped.get(&key).copied().unwrap_or(false) {
+        let key = resolve_tool_slot_key(&self.slots, |s| s.id.as_deref(), tc);
+        let slot = self.slots.entry(key).or_default();
+        if slot.id.is_none() {
+            slot.id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if slot.skipped {
             return;
         }
-        let buf = self.slots.entry(key.clone()).or_default();
-        if buf.len().saturating_add(args.len()) > TOOL_ARGS_OBS_MAX_BYTES {
-            buf.clear();
-            self.skipped.insert(key, true);
+        if slot.args.len().saturating_add(args.len()) > TOOL_ARGS_OBS_MAX_BYTES {
+            slot.args.clear();
+            slot.skipped = true;
             return;
         }
-        buf.push_str(args);
+        slot.args.push_str(args);
     }
 
-    fn find_truncated_slot(&self) -> Option<&str> {
-        for (key, raw) in &self.slots {
-            if self.skipped.get(key).copied().unwrap_or(false) {
+    fn find_truncated_slot(&self) -> Option<usize> {
+        for (&key, slot) in &self.slots {
+            if slot.skipped {
                 continue;
             }
-            let trimmed = raw.trim();
+            let trimmed = slot.args.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if serde_json::from_str::<Value>(trimmed).is_err() {
-                return Some(key.as_str());
+                return Some(key);
             }
         }
         None

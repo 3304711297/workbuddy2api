@@ -265,11 +265,12 @@ describe('AccountsView', () => {
 
     rlMode = 'hang';
     await app.checkHealth();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(typeof resolveStaleCheckin).toBe('function');
+      expect(typeof resolveStaleRl).toBe('function');
+    });
 
-    // 此时 onServiceStatusChange(true) 触发的 loadAll 与 refreshCheckinStatus 均在途
+    // 此时 onServiceStatusChange(true) 触发的 loadAll（含单次 refreshCheckinStatus）均在途
     await app.stopProxy();
     await tick();
 

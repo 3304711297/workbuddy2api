@@ -211,6 +211,7 @@ fn get_app_settings(state: State<'_, AppConfigState>) -> Result<AppConfig, Strin
     Ok(guard.clone())
 }
 
+#[cfg(test)]
 pub(crate) fn save_app_settings_with_writer<F>(
     settings: AppConfig,
     state_lock: &std::sync::Mutex<AppConfig>,

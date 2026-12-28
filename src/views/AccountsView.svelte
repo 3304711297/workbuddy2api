@@ -190,6 +190,10 @@
     loading = true;
     const port = app.effectivePort;
 
+    if (refreshCheckin && app.running) {
+      void refreshCheckinStatus();
+    }
+
     try {
       const [accRes, usageRes, rlRes] = await Promise.allSettled([
         invokeTauri<AccountItem[]>('accounts_list', {}),
@@ -220,10 +224,6 @@
       } else if (rlRes.status === 'rejected' && rlSeq.isCurrent(rlToken)) {
         rateLimit = null;
         rateLimitError = app.running ? String(rlRes.reason) : null;
-      }
-
-      if (refreshCheckin && loadSeq.isCurrent(seq) && app.running) {
-        void refreshCheckinStatus();
       }
     } finally {
       activeLoadCount = Math.max(0, activeLoadCount - 1);

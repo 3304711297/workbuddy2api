@@ -117,11 +117,10 @@ impl CredentialManager {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.read_all_accounts(false).0);
-        let _uid_guard = if uid.is_empty() {
-            None
-        } else {
-            let lock = self.get_uid_lock(&uid);
-            Some(lock.lock().await)
+        let uid_lock = (!uid.is_empty()).then(|| self.get_uid_lock(&uid));
+        let _uid_guard = match uid_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
         };
         if let Err(err) = self.execute_refresh(&uid, &fresh).await {
             if !err.fatal && auth_still_valid_now(&fresh_auth) {

@@ -191,7 +191,7 @@ pub async fn proxy_start(
     let spawn_outcome = tokio::task::spawn_blocking(move || -> Result<Option<(u32, u64)>, String> {
         let handle = app_bg.state::<ProxyHandle>();
         let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
-        if let Some(actual_port) = active_child_port_or_reap(&mut guard)? {
+        if let Some(_actual_port) = active_child_port_or_reap(&mut guard)? {
             return Ok(None); // already-running
         }
 

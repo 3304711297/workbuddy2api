@@ -47,10 +47,14 @@ test('安装与卸载前都会调用清理宏，卸载还会清理开机自启�
     assert.match(hooks, kill, `hook 未通过绝对路径 taskkill 结束 ${name}`);
   }
 
-  // 安全防误报 / 防误杀：禁止 EncodedCommand、Bypass 与按映像名全杀 python
-  assert.ok(!/-EncodedCommand/i.test(hooks), 'hook 不得使用 -EncodedCommand（高 AV 误报）');
-  assert.ok(!/-ExecutionPolicy\s+Bypass/i.test(hooks), 'hook 不得使用 -ExecutionPolicy Bypass');
-  assert.ok(!/taskkill[^\n]*\/IM\s+python(\*|\.exe)/i.test(hooks), 'hook 不得按映像名批量结束 python');
+  // 安全防误报 / 防误杀：剥离 NSIS ; 注释行后，禁止 EncodedCommand、Bypass 与按映像名全杀 python
+  const codeLines = hooks
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(';'))
+    .join('\n');
+  assert.ok(!/-EncodedCommand/i.test(codeLines), 'hook 不得使用 -EncodedCommand（高 AV 误报）');
+  assert.ok(!/-ExecutionPolicy\s+Bypass/i.test(codeLines), 'hook 不得使用 -ExecutionPolicy Bypass');
+  assert.ok(!/taskkill[^\n]*\/IM\s+python(\*|\.exe)/i.test(codeLines), 'hook 不得按映像名批量结束 python');
 
   // 旧版 Python 后端必须限定本项目路径特征
   assert.match(hooks, /workbuddy2api\*converter\.py/i);

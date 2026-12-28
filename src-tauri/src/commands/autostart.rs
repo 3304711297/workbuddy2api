@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 pub(crate) const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(test)]
 pub(crate) const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub(crate) const RUN_VALUE_NAME: &str = "WorkBuddy2API";
 pub(crate) const AUTOSTART_ARG: &str = "--autostart";
