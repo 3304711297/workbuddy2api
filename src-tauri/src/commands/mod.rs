@@ -14,6 +14,7 @@
 
 mod agents;
 mod auth;
+mod autostart;
 mod billing;
 mod proxy;
 pub(crate) mod shared;
@@ -24,6 +25,7 @@ mod update;
 // 使 lib.rs 的 generate_handler![commands::xxx] 无需改动即可解析。
 pub use self::agents::*;
 pub use self::auth::*;
+pub use self::autostart::*;
 pub use self::billing::*;
 pub use self::proxy::*;
 pub use self::update::*;

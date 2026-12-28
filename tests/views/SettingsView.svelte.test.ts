@@ -214,6 +214,34 @@ describe('SettingsView', () => {
     expect(tabLogging).toHaveAttribute('aria-selected', 'true');
     expect(document.activeElement).toBe(tabLogging);
   });
+
+  test('开启随 Windows 开机自启开关会持久化 start_on_boot 字段', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'save_app_settings') return 'ok';
+      return null;
+    });
+
+    render(SettingsView);
+    await tick();
+
+    const toggle = document.getElementById('chk-start-on-boot') as HTMLInputElement;
+    expect(toggle).not.toBeNull();
+    expect(toggle.checked).toBe(false);
+
+    await fireEvent.change(toggle, { target: { checked: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith(
+      'save_app_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({ start_on_boot: true }),
+      })
+    );
+    expect(settings.cfg.start_on_boot).toBe(true);
+  });
 });
 
 
