@@ -214,6 +214,17 @@ pub struct StorageService {
     usage_state: Mutex<UsageRingState>,
     snap_state: Mutex<SnapState>,
     log_lock: Mutex<()>,
+    checkin_all_in_flight: std::sync::atomic::AtomicBool,
+}
+
+pub struct CheckinAllGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for CheckinAllGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl StorageService {
@@ -229,7 +240,22 @@ impl StorageService {
             usage_state: Mutex::new(UsageRingState::default()),
             snap_state: Mutex::new(SnapState::default()),
             log_lock: Mutex::new(()),
+            checkin_all_in_flight: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn try_acquire_checkin_all(&self) -> Option<CheckinAllGuard<'_>> {
+        self.checkin_all_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| CheckinAllGuard {
+                flag: &self.checkin_all_in_flight,
+            })
     }
 
     pub fn with_usage_limits(

@@ -117,6 +117,12 @@ impl CredentialManager {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.read_all_accounts(false).0);
+        let _uid_guard = if uid.is_empty() {
+            None
+        } else {
+            let lock = self.get_uid_lock(&uid);
+            Some(lock.lock().await)
+        };
         if let Err(err) = self.execute_refresh(&uid, &fresh).await {
             if !err.fatal && auth_still_valid_now(&fresh_auth) {
                 self.storage.write_log(
@@ -156,7 +162,52 @@ impl CredentialManager {
         Ok(self.build_headers_for(&auth, &acct).await)
     }
 
+    /// 严格按 UID 读取上游请求头（供一键签到等按 UID 操作使用）。
+    /// 目标 UID 缺失/为空/未匹配时严格 fail-closed，绝不静默回退到 active_uid 或 legacy 会话。
+    pub async fn get_headers_for_uid_strict(&self, uid: &str) -> Result<HeaderMap, String> {
+        if uid.trim().is_empty() {
+            return Err("获取请求头失败：缺少目标账号 UID".to_owned());
+        }
+        let (_, accounts) = self.read_all_accounts(false);
+        let mut sess = match accounts.get(uid).cloned() {
+            Some(s) => s,
+            None if accounts.is_empty()
+                && self.legacy_info_path.is_some()
+                && !self.accounts_file_is_managed() =>
+            {
+                let legacy = self.peek_active_session()?;
+                let legacy_uid = legacy
+                    .get("account")
+                    .and_then(|a| a.get("uid"))
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or("default");
+                if legacy_uid != uid {
+                    return Err(format!("未找到账号 {uid}"));
+                }
+                legacy
+            }
+            None => return Err(format!("未找到账号 {uid}")),
+        };
+        let mut auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+        let expires_at = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
+        if expires_at > 0.0 && auth_is_expired(&auth) {
+            let _ = self.refresh_session_tokens(uid, &sess, false).await;
+            let (_, updated) = self.read_all_accounts(true);
+            if let Some(fresh) = updated.get(uid) {
+                sess = fresh.clone();
+                auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+            } else if self.accounts_file_is_managed() {
+                return Err(format!("账号 {uid} 在刷新期间已被移除"));
+            }
+        }
+        let acct = sess.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
     async fn refresh_session_tokens(&self, uid: &str, sess: &Value, force: bool) -> Result<(), String> {
+        // 统一锁序：active_refresh_lock -> uid_lock，防止活跃账号在代理 401 恢复与一键签到间双刷 RT。
+        let _active_guard = self.active_refresh_lock.lock().await;
         let lock = self.get_uid_lock(uid);
         let _guard = lock.lock().await;
         let old_lr = sess
@@ -164,7 +215,16 @@ impl CredentialManager {
             .and_then(|a| a.get("lastRefreshTime"))
             .and_then(Value::as_i64);
         let (_, accounts) = self.read_all_accounts(true);
-        let fresh_sess = accounts.get(uid).cloned().unwrap_or_else(|| sess.clone());
+        let fresh_sess = match accounts.get(uid).cloned() {
+            Some(s) => s,
+            None if accounts.is_empty()
+                && self.legacy_info_path.is_some()
+                && !self.accounts_file_is_managed() =>
+            {
+                sess.clone()
+            }
+            None => return Err(format!("未找到账号 {uid}")),
+        };
         let fresh_auth = fresh_sess.get("auth").cloned().unwrap_or(Value::Null);
         if !auth_is_expired(&fresh_auth) {
             let new_lr = fresh_auth.get("lastRefreshTime").and_then(Value::as_i64);
@@ -254,6 +314,67 @@ impl CredentialManager {
             .await
             .map_err(|e| e.msg)?;
         let fresh = self.peek_active_session()?;
+        let auth = fresh.get("auth").cloned().unwrap_or(Value::Null);
+        let acct = fresh.get("account").cloned().unwrap_or(Value::Null);
+        Ok(self.build_headers_for(&auth, &acct).await)
+    }
+
+    /// 强制刷新指定账号的 token 并返回新的上游请求头（供一键签到等按 UID 操作使用）。
+    /// 目标 UID 缺失或未匹配时严格 fail-closed，绝不回退刷新 active_uid 账号
+    /// （避免静默刷新错误账号；与 save_refreshed_auth 的 target_uid 不变量一致）。
+    pub async fn force_refresh_headers_for_uid(&self, uid: &str) -> Result<HeaderMap, String> {
+        if uid.trim().is_empty() {
+            return Err("强制刷新失败：缺少目标账号 UID".to_owned());
+        }
+        let (_, accounts) = self.read_all_accounts(true);
+        let session = match accounts.get(uid).cloned() {
+            Some(s) => s,
+            None if accounts.is_empty()
+                && self.legacy_info_path.is_some()
+                && !self.accounts_file_is_managed() =>
+            {
+                let legacy = self.peek_active_session()?;
+                let legacy_uid = legacy
+                    .get("account")
+                    .and_then(|a| a.get("uid"))
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or("default");
+                if legacy_uid != uid {
+                    return Err(format!("未找到账号 {uid}"));
+                }
+                legacy
+            }
+            None => return Err(format!("未找到账号 {uid}")),
+        };
+        let has_rt = session
+            .get("auth")
+            .and_then(|a| a.get("refreshToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_rt {
+            return Err("账号未携带 refreshToken".to_owned());
+        }
+        self.refresh_session_tokens(uid, &session, true).await?;
+        let (_, updated) = self.read_all_accounts(true);
+        let fresh = match updated.get(uid).cloned() {
+            Some(s) => s,
+            None if updated.is_empty()
+                && self.legacy_info_path.is_some()
+                && !self.accounts_file_is_managed() =>
+            {
+                self.peek_active_session()?
+            }
+            None => return Err(format!("刷新后未找到账号 {uid}")),
+        };
+        if let Some(reason) = fresh
+            .get("auth")
+            .and_then(|a| a.get("invalidReason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("账号授权已失效（{reason}）"));
+        }
         let auth = fresh.get("auth").cloned().unwrap_or(Value::Null);
         let acct = fresh.get("account").cloned().unwrap_or(Value::Null);
         Ok(self.build_headers_for(&auth, &acct).await)

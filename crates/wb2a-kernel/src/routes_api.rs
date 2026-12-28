@@ -2,7 +2,7 @@
 
 use crate::auth::user_agent_for;
 use crate::billing::get_usage_summary;
-use crate::checkin::{claim_checkin, get_checkin_status};
+use crate::checkin::{claim_checkin, claim_checkin_all, get_checkin_status};
 use crate::middleware::{auth_error_response, check_auth};
 use crate::server::{has_any_credentials, AppState};
 use axum::extract::{Query, State};
@@ -349,6 +349,25 @@ pub async fn api_checkin_claim(
     }
     let cred_opt = has_any_credentials(&state.cred).then_some(state.cred.as_ref());
     let (code, body) = claim_checkin(
+        &state.ctx.http,
+        cred_opt,
+        &state.storage,
+        state.config.upstream_override.as_deref(),
+    )
+    .await;
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(body)).into_response()
+}
+
+pub async fn api_checkin_claim_all(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&headers, state.config.api_key.as_deref()) {
+        return auth_error_response(false).into_response();
+    }
+    let cred_opt = has_any_credentials(&state.cred).then_some(state.cred.as_ref());
+    let (code, body) = claim_checkin_all(
         &state.ctx.http,
         cred_opt,
         &state.storage,

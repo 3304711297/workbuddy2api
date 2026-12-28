@@ -262,7 +262,11 @@ pub(super) fn refresh_failure_detail(status: u16, data: &Value) -> String {
     let kind = refresh_dead_kind(data);
     if let Some(map) = data.as_object() {
         let code = map.get("code").map(|v| v.to_string()).unwrap_or_else(|| "None".into());
-        let msg = map.get("msg").and_then(Value::as_str).map(|s| s.to_owned()).unwrap_or_else(|| data.to_string());
+        let msg = map
+            .get("msg")
+            .and_then(Value::as_str)
+            .map(|s| truncate_text(&sanitize_log_text(s), 160))
+            .unwrap_or_else(|| truncate_text(&sanitize_log_text(&data.to_string()), 160));
         format!("HTTP {status}，code={code}，kind={kind}：{msg}")
     } else {
         let shape = if data.is_string() { "非 JSON 响应" } else { "响应不是 JSON 对象" };

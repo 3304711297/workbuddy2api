@@ -7,6 +7,7 @@ export type TestProtocol = 'chat' | 'messages' | 'responses';
 export interface AppConfig {
   close_action: CloseAction;
   auto_start_proxy: boolean;
+  auto_checkin_on_start: boolean;
   show_debug_console: boolean;
   port: number;
   desensitize: boolean;
@@ -163,6 +164,30 @@ export interface CheckinStatusResult {
     active?: boolean;
     end_time?: string;
   };
+}
+
+export interface CheckinAllAccountResult {
+  uid: string;
+  nickname?: string;
+  ok: boolean;
+  status?: 'claimed' | 'already_claimed' | 'event_ended' | 'not_eligible' | 'error' | string;
+  credit?: number;
+  streak_days?: number;
+  code?: number;
+  msg?: string;
+  error?: string;
+  auth_invalid?: boolean;
+}
+
+export interface CheckinAllResult {
+  ok: boolean;
+  total?: number;
+  claimed?: number;
+  already_claimed?: number;
+  event_ended?: number;
+  failed?: number;
+  results?: CheckinAllAccountResult[];
+  error?: string;
 }
 
 export interface TestChatResult {

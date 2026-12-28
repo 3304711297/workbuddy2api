@@ -1,6 +1,7 @@
 import { invokeTauri, isTauriEnv, listenTauriEvent } from '../api/tauri';
 import type { AccountItem } from '../api/types';
 import { createSeq } from '../domain/guards';
+import { checkin } from './checkin.svelte.ts';
 import { settings } from './settings.svelte.ts';
 import { toast } from './toast.svelte.ts';
 import { updateStore } from './update.svelte.ts';
@@ -12,6 +13,7 @@ export type SettingsSub = 'network' | 'security' | 'models' | 'logging';
 
 const TAB_STORAGE_KEY = 'workbuddy2api.tab';
 const ACTIVE_PORT_STORAGE_KEY = 'workbuddy2api.active_port';
+const AUTO_CHECKIN_DATE_KEY = 'workbuddy2api.auto_checkin_date';
 const HEALTH_POLL_INTERVAL_MS = 5000;
 const POST_ACTION_HEALTH_DELAY_MS = 600;
 const POST_ACTION_RETRY_DELAY_MS = 500;
@@ -43,6 +45,60 @@ let bootUpdateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenProxyStatus: (() => void) | null = null;
 let visibilityListener: (() => void) | null = null;
 let pollInFlight = false;
+let autoCheckinArmed = false;
+let autoCheckinStarted = false;
+
+function localDateKey(d: Date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function readAutoCheckinDate(): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(AUTO_CHECKIN_DATE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function markAutoCheckinDone(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(AUTO_CHECKIN_DATE_KEY, localDateKey());
+  } catch {
+    // 忽略存储失败：仅影响次日去重，不影响本次签到
+  }
+}
+
+async function runAutoCheckinIfArmed(): Promise<void> {
+  if (!autoCheckinArmed || autoCheckinStarted || !running || checkin.pending) return;
+  if (!settings.cfg.auto_checkin_on_start || readAutoCheckinDate() === localDateKey()) {
+    autoCheckinArmed = false;
+    return;
+  }
+  // 未登录（0 账号）时静默跳过：不发 claim_all 请求，避免后端 503 弹出错误 Toast
+  try {
+    const accounts = await invokeTauri<AccountItem[]>('accounts_list', {});
+    if (!Array.isArray(accounts) || accounts.length === 0) {
+      autoCheckinStarted = true;
+      return;
+    }
+  } catch {
+    // 瞬时读取失败时不锁死 autoCheckinStarted，允许后续健康检查重试
+    return;
+  }
+  if (!autoCheckinArmed || autoCheckinStarted || !running || checkin.pending) return;
+  autoCheckinStarted = true;
+  const port = activePort ?? (settings.cfg.port || 8787);
+  const res = await checkin.claimAll(port, { auto: true });
+  if (!res) return;
+  // 至少有一个账号完成了签到状态处理才记为「今日已自动签到」；全部失败时允许下次启动重试
+  const handled = (res.claimed ?? 0) + (res.already_claimed ?? 0) + (res.event_ended ?? 0);
+  if (handled > 0) {
+    markAutoCheckinDone();
+  }
+}
 
 function setRunningState(next: boolean): void {
   if (running === next) return;
@@ -154,6 +210,7 @@ function applyHealthyResult(
   runtimeModeLabel = res?.runtime_mode || res?.mode || 'Direct Proxy';
   lastHealthTime = formatNowTime();
   void refreshActiveAccountName();
+  void runAutoCheckinIfArmed();
   return true;
 }
 
@@ -592,6 +649,14 @@ export const app = {
       settings.load(),
     ]);
 
+    if (
+      isInitialStartup &&
+      settings.cfg.auto_checkin_on_start &&
+      readAutoCheckinDate() !== localDateKey()
+    ) {
+      autoCheckinArmed = true;
+    }
+
     await this.checkHealth();
     await updateStore.resumeInFlight();
 
@@ -632,5 +697,7 @@ export const app = {
     activeAccountName = '';
     lastHealthTime = '';
     runtimeModeLabel = '—';
+    autoCheckinArmed = false;
+    autoCheckinStarted = false;
   },
 };
