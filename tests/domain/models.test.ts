@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
   computeTagCounts,
+  describeRegionalMultipliers,
   filterModelTags,
   getModelMultiplierInfo,
   getMultiplierNum,
@@ -127,5 +128,59 @@ describe('models 夜间窗口与三态倍率计算', () => {
       text: '双端',
       active: true,
     });
+  });
+
+  test('describeRegionalMultipliers 在双端倍率或夜间优惠不同时同时返回国内与国际两项', () => {
+    const night = new Date('2026-12-06T16:00:00Z'); // 00:00 CST
+
+    // 双端倍率不同且仅国内版带夜间免费：国际版绝不得被误标为夜间免费
+    const diff = describeRegionalMultipliers(
+      {
+        credits: '0.5x',
+        credits_cn: '0.5x',
+        credits_intl: '1.5x',
+        tags: ['双端', '夜间免费'],
+        tags_cn: ['国内版', '夜间免费'],
+        tags_intl: ['国际版'],
+      },
+      night
+    );
+    expect(diff.isSplit).toBe(true);
+    expect(diff.entries).toHaveLength(2);
+    expect(diff.entries[0].label).toBe('国内');
+    expect(diff.entries[0].display.primaryText).toBe('免费 (0.00x)');
+    expect(diff.entries[1].label).toBe('国际');
+    expect(diff.entries[1].display.primaryText).toBe('1.5x');
+    expect(diff.entries[1].display.secondaryText).toBeNull();
+
+    // 双端数值等价（如 0.5x 与 0.50x）且无优惠差异时合并展示单行
+    const same = describeRegionalMultipliers(
+      {
+        credits: '0.5x',
+        credits_cn: '0.5x',
+        credits_intl: '0.50x',
+        tags: ['双端'],
+        tags_cn: ['国内版'],
+        tags_intl: ['国际版'],
+      },
+      night
+    );
+    expect(same.isSplit).toBe(false);
+    expect(same.entries).toHaveLength(1);
+    expect(same.entries[0].display.title).toContain('双端一致');
+
+    // 单端缺少倍率（—）而另一端有明确倍率时仍需并列展示
+    const partialUnknown = describeRegionalMultipliers(
+      {
+        credits: '—',
+        credits_cn: '—',
+        credits_intl: '1.2x',
+        tags: ['双端'],
+      },
+      night
+    );
+    expect(partialUnknown.isSplit).toBe(true);
+    expect(partialUnknown.entries[0].display.primaryText).toBe('—');
+    expect(partialUnknown.entries[1].display.primaryText).toBe('1.2x');
   });
 });

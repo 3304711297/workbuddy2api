@@ -17,9 +17,24 @@ export interface ModelMultiplierInput {
   id?: string;
   name?: string;
   credits?: unknown;
+  credits_cn?: string | null;
+  credits_intl?: string | null;
   tags?: readonly string[];
+  tags_cn?: readonly string[] | null;
+  tags_intl?: readonly string[] | null;
   badges?: readonly ModelBadge[];
   availability?: string;
+}
+
+export interface RegionalMultiplierEntry {
+  region: 'cn' | 'intl';
+  label: '国内' | '国际';
+  display: MultiplierDisplay;
+}
+
+export interface RegionalMultiplierSummary {
+  isSplit: boolean;
+  entries: RegionalMultiplierEntry[];
 }
 
 export interface MultiplierInfo {
@@ -201,6 +216,79 @@ export function describeMultiplier(
         };
   }
   return { kind: 'normal', primaryText: `${match[1]}x`, secondaryText: null, rawText: match[1] };
+}
+
+function creditsCompareKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '—') return 'unknown';
+  const match = trimmed.match(/(\d+(?:\.\d+)?)/);
+  return match ? `num:${parseFloat(match[1])}` : `raw:${trimmed}`;
+}
+
+/**
+ * 解析模型的单端或双端计费倍率展示：
+ * 双端都返回倍率且数值或夜间优惠不同时，同时输出「国内」「国际」两项，
+ * 并严格按各自区域的 tags_cn / tags_intl 计算夜间优惠，防止串区误标。
+ */
+export function describeRegionalMultipliers(
+  model: ModelMultiplierInput,
+  now: Date = new Date()
+): RegionalMultiplierSummary {
+  const cnRaw = typeof model.credits_cn === 'string' ? model.credits_cn.trim() : '';
+  const intlRaw = typeof model.credits_intl === 'string' ? model.credits_intl.trim() : '';
+  const hasCn = cnRaw.length > 0;
+  const hasIntl = intlRaw.length > 0;
+
+  if (hasCn && hasIntl) {
+    const cnDisplay = describeMultiplier(
+      { ...model, credits: cnRaw, tags: model.tags_cn ?? [] },
+      now
+    );
+    const intlDisplay = describeMultiplier(
+      { ...model, credits: intlRaw, tags: model.tags_intl ?? [] },
+      now
+    );
+    const sameRate = creditsCompareKey(cnRaw) === creditsCompareKey(intlRaw);
+    const samePromo =
+      cnDisplay.kind === intlDisplay.kind && cnDisplay.secondaryText === intlDisplay.secondaryText;
+
+    if (sameRate && samePromo) {
+      const merged = describeMultiplier(model, now);
+      const parityHint = `国内版 ${cnDisplay.primaryText} / 国际版 ${intlDisplay.primaryText}（双端一致）`;
+      return {
+        isSplit: false,
+        entries: [
+          {
+            region: 'cn',
+            label: '国内',
+            display: {
+              ...merged,
+              title: merged.title ? `${merged.title}（${parityHint}）` : parityHint,
+            },
+          },
+        ],
+      };
+    }
+
+    return {
+      isSplit: true,
+      entries: [
+        { region: 'cn', label: '国内', display: cnDisplay },
+        { region: 'intl', label: '国际', display: intlDisplay },
+      ],
+    };
+  }
+
+  return {
+    isSplit: false,
+    entries: [
+      {
+        region: hasIntl ? 'intl' : 'cn',
+        label: hasIntl ? '国际' : '国内',
+        display: describeMultiplier(model, now),
+      },
+    ],
+  };
 }
 
 export function sortModels<T extends ModelMultiplierInput>(

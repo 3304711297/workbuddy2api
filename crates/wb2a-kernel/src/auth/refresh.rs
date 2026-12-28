@@ -27,7 +27,8 @@ use super::accounts::{CredentialManager, RefreshError};
 use super::helpers::{
     auth_is_expired, auth_still_valid_now, build_refresh_headers, format_www_authenticate_suffix,
     is_definitive_refresh_dead, is_refresh_failure_fatal, refresh_dead_kind,
-    refresh_failure_detail, session_token_fp,
+    refresh_failure_detail, session_has_encrypted_envelope, session_token_fp,
+    validate_refresh_response,
 };
 
 impl CredentialManager {
@@ -79,22 +80,29 @@ impl CredentialManager {
         let www_auth_suffix = format_www_authenticate_suffix(resp.headers());
         let raw_text = resp.text().await.unwrap_or_default();
         let data = serde_json::from_str::<Value>(&raw_text).unwrap_or(Value::String(raw_text));
-        let ok_code = data.get("code").and_then(Value::as_i64) == Some(0);
-        let new_data = data.get("data").filter(|d| d.is_object());
-        if !ok_code || new_data.is_none() {
-            let kind = refresh_dead_kind(&data);
-            let detail = format!("{}{}", refresh_failure_detail(status, &data), www_auth_suffix);
-            if is_definitive_refresh_dead(status, &data) {
-                self.set_invalid_reason(target_uid, Some(&detail));
+        let new_data_obj = match validate_refresh_response(status, &data) {
+            Ok(obj) => obj,
+            Err(reason) => {
+                let kind = refresh_dead_kind(&data);
+                let detail = if (200..300).contains(&status)
+                    && data.get("code").and_then(Value::as_i64) == Some(0)
+                {
+                    format!("HTTP {status}，{reason}{www_auth_suffix}")
+                } else {
+                    format!("{}{}", refresh_failure_detail(status, &data), www_auth_suffix)
+                };
+                if is_definitive_refresh_dead(status, &data) {
+                    self.set_invalid_reason(target_uid, Some(&detail));
+                }
+                let fatal = is_refresh_failure_fatal(status, kind);
+                return Err(RefreshError {
+                    msg: format!("刷新 token 失败（{detail}）"),
+                    fatal,
+                });
             }
-            let fatal = is_refresh_failure_fatal(status, kind);
-            return Err(RefreshError {
-                msg: format!("刷新 token 失败（{detail}）"),
-                fatal,
-            });
-        }
+        };
 
-        let mut new_auth = new_data.cloned().unwrap_or_default();
+        let mut new_auth = Value::Object(new_data_obj.clone());
         if let Some(obj) = new_auth.as_object_mut() {
             obj.remove("invalidReason");
             if obj.get("domain").is_none_or(Value::is_null) {
@@ -166,26 +174,11 @@ impl CredentialManager {
     }
 
     pub async fn get_headers_for_uid(&self, uid: &str) -> Result<HeaderMap, String> {
-        let (_, accounts) = self.read_all_accounts(false);
-        let Some(mut sess) = accounts.get(uid).cloned() else {
-            return self.get_headers().await;
-        };
-        let mut auth = sess.get("auth").cloned().unwrap_or(Value::Null);
-        let expires_at = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
-        if expires_at > 0.0 && auth_is_expired(&auth) {
-            let _ = self.refresh_session_tokens(uid, &sess, false).await;
-            let (_, updated) = self.read_all_accounts(false);
-            if let Some(fresh) = updated.get(uid) {
-                sess = fresh.clone();
-                auth = sess.get("auth").cloned().unwrap_or(Value::Null);
-            }
-        }
-        let acct = sess.get("account").cloned().unwrap_or(Value::Null);
-        Ok(self.build_headers_for(&auth, &acct).await)
+        self.get_headers_for_uid_strict(uid).await
     }
 
-    /// 严格按 UID 读取上游请求头（供一键签到等按 UID 操作使用）。
-    /// 目标 UID 缺失/为空/未匹配时严格 fail-closed，绝不静默回退到 active_uid 或 legacy 会话。
+    /// 严格按 UID 读取上游请求头（供调度路径、401 恢复与一键签到等按 UID 操作使用）。
+    /// 目标 UID 缺失/为空/未匹配/解密失败时严格 fail-closed，绝不静默回退到 active_uid 或其他账号。
     pub async fn get_headers_for_uid_strict(&self, uid: &str) -> Result<HeaderMap, String> {
         if uid.trim().is_empty() {
             return Err("获取请求头失败：缺少目标账号 UID".to_owned());
@@ -211,12 +204,36 @@ impl CredentialManager {
             }
             None => return Err(format!("未找到账号 {uid}")),
         };
+        if let Some(reason) = self
+            .accounts_cache
+            .lock()
+            .decrypt_errors
+            .get(uid)
+            .cloned()
+        {
+            return Err(format!("账号 {uid} 凭据解密失败：{reason}"));
+        }
+        if session_has_encrypted_envelope(&sess) {
+            return Err(format!("账号 {uid} 凭据解密失败：仍存在未解密的 $wbEncrypted 信封"));
+        }
         let mut auth = sess.get("auth").cloned().unwrap_or(Value::Null);
         let expires_at = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
         if expires_at > 0.0 && auth_is_expired(&auth) {
             let _ = self.refresh_session_tokens(uid, &sess, false).await;
             let (_, updated) = self.read_all_accounts(true);
             if let Some(fresh) = updated.get(uid) {
+                if let Some(reason) = self
+                    .accounts_cache
+                    .lock()
+                    .decrypt_errors
+                    .get(uid)
+                    .cloned()
+                {
+                    return Err(format!("账号 {uid} 凭据解密失败：{reason}"));
+                }
+                if session_has_encrypted_envelope(fresh) {
+                    return Err(format!("账号 {uid} 凭据解密失败：仍存在未解密的 $wbEncrypted 信封"));
+                }
                 sess = fresh.clone();
                 auth = sess.get("auth").cloned().unwrap_or(Value::Null);
             } else if self.accounts_file_is_managed() {
@@ -265,11 +282,13 @@ impl CredentialManager {
             self.list_all_accounts()
                 .into_iter()
                 .find(|(u, _)| u == &target_uid)
-                .map(|(_, s)| s)
+                .map(|(_, s)| s)?
         } else {
-            None
+            self.peek_active_session().ok()?
+        };
+        if !target_uid.is_empty() && self.is_account_decrypt_failed(&target_uid) {
+            return None;
         }
-        .or_else(|| self.peek_active_session().ok())?;
 
         let auth = session.get("auth")?;
         if auth.get("refreshToken").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
@@ -287,7 +306,7 @@ impl CredentialManager {
             if fresh.get("auth").and_then(|a| a.get("invalidReason")).is_some() {
                 return None;
             }
-            return self.get_headers_for_uid(&target_uid).await.ok();
+            return self.get_headers_for_uid_strict(&target_uid).await.ok();
         }
 
         let old_fp = session_token_fp(&session);
@@ -297,12 +316,31 @@ impl CredentialManager {
             .and_then(Value::as_i64);
         let _guard = self.active_refresh_lock.lock().await;
         // 并发 401 单飞复检：持锁后重读磁盘，若先行者已刷新成功则直接复用新头，
-        // 若已被标为永久失效则直接返回 None，避免重复冲击上游刷新接口。
+        // 若目标账号已被移除或已被标为永久失效则直接返回 None，绝不回退其他账号。
         let (_, fresh_accounts) = self.read_all_accounts(true);
         let current_sess = if !target_uid.is_empty() {
-            fresh_accounts.get(&target_uid).cloned().unwrap_or_else(|| session.clone())
+            match fresh_accounts.get(&target_uid).cloned() {
+                Some(s) => s,
+                None if fresh_accounts.is_empty()
+                    && self.legacy_info_path.is_some()
+                    && !self.accounts_file_is_managed() =>
+                {
+                    let legacy = self.peek_active_session().ok()?;
+                    let legacy_uid = legacy
+                        .get("account")
+                        .and_then(|a| a.get("uid"))
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or("default");
+                    if legacy_uid != target_uid {
+                        return None;
+                    }
+                    legacy
+                }
+                None => return None,
+            }
         } else {
-            self.peek_active_session().unwrap_or_else(|_| session.clone())
+            self.peek_active_session().ok()?
         };
         if let Some(fresh_auth) = current_sess.get("auth") {
             if fresh_auth
@@ -316,7 +354,7 @@ impl CredentialManager {
             let new_lr = fresh_auth.get("lastRefreshTime").and_then(Value::as_i64);
             if new_fp != old_fp || (new_lr.is_some() && new_lr != old_lr) {
                 return if !target_uid.is_empty() {
-                    self.get_headers_for_uid(&target_uid).await.ok()
+                    self.get_headers_for_uid_strict(&target_uid).await.ok()
                 } else {
                     self.get_headers().await.ok()
                 };
@@ -327,7 +365,7 @@ impl CredentialManager {
             return None;
         }
         if !target_uid.is_empty() {
-            self.get_headers_for_uid(&target_uid).await.ok()
+            self.get_headers_for_uid_strict(&target_uid).await.ok()
         } else {
             self.get_headers().await.ok()
         }
@@ -400,6 +438,9 @@ impl CredentialManager {
             }
             None => return Err(format!("未找到账号 {uid}")),
         };
+        if let Some(reason) = self.account_decrypt_error(uid) {
+            return Err(format!("账号 {uid} 凭据解密失败：{reason}"));
+        }
         let has_rt = session
             .get("auth")
             .and_then(|a| a.get("refreshToken"))
@@ -437,6 +478,9 @@ impl CredentialManager {
         let threshold_ms = threshold_secs * 1000.0;
         let now_ms = now_epoch_ms() as f64;
         for (uid, sess) in self.list_all_accounts() {
+            if self.is_account_decrypt_failed(&uid) || session_has_encrypted_envelope(&sess) {
+                continue;
+            }
             let Some(auth) = sess.get("auth") else { continue };
             if auth.get("invalidReason").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
                 continue;
@@ -471,6 +515,9 @@ impl CredentialManager {
         let accounts = self.list_all_accounts();
         next_due_ms.retain(|uid, _| accounts.iter().any(|(u, _)| u == uid));
         for (uid, sess) in accounts {
+            if self.is_account_decrypt_failed(&uid) || session_has_encrypted_envelope(&sess) {
+                continue;
+            }
             if let Some(&due) = next_due_ms.get(&uid) {
                 if now_ms < due {
                     continue;

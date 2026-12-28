@@ -59,28 +59,64 @@ fn verify_probe_response_region(
     active_header_uid: Option<&str>,
     is_success_status: bool,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let fallback_uid = expected.map(|(_, u)| u).filter(|_| is_success_status);
-    let actual_uid = active_header_uid.or(fallback_uid);
+    let actual_uid = active_header_uid;
     let actual_label = lookup_account_label(state, actual_uid);
 
-    if let (Some((want_region, _)), Some(hdr_uid), Some(st)) = (expected, active_header_uid, state) {
-        if let Some(sess) = st.accounts.get(hdr_uid) {
-            let actual_region = shared::account_region_of(sess.get("auth"));
-            if actual_region != want_region {
-                let disp = actual_label.clone().unwrap_or_else(|| hdr_uid.chars().take(8).collect());
+    if let Some((want_region, _)) = expected {
+        let Some(hdr_uid) = active_header_uid else {
+            if is_success_status {
                 let msg = format!(
-                    "请求区域为{}，但内核实际回退到了{}账号（{}），可能目标账号正在冷却或受限，未计为{}连通通过",
-                    want_region.label(),
-                    actual_region.label(),
-                    disp,
+                    "响应缺少 X-WorkBuddy-Active-Account 身份头，{}区域未验证",
                     want_region.label(),
                 );
-                return (Some(hdr_uid.to_string()), actual_label, Some(msg));
+                return (None, None, Some(msg));
             }
+            return (None, None, None);
+        };
+        let Some(st) = state else {
+            let msg = format!(
+                "无法读取本地账号库以核验身份头（{}），{}区域未验证",
+                hdr_uid.chars().take(8).collect::<String>(),
+                want_region.label(),
+            );
+            return (Some(hdr_uid.to_string()), actual_label, Some(msg));
+        };
+        let Some(sess) = st.accounts.get(hdr_uid) else {
+            let disp = actual_label
+                .clone()
+                .unwrap_or_else(|| hdr_uid.chars().take(8).collect());
+            let msg = format!(
+                "响应身份头 X-WorkBuddy-Active-Account 指向未知账号（{}），{}区域未验证",
+                disp,
+                want_region.label(),
+            );
+            return (Some(hdr_uid.to_string()), actual_label, Some(msg));
+        };
+        let actual_region = shared::account_region_of(sess.get("auth"));
+        if actual_region != want_region {
+            let disp = actual_label
+                .clone()
+                .unwrap_or_else(|| hdr_uid.chars().take(8).collect());
+            let msg = format!(
+                "请求区域为{}，但内核实际回退到了{}账号（{}），可能目标账号正在冷却或受限，未计为{}连通通过",
+                want_region.label(),
+                actual_region.label(),
+                disp,
+                want_region.label(),
+            );
+            return (Some(hdr_uid.to_string()), actual_label, Some(msg));
         }
     }
 
     (actual_uid.map(str::to_string), actual_label, None)
+}
+
+fn expected_sse_end_marker(proto: &str) -> &'static str {
+    match proto {
+        "messages" => "message_stop",
+        "responses" => "response.completed",
+        _ => "[DONE]",
+    }
 }
 
 /// 协议归一：chat（默认）| messages（Anthropic）| responses（Codex）
@@ -238,16 +274,19 @@ async fn execute_probe_request(
         });
     }
 
-    // 逐块读取 SSE：按行解析 data: 帧。响应摘要截断上限，防止异常上游撑爆内存
+    // 逐块读取 SSE：按行解析 event:/data: 帧，必须收到协议完成标记才判成功。
     const MAX_SUMMARY_CHARS: usize = 4096;
     let mut stream = std::pin::pin!(resp.bytes_stream());
     let mut buf: Vec<u8> = Vec::new();
     let mut response_acc = String::new();
+    let mut response_chars = 0usize;
     let mut ttft_ms: Option<u64> = None;
     let mut stream_err: Option<String> = None;
-    let mut done = false;
+    let mut current_event = String::new();
+    let mut completed = false;
+    let mut aborted = false;
 
-    while !done {
+    while !completed && !aborted {
         let chunk = match stream.as_mut().next().await {
             Some(Ok(c)) => c,
             // 网络错误/30s 超时：中断读取，走失败路径（ttft 未测得则返回 None）
@@ -255,7 +294,7 @@ async fn execute_probe_request(
                 stream_err = Some(e.to_string());
                 break;
             }
-            // 流自然结束（服务器关闭连接，可能未发 [DONE]）同样视为完成
+            // 流自然 EOF：结束读取，稍后严格校验 completed 标记
             None => break,
         };
         buf.extend_from_slice(&chunk);
@@ -265,23 +304,83 @@ async fn execute_probe_request(
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
             let line = line.trim();
-            // 跳过空行（SSE 事件分隔）与注释行（':' 开头）
-            if line.is_empty() || line.starts_with(':') {
+            // 空行是 SSE 事件边界，重置 current_event
+            if line.is_empty() {
+                current_event.clear();
                 continue;
             }
-            // "data:" 前缀行为数据帧；event:/id:/retry: 等其他字段行忽略
+            // 跳过注释行（':' 开头）
+            if line.starts_with(':') {
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                current_event = ev.trim().to_string();
+                continue;
+            }
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
             let data = data.trim(); // 兼容 "data:{...}" 与 "data: {...}" 两种写法
-            if data == "[DONE]" {
-                done = true;
+            if proto == "chat" && data == "[DONE]" {
+                completed = true;
                 break;
             }
-            // 单帧 JSON 解析异常只跳过该帧，不判整体失败
+            // 单帧 JSON 解析异常只跳过该帧，不判整体失败（仍要求最终收到完成标记）
             let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
             };
+            let ev_type = val
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or(current_event.as_str());
+
+            match proto {
+                "messages" => {
+                    if current_event == "error" || ev_type == "error" {
+                        let msg = val
+                            .pointer("/error/message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("上游流式响应返回错误事件");
+                        stream_err = Some(msg.to_string());
+                        aborted = true;
+                        break;
+                    }
+                    if current_event == "message_stop" || ev_type == "message_stop" {
+                        completed = true;
+                        break;
+                    }
+                }
+                "responses" => {
+                    if matches!(current_event.as_str(), "response.failed" | "response.incomplete" | "error")
+                        || matches!(ev_type, "response.failed" | "response.incomplete" | "error")
+                    {
+                        let msg = val
+                            .pointer("/response/error/message")
+                            .or_else(|| val.pointer("/error/message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Responses 流式响应未正常完成");
+                        stream_err = Some(msg.to_string());
+                        aborted = true;
+                        break;
+                    }
+                    if current_event == "response.completed" || ev_type == "response.completed" {
+                        completed = true;
+                        break;
+                    }
+                }
+                _ => {
+                    if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("上游流式响应返回错误帧");
+                        stream_err = Some(msg.to_string());
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+
             // 按协议解析文本增量：
             //   chat      -> choices[0].delta.content
             //   messages  -> content_block_delta.delta.text（Anthropic）
@@ -292,7 +391,7 @@ async fn execute_probe_request(
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
                 "responses" => {
-                    if val.get("type").and_then(|v| v.as_str()) == Some("response.output_text.delta") {
+                    if ev_type == "response.output_text.delta" {
                         val.get("delta").and_then(|v| v.as_str()).unwrap_or("")
                     } else {
                         ""
@@ -309,17 +408,17 @@ async fn execute_probe_request(
             if ttft_ms.is_none() {
                 ttft_ms = Some(start.elapsed().as_millis() as u64);
             }
-            response_acc.push_str(delta);
-            if response_acc.chars().count() >= MAX_SUMMARY_CHARS {
-                done = true;
-                break;
+            if response_chars < MAX_SUMMARY_CHARS {
+                let remain = MAX_SUMMARY_CHARS - response_chars;
+                let take: String = delta.chars().take(remain).collect();
+                response_chars += take.chars().count();
+                response_acc.push_str(&take);
             }
         }
     }
 
     let latency_ms = start.elapsed().as_millis() as u64;
 
-    // 失败路径：与原行为一致，success:false + 错误信息、response 置空、ttft_ms 返回 None
     if let Some(err) = stream_err {
         return Ok(TestChatResult {
             success: false,
@@ -335,8 +434,41 @@ async fn execute_probe_request(
         });
     }
 
+    if !completed {
+        return Ok(TestChatResult {
+            success: false,
+            model: target_model.to_string(),
+            response: String::new(),
+            latency_ms,
+            ttft_ms: None,
+            error: Some(format!(
+                "流式响应未收到协议完成标记（{}），连接已提前结束",
+                expected_sse_end_marker(proto)
+            )),
+            protocol: proto.to_string(),
+            region: region_str,
+            account_uid,
+            account_label,
+        });
+    }
+
+    if response_acc.is_empty() {
+        return Ok(TestChatResult {
+            success: false,
+            model: target_model.to_string(),
+            response: String::new(),
+            latency_ms,
+            ttft_ms: None,
+            error: Some("模型未返回有效文本内容".to_string()),
+            protocol: proto.to_string(),
+            region: region_str,
+            account_uid,
+            account_label,
+        });
+    }
+
     Ok(TestChatResult {
-        success: !response_acc.is_empty(),
+        success: true,
         model: target_model.to_string(),
         response: response_acc,
         latency_ms,
@@ -560,5 +692,98 @@ mod tests {
         assert!(err.contains("国际版") && err.contains("国内版"), "应明确说明跨区域回退: {err}");
         assert_eq!(fb_res.region.as_deref(), Some("intl"));
         assert_eq!(fb_res.account_uid.as_deref(), Some("uid-cn"));
+
+        // 3. 缺失 X-WorkBuddy-Active-Account：必须返回区域未验证，禁止用预期 UID 假绿
+        let (missing_url, _m_rx, h3) = spawn_sse_mock(None, sse);
+        let missing_res = tauri::async_runtime::block_on(execute_probe_request(
+            &missing_url,
+            "deepseek-v4.1-flash",
+            "chat",
+            Some((AccountRegion::Intl, "uid-intl")),
+            Some(&st),
+        ))
+        .unwrap();
+        let _ = h3.join();
+        assert!(!missing_res.success, "缺失身份头时不得认定区域验证通过");
+        assert!(missing_res.account_uid.is_none(), "不得把预期 UID 伪造成实际 UID");
+        let missing_err = missing_res.error.unwrap_or_default();
+        assert!(missing_err.contains("未验证"), "应提示区域未验证: {missing_err}");
+
+        // 4. 身份头指向未知 UID：无法核实归属区域，必须 fail-closed
+        let (unk_url, _u_rx, h4) = spawn_sse_mock(Some("uid-unknown"), sse);
+        let unk_res = tauri::async_runtime::block_on(execute_probe_request(
+            &unk_url,
+            "deepseek-v4.1-flash",
+            "chat",
+            Some((AccountRegion::Intl, "uid-intl")),
+            Some(&st),
+        ))
+        .unwrap();
+        let _ = h4.join();
+        assert!(!unk_res.success, "未知 UID 不得认定区域验证通过");
+        let unk_err = unk_res.error.unwrap_or_default();
+        assert!(unk_err.contains("未知账号") && unk_err.contains("未验证"), "应说明未知账号且未验证: {unk_err}");
+    }
+
+    #[test]
+    fn chat_probe_rejects_natural_eof_and_verifies_protocol_completion_markers() {
+        use std::io::{Read, Write};
+
+        fn spawn_proto_mock(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        // Chat: 部分正文后自然 EOF（无 [DONE]）必须判失败
+        let (chat_eof_url, h1) = spawn_proto_mock("data: {\"choices\":[{\"delta\":{\"content\":\"PO\"}}]}\n\n");
+        let chat_eof = tauri::async_runtime::block_on(execute_probe_request(&chat_eof_url, "m", "chat", None, None)).unwrap();
+        let _ = h1.join();
+        assert!(!chat_eof.success, "chat 自然 EOF 无 [DONE] 不得判成功");
+        assert!(chat_eof.error.unwrap_or_default().contains("[DONE]"));
+
+        // Messages: 无 message_stop 判失败；有 message_stop 判成功；有 event: error 判失败
+        let (msg_eof_url, h2) = spawn_proto_mock("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"PONG\"}}\n\n");
+        let msg_eof = tauri::async_runtime::block_on(execute_probe_request(&msg_eof_url, "m", "messages", None, None)).unwrap();
+        let _ = h2.join();
+        assert!(!msg_eof.success, "messages 自然 EOF 无 message_stop 不得判成功");
+
+        let (msg_ok_url, h3) = spawn_proto_mock("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"PONG\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        let msg_ok = tauri::async_runtime::block_on(execute_probe_request(&msg_ok_url, "m", "messages", None, None)).unwrap();
+        let _ = h3.join();
+        assert!(msg_ok.success && msg_ok.response == "PONG");
+
+        let (msg_err_url, h4) = spawn_proto_mock("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"PO\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream reset\"}}\n\n");
+        let msg_err = tauri::async_runtime::block_on(execute_probe_request(&msg_err_url, "m", "messages", None, None)).unwrap();
+        let _ = h4.join();
+        assert!(!msg_err.success, "messages 收到 error 事件必须判失败");
+
+        // Responses: 无 response.completed 判失败；有 response.completed 判成功；response.failed 判失败
+        let (resp_eof_url, h5) = spawn_proto_mock("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PONG\"}\n\n");
+        let resp_eof = tauri::async_runtime::block_on(execute_probe_request(&resp_eof_url, "m", "responses", None, None)).unwrap();
+        let _ = h5.join();
+        assert!(!resp_eof.success, "responses 自然 EOF 无 response.completed 不得判成功");
+
+        let (resp_ok_url, h6) = spawn_proto_mock("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PONG\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+        let resp_ok = tauri::async_runtime::block_on(execute_probe_request(&resp_ok_url, "m", "responses", None, None)).unwrap();
+        let _ = h6.join();
+        assert!(resp_ok.success && resp_ok.response == "PONG");
+
+        let (resp_fail_url, h7) = spawn_proto_mock("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PO\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"truncated\"}}}\n\n");
+        let resp_fail = tauri::async_runtime::block_on(execute_probe_request(&resp_fail_url, "m", "responses", None, None)).unwrap();
+        let _ = h7.join();
+        assert!(!resp_fail.success, "responses 收到 response.failed 必须判失败");
     }
 }

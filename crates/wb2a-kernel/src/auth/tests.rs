@@ -721,3 +721,178 @@ async fn session_heartbeat_respects_toggle_interval_clamp_and_never_marks_invali
     assert!(after["u1"]["auth"].get("invalidReason").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn get_headers_for_uid_and_recover_401_never_fallback_to_other_account() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_no_fb_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let acc = serde_json::json!({
+        "active_uid": "u_b",
+        "accounts": {
+            "u_b": {
+                "auth": { "accessToken": "tok-b", "refreshToken": "rt-b", "expiresAt": exp },
+                "account": { "uid": "u_b" }
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(storage, turing, None);
+
+    // 账号 A 已被删除，B 是当前活跃账号；按 A 取头必须失败，绝不能回退 B 的 Token。
+    let err = mgr.get_headers_for_uid("u_a_deleted").await.unwrap_err();
+    assert!(
+        err.contains("未找到账号"),
+        "get_headers_for_uid 缺失 UID 绝不能回退 active_uid B: {err}"
+    );
+    // 401 恢复指定已删除账号 A 时同样必须返回 None，绝不能刷新/返回 B。
+    assert!(
+        mgr.recover_session_on_401("u_a_deleted", "rid-test").await.is_none(),
+        "recover_session_on_401 指定已删除 UID 时绝不能回退 active_uid B"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn execute_refresh_rejects_non_2xx_and_missing_token_without_clearing_invalid_reason() {
+    use axum::http::StatusCode;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_c = Arc::clone(&mode);
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(move || {
+            let m = Arc::clone(&mode_c);
+            async move {
+                match m.load(Ordering::SeqCst) {
+                    // Case 0: HTTP 500 with code=0 and valid data
+                    0 => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "code": 0,
+                            "data": { "accessToken": "at-bad-status", "refreshToken": "rt-2", "expiresIn": 3600 }
+                        })),
+                    ),
+                    // Case 1: HTTP 200 with code=0 and null data
+                    1 => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "code": 0, "data": null })),
+                    ),
+                    // Case 2: HTTP 200 with code=0 and empty object (missing accessToken)
+                    _ => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "code": 0, "data": { "expiresIn": 3600 } })),
+                    ),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_ref_strict_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let acc = serde_json::json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": {
+                "auth": {
+                    "accessToken": "at-old",
+                    "refreshToken": "rt-old",
+                    "expiresAt": 1,
+                    "invalidReason": "revoked-earlier"
+                },
+                "account": { "uid": "u1" }
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(storage, turing, None)
+        .with_test_overrides(None, Some(format!("http://{addr}")), None);
+
+    for case in 0..3 {
+        mode.store(case, Ordering::SeqCst);
+        let err = mgr.force_refresh_headers_for_uid("u1").await.unwrap_err();
+        assert!(!err.is_empty(), "case {case} must reject invalid refresh response");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved["accounts"]["u1"]["auth"]["accessToken"].as_str(),
+            Some("at-old"),
+            "case {case} must not overwrite accessToken"
+        );
+        assert_eq!(
+            saved["accounts"]["u1"]["auth"]["invalidReason"].as_str(),
+            Some("revoked-earlier"),
+            "case {case} must not clear invalidReason"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn decrypt_failure_is_logged_without_token_and_blocks_header_use() {
+    let dir = std::env::temp_dir().join(format!("wb2a_auth_dec_fail_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("kernel.log");
+    let right_key = [0x11u8; 32];
+    let wrong_key = [0x22u8; 32];
+    let enc_at = seal_frame(&right_key, b"super-secret-plaintext-token", Framing::Field).unwrap();
+    let exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let acc = serde_json::json!({
+        "active_uid": "u_good",
+        "accounts": {
+            "u_bad": {
+                "auth": { "accessToken": enc_at, "refreshToken": "rt-bad", "expiresAt": exp },
+                "account": { "uid": "u_bad", "nickname": "BadEnc" }
+            },
+            "u_good": {
+                "auth": { "accessToken": "tok-good", "refreshToken": "rt-good", "expiresAt": exp },
+                "account": { "uid": "u_good", "nickname": "Good" }
+            }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        log_path: Some(log_path.clone()),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let mgr = CredentialManager::new(storage, turing, None)
+        .with_test_overrides(Some(wrong_key), None, None);
+
+    // 账号列表保持可读（含 u_bad 与 u_good）
+    let (_, all) = mgr.read_all_accounts(true);
+    assert_eq!(all.len(), 2);
+    // 解密失败的账号 readiness 必须是 2（不可用），且严格取头必须报错
+    assert_eq!(credential_readiness(&all["u_bad"]), 2);
+    let err = mgr.get_headers_for_uid_strict("u_bad").await.unwrap_err();
+    assert!(
+        err.contains("解密失败"),
+        "解密失败账号取头应显式报错: {err}"
+    );
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log_text.contains("解密失败"),
+        "应记录解密失败原因到日志: {log_text}"
+    );
+    assert!(
+        !log_text.contains("super-secret-plaintext-token"),
+        "日志绝不得泄露明文 Token"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

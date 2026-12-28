@@ -12,7 +12,7 @@
   import { createSeq } from '../lib/domain/guards';
   import {
     computeTagCounts,
-    describeMultiplier,
+    describeRegionalMultipliers,
     filterModels,
     filterModelTags,
     getNextWindowBoundaryDelayMs,
@@ -384,7 +384,7 @@
           </thead>
           <tbody>
             {#each filteredModels as m (m.id)}
-              {@const mult = describeMultiplier(m, now)}
+              {@const regMult = describeRegionalMultipliers(m, now)}
               <tr>
                 <td>
                   <button
@@ -398,10 +398,32 @@
                     <span class="model-id-copy-icon" aria-hidden="true">📋</span>
                   </button>
                 </td>
-                <td title={mult.title}>
-                  <span class="mono">{mult.primaryText}</span>
-                  {#if mult.secondaryText}
-                    <span class="card-desc" style="margin-left: 4px;">{mult.secondaryText}</span>
+                <td>
+                  {#if regMult.isSplit}
+                    <div class="credits-region-stack">
+                      {#each regMult.entries as entry (entry.region)}
+                        <div class="credits-region-row" title={entry.display.title}>
+                          <span
+                            class="badge credits-region-tag"
+                            class:badge-accent={entry.region === 'intl'}
+                          >
+                            {entry.label}
+                          </span>
+                          <span class="mono">{entry.display.primaryText}</span>
+                          {#if entry.display.secondaryText}
+                            <span class="card-desc">{entry.display.secondaryText}</span>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {:else}
+                    {@const mult = regMult.entries[0].display}
+                    <div title={mult.title}>
+                      <span class="mono">{mult.primaryText}</span>
+                      {#if mult.secondaryText}
+                        <span class="card-desc" style="margin-left: 4px;">{mult.secondaryText}</span>
+                      {/if}
+                    </div>
                   {/if}
                 </td>
                 <td class="mono muted">

@@ -746,7 +746,7 @@ workbuddy2api.exe (GUI)
   `local_host_only_middleware` 校验 Host 头（防 DNS rebinding）；`origin_guard_middleware`（**外层**）校验 Origin 头，
   防恶意外网页面向 `127.0.0.1:<port>` 发起的跨站「简单请求」——`POST + text/plain` 不触发 CORS 预检，网页读不到响应，却能触发副作用（消耗额度、`/api/checkin/claim`）。
   规则：**无 Origin 放行**（curl / Codex CLI / Claude Code CLI / Hermes Agent 等原生客户端）；有 Origin 则仅放行回环页面
-  （`http(s)://localhost` / `127.0.0.0/8` / `[::1]`，任意端口）、Tauri WebView（`tauri://localhost`、`http(s)://tauri.localhost`）与 `chrome-extension://*`；
+  （`http(s)://localhost` / `127.0.0.0/8` / `[::1]`，任意端口）、Tauri WebView（`tauri://localhost`、`http(s)://tauri.localhost`）与 `chrome-extension://*`（信任模型：默认仅绑定回环地址且浏览器扩展受自身 Host Permissions 约束，如需更严格的扩展隔离请配置 `api_key`）；
   其余一律 403 `invalid_origin`，**含字面量 `null`**（沙箱 iframe / `file://` / `data:` 页面都会产生，攻击者可轻易构造）。
   额外来源用 `WORKBUDDY2API_ALLOWED_ORIGINS`（逗号分隔、精确匹配、无通配符；旧名 `CODEBUDDY2OPENAI_ALLOWED_ORIGINS`）——
   Electron 的 `file://` 页面会发 `null`，需显式列出。

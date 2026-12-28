@@ -36,10 +36,25 @@ impl AccountRotator {
             .filter(|(_, session)| !self.store.is_session_realm_paused(session))
             .map(|(u, s)| (u.as_str(), s))
             .collect();
+        let schedulable_accs: Vec<(&str, &Value)> = unpaused_accs
+            .iter()
+            .copied()
+            .filter(|(u, s)| !self.is_account_decrypt_failed(u, s))
+            .collect();
+        if !unpaused_accs.is_empty() && schedulable_accs.is_empty() {
+            return Err(RotatorError::NoCredentials(
+                "所有可用账号的凭据均解密失败，请确认 WorkBuddy 客户端已安装或设置 WORKBUDDY_AT_REST_KEY"
+                    .into(),
+            ));
+        }
         let active_realm_paused = all_accs
             .iter()
             .find(|(u, _)| u == &active_uid)
             .is_some_and(|(_, s)| self.store.is_session_realm_paused(s));
+        let active_decrypt_failed = all_accs
+            .iter()
+            .find(|(u, _)| u == &active_uid)
+            .is_some_and(|(u, s)| self.is_account_decrypt_failed(u, s));
         let candidates = self.get_candidate_uids_tiered(model);
         let top_tier = if candidates.is_empty() {
             Vec::new()
@@ -67,7 +82,7 @@ impl AccountRotator {
 
             if matches!(plan, SelectPlan::Active) {
                 if let Some(ov_uid) = override_uid.filter(|u| !u.is_empty()) {
-                    if unpaused_accs.iter().any(|(u, _)| *u == ov_uid) {
+                    if schedulable_accs.iter().any(|(u, _)| *u == ov_uid) {
                         plan = SelectPlan::Override(ov_uid.to_owned());
                     }
                 }
@@ -80,15 +95,15 @@ impl AccountRotator {
                     .unwrap_or_else(|| inner.mode.clone());
                 let rotate_count = inner.rotate_count.max(1);
 
-                if effective_mode == "off" || unpaused_accs.len() <= 1 {
-                    if active_realm_paused {
+                if effective_mode == "off" || schedulable_accs.len() <= 1 {
+                    if active_realm_paused || active_decrypt_failed {
                         if let Some(first) = candidates.first() {
                             plan = SelectPlan::Target(first.clone());
                         } else {
                             plan = self.probe_or_busy_plan(
-                                &unpaused_accs,
+                                &schedulable_accs,
                                 &active_uid,
-                                active_realm_paused,
+                                active_realm_paused || active_decrypt_failed,
                                 model,
                             );
                         }
@@ -97,9 +112,9 @@ impl AccountRotator {
                     }
                 } else if candidates.is_empty() {
                     plan = self.probe_or_busy_plan(
-                        &unpaused_accs,
+                        &schedulable_accs,
                         &active_uid,
-                        active_realm_paused,
+                        active_realm_paused || active_decrypt_failed,
                         model,
                     );
                 } else if effective_mode == "roundrobin" {
@@ -194,7 +209,7 @@ impl AccountRotator {
                     ),
                 );
                 let headers = cred
-                    .get_headers_for_uid(&uid)
+                    .get_headers_for_uid_strict(&uid)
                     .await
                     .map_err(RotatorError::NoCredentials)?;
                 Ok(SelectOutcome::Selected {
@@ -211,7 +226,7 @@ impl AccountRotator {
                         prefix8(&uid)
                     ),
                 );
-                match cred.get_headers_for_uid(&uid).await {
+                match cred.get_headers_for_uid_strict(&uid).await {
                     Ok(headers) => Ok(SelectOutcome::Selected {
                         uid,
                         headers,
@@ -225,7 +240,7 @@ impl AccountRotator {
             }
             SelectPlan::Target(uid) if !uid.is_empty() => {
                 let headers = cred
-                    .get_headers_for_uid(&uid)
+                    .get_headers_for_uid_strict(&uid)
                     .await
                     .map_err(RotatorError::NoCredentials)?;
                 Ok(SelectOutcome::Selected {
@@ -235,15 +250,35 @@ impl AccountRotator {
                 })
             }
             SelectPlan::Target(_) | SelectPlan::Active => {
-                let headers = cred
-                    .get_headers()
-                    .await
-                    .map_err(RotatorError::NoCredentials)?;
-                Ok(SelectOutcome::Selected {
-                    uid: active_uid,
-                    headers,
-                    probe_acquired: false,
-                })
+                if !active_uid.is_empty() {
+                    let headers = cred
+                        .get_headers_for_uid_strict(&active_uid)
+                        .await
+                        .map_err(RotatorError::NoCredentials)?;
+                    Ok(SelectOutcome::Selected {
+                        uid: active_uid,
+                        headers,
+                        probe_acquired: false,
+                    })
+                } else {
+                    let sess = cred
+                        .get_active_session()
+                        .await
+                        .map_err(RotatorError::NoCredentials)?;
+                    let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+                    let acct = sess.get("account").cloned().unwrap_or(Value::Null);
+                    let actual_uid = acct
+                        .get("uid")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let headers = cred.build_headers_for(&auth, &acct).await;
+                    Ok(SelectOutcome::Selected {
+                        uid: actual_uid,
+                        headers,
+                        probe_acquired: false,
+                    })
+                }
             }
         }
     }
@@ -363,8 +398,8 @@ impl AccountRotator {
         };
 
         let cred = self.cred.as_ref()?;
+        let new_headers = cred.get_headers_for_uid_strict(&next_uid).await.ok()?;
         cred.switch_active_account(&next_uid);
-        let new_headers = cred.get_headers_for_uid(&next_uid).await.ok()?;
         self.log(
             LogLevel::Info,
             &format!(

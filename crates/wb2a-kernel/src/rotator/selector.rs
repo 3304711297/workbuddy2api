@@ -7,7 +7,7 @@ use http::HeaderMap;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::auth::{credential_readiness, CredentialManager};
+use crate::auth::{credential_readiness, session_has_encrypted_envelope, CredentialManager};
 use crate::classifier::REQUEST_RATE_CODES;
 use crate::storage::{LogLevel, StorageService};
 
@@ -156,8 +156,18 @@ impl AccountRotator {
         String::new()
     }
 
+    pub(super) fn is_account_decrypt_failed(&self, uid: &str, session: &Value) -> bool {
+        session_has_encrypted_envelope(session)
+            || self
+                .cred
+                .as_ref()
+                .is_some_and(|c| c.is_account_decrypt_failed(uid))
+    }
+
     pub(super) fn is_account_available(&self, uid: &str, session: &Value, model: &str) -> bool {
-        !self.store.is_account_cooldown(uid, model) && !self.store.is_session_realm_paused(session)
+        !self.is_account_decrypt_failed(uid, session)
+            && !self.store.is_account_cooldown(uid, model)
+            && !self.store.is_session_realm_paused(session)
     }
 
     pub fn get_candidate_uids(&self, model: &str) -> Vec<String> {

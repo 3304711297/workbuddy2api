@@ -142,6 +142,9 @@ pub fn credential_readiness(session: &Value) -> u8 {
     let Some(auth) = session.get("auth").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) else {
         return 1;
     };
+    if session_has_encrypted_envelope(session) {
+        return 2;
+    }
     if auth.get("invalidReason").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
         return 2;
     }
@@ -169,6 +172,42 @@ pub fn credential_readiness(session: &Value) -> u8 {
         return 1;
     }
     2
+}
+
+/// Returns `true` when any auth secret field is still an undecrypted `$wbEncrypted` envelope.
+pub fn session_has_encrypted_envelope(session: &Value) -> bool {
+    let Some(auth) = session.get("auth").and_then(Value::as_object) else {
+        return false;
+    };
+    ["accessToken", "token", "refreshToken"]
+        .iter()
+        .any(|k| auth.get(*k).is_some_and(wb2a_atrest::is_envelope))
+}
+
+/// Unified validation rule for both manual (Tauri) and background (kernel) token refreshes.
+/// Requires HTTP 2xx, `code == 0`, JSON object `data`, and non-empty `accessToken`/`token`.
+pub fn validate_refresh_response(
+    status: u16,
+    body: &Value,
+) -> Result<&serde_json::Map<String, Value>, &'static str> {
+    if !(200..300).contains(&status) {
+        return Err("刷新响应 HTTP 状态非 2xx");
+    }
+    if body.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err("刷新响应业务码非 0");
+    }
+    let Some(data_obj) = body.get("data").and_then(Value::as_object) else {
+        return Err("刷新响应缺少有效 data 对象");
+    };
+    let has_token = data_obj
+        .get("accessToken")
+        .or_else(|| data_obj.get("token"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_token {
+        return Err("刷新响应缺少有效 accessToken");
+    }
+    Ok(data_obj)
 }
 
 pub fn is_valid_auth_json(path: &Path) -> bool {

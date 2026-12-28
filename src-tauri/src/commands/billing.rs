@@ -23,6 +23,18 @@ pub struct ModelMetaItem {
     pub id: String,
     pub name: String,
     pub credits: String,
+    /// 国内版计费倍率（仅国内版或双端模型存在时填充）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_cn: Option<String>,
+    /// 国际版计费倍率（仅国际版或双端模型存在时填充）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_intl: Option<String>,
+    /// 国内版模型标签（用于在双端模型倍率拆行时隔离夜间优惠，避免串区误标）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_cn: Option<Vec<String>>,
+    /// 国际版模型标签（用于在双端模型倍率拆行时隔离夜间优惠，避免串区误标）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_intl: Option<Vec<String>>,
     /// 客户端默认上下文窗口（上游 `contextWindow.defaultLength` 优先，缺失时回退硬上限）。
     /// ⚠️ 刻意**不**取 `maxInputTokens`：那是硬上限，把它当默认窗口会替客户端虚报窗口
     /// （实测 12 个模型把客户端默认 300000 谎报成 1000000）。
@@ -521,6 +533,21 @@ struct RegionModelsInput<'a> {
     unavailable: Option<&'a std::collections::HashSet<String>>,
 }
 
+fn extract_model_credits(m: &serde_json::Value) -> String {
+    match m.get("credits") {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "—".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => "—".to_string(),
+    }
+}
+
 fn build_model_meta_items(
     cn: RegionModelsInput<'_>,
     intl: RegionModelsInput<'_>,
@@ -547,9 +574,39 @@ fn build_model_meta_items(
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
+    let cn_credits_map: HashMap<String, String> = cn_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+            Some((id, extract_model_credits(m)))
+        })
+        .collect();
+    let intl_credits_map: HashMap<String, String> = intl_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+            Some((id, extract_model_credits(m)))
+        })
+        .collect();
+    let cn_tags_map: HashMap<String, Vec<serde_json::Value>> = cn_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+            let tags = m.get("tags").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            Some((id, tags))
+        })
+        .collect();
+    let intl_tags_map: HashMap<String, Vec<serde_json::Value>> = intl_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+            let tags = m.get("tags").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            Some((id, tags))
+        })
+        .collect();
 
-    // 合并双区域列表：当前活跃区域优先提供元数据（倍率/窗口/思考档位），另一区域补充独有模型，
-    // 同 ID 模型并集融合 tags 与 badges，来源标签明确区分 国内版 / 国际版 / 双端。
+    // 合并双区域列表：当前活跃区域优先提供元数据（主倍率/窗口/思考档位），另一区域补充独有模型，
+    // 同 ID 模型同时保留 credits_cn / credits_intl 供前端并排展示双端倍率差异，并集融合 tags 与 badges。
     let mut ordered_ids = Vec::new();
     let mut primary_map = std::collections::HashMap::new();
     let mut raw_tags_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
@@ -586,7 +643,9 @@ fn build_model_meta_items(
         let in_intl = intl_id_set.contains(&id);
 
         let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
-        let credits = m.get("credits").and_then(|v| v.as_str()).unwrap_or("—").to_string();
+        let credits = extract_model_credits(m);
+        let credits_cn = cn_credits_map.get(&id).cloned();
+        let credits_intl = intl_credits_map.get(&id).cloned();
         // 上下文窗口两个字段并存：
         //   max_input_tokens           = 客户端默认窗口（contextWindow.defaultLength 优先）
         //   upstream_max_input_tokens  = 上游硬上限（maxInputTokens / maxAllowedSize）
@@ -638,6 +697,8 @@ fn build_model_meta_items(
 
         let source_tag = resolve_region_source_tag(in_cn, in_intl);
         let (tags, badges) = parse_model_tags_and_badges(raw_tags_map.get(&id), source_tag);
+        let tags_cn = in_cn.then(|| parse_model_tags_and_badges(cn_tags_map.get(&id), "国内版").0);
+        let tags_intl = in_intl.then(|| parse_model_tags_and_badges(intl_tags_map.get(&id), "国际版").0);
 
         let mut custom_effort = None;
         if let Some(cfg) = custom_settings.get(&id) {
@@ -658,6 +719,10 @@ fn build_model_meta_items(
             id: id.clone(),
             name,
             credits,
+            credits_cn,
+            credits_intl,
+            tags_cn,
+            tags_intl,
             max_input_tokens: max_input,
             max_output_tokens: max_output,
             upstream_max_input_tokens: upstream_max_input,
@@ -1425,14 +1490,26 @@ mod reasoning_matrix_tests {
 
         let shared = by_id["shared"];
         assert_eq!(shared.credits, "2x", "活跃区域（国际版）元数据应优先");
+        assert_eq!(shared.credits_cn.as_deref(), Some("1x"), "双端模型必须同时保留国内版倍率");
+        assert_eq!(shared.credits_intl.as_deref(), Some("2x"), "双端模型必须同时保留国际版倍率");
+        assert_eq!(shared.tags_cn.as_deref(), Some(&["国内版".to_string(), "夜间免费".to_string()][..]));
+        assert_eq!(shared.tags_intl.as_deref(), Some(&["国际版".to_string(), "夜间折扣".to_string()][..]));
         assert_eq!(shared.tags, vec!["双端", "夜间折扣", "夜间免费"]);
         assert_eq!(shared.availability, "unavailable", "双端模型应跟随活跃区域账号可用性");
 
         let cn_only = by_id["cn-only"];
+        assert_eq!(cn_only.credits_cn.as_deref(), Some("0.5x"));
+        assert_eq!(cn_only.credits_intl, None);
+        assert_eq!(cn_only.tags_cn.as_deref(), Some(&["国内版".to_string()][..]));
+        assert_eq!(cn_only.tags_intl, None);
         assert_eq!(cn_only.tags, vec!["国内版"]);
         assert_eq!(cn_only.availability, "unavailable", "国内独有模型应检查国内账号可用性");
 
         let intl_only = by_id["intl-only"];
+        assert_eq!(intl_only.credits_cn, None);
+        assert_eq!(intl_only.credits_intl.as_deref(), Some("3x"));
+        assert_eq!(intl_only.tags_cn, None);
+        assert_eq!(intl_only.tags_intl.as_deref(), Some(&["国际版".to_string()][..]));
         assert_eq!(intl_only.tags, vec!["国际版"]);
         assert_eq!(intl_only.availability, "available");
 

@@ -35,6 +35,9 @@ export interface TokenPollResult {
   code: number;
   msg: string;
   data: Record<string, unknown> | null;
+  persisted?: boolean;
+  persist_error?: string | null;
+  account_uid?: string | null;
 }
 
 export interface AccountItem {
@@ -79,6 +82,10 @@ export interface ModelMetaItem {
   id: string;
   name: string;
   credits: string;
+  credits_cn?: string | null;
+  credits_intl?: string | null;
+  tags_cn?: string[] | null;
+  tags_intl?: string[] | null;
   max_input_tokens: number;
   max_output_tokens: number;
   upstream_max_input_tokens?: number | null;

@@ -13,7 +13,7 @@ use wb2a_types::fs_util::{
     CrossProcessFileLock,
 };
 
-use crate::storage::{file_sig, LogLevel, StorageService};
+use crate::storage::{file_sig, sanitize_log_text, LogLevel, StorageService};
 use crate::turing::TuringTokenProvider;
 
 use super::helpers::{build_upstream_headers, session_token_fp};
@@ -24,6 +24,7 @@ pub(super) struct AccountsCacheState {
     pub(super) active_uid: String,
     pub(super) accounts: HashMap<String, Value>,
     pub(super) token_fp: HashMap<String, (String, String)>,
+    pub(super) decrypt_errors: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -105,6 +106,15 @@ impl CredentialManager {
         Ok(session)
     }
 
+    pub fn account_decrypt_error(&self, uid: &str) -> Option<String> {
+        let _ = self.read_all_accounts(false);
+        self.accounts_cache.lock().decrypt_errors.get(uid).cloned()
+    }
+
+    pub fn is_account_decrypt_failed(&self, uid: &str) -> bool {
+        self.account_decrypt_error(uid).is_some()
+    }
+
     pub fn take_relogged_uids(&self) -> Vec<String> {
         let mut set = self.relogged_uids.lock();
         set.drain().collect()
@@ -118,6 +128,7 @@ impl CredentialManager {
             cache.active_uid.clear();
             cache.accounts.clear();
             cache.token_fp.clear();
+            cache.decrypt_errors.clear();
             return (String::new(), HashMap::new());
         }
         let _file_guard = match self.lock_accounts_file() {
@@ -134,6 +145,7 @@ impl CredentialManager {
             cache.active_uid.clear();
             cache.accounts.clear();
             cache.token_fp.clear();
+            cache.decrypt_errors.clear();
             return (String::new(), HashMap::new());
         };
         {
@@ -152,6 +164,7 @@ impl CredentialManager {
                 let mut accounts = HashMap::new();
                 if let Some(acc_obj) = cfg.get("accounts").and_then(Value::as_object) {
                     let mut next_fp = HashMap::new();
+                    let mut next_decrypt_errors = HashMap::new();
                     let prev_fp = { self.accounts_cache.lock().token_fp.clone() };
                     for (u, sess) in acc_obj {
                         let fp = session_token_fp(sess);
@@ -161,11 +174,27 @@ impl CredentialManager {
                             }
                         }
                         next_fp.insert(u.clone(), fp);
-                        let decrypted = self.decrypt_session(sess.clone()).unwrap_or_else(|_| sess.clone());
-                        accounts.insert(u.clone(), decrypted);
+                        match self.decrypt_session(sess.clone()) {
+                            Ok(decrypted) => {
+                                accounts.insert(u.clone(), decrypted);
+                            }
+                            Err(err) => {
+                                let safe_err = sanitize_log_text(&err);
+                                let short_uid: String = u.chars().take(8).collect();
+                                self.storage.write_log(
+                                    LogLevel::Info,
+                                    &format!(
+                                        "[auth] 账号 {short_uid} 凭据解密失败，已排除出调度候选池：{safe_err}"
+                                    ),
+                                );
+                                next_decrypt_errors.insert(u.clone(), safe_err);
+                                accounts.insert(u.clone(), sess.clone());
+                            }
+                        }
                     }
                     let mut cache = self.accounts_cache.lock();
                     cache.token_fp = next_fp;
+                    cache.decrypt_errors = next_decrypt_errors;
                     cache.active_uid = active_uid.clone();
                     cache.accounts = accounts.clone();
                     cache.sig = Some(sig);

@@ -394,6 +394,7 @@ pub fn run_app() {
             // 登录与授权
             commands::auth_begin,
             commands::auth_poll,
+            commands::auth_retry_persist,
             // 多账号管理
             commands::accounts_list,
             commands::accounts_switch,

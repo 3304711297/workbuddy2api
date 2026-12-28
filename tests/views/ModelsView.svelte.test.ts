@@ -236,4 +236,46 @@ describe('ModelsView', () => {
     expect(screen.queryByText('deepseek-v4-pro')).not.toBeInTheDocument();
     expect(screen.queryByText('deepseek-v4.1-flash')).not.toBeInTheDocument();
   });
+
+  test('双端模型国内版与国际版计费倍率不同时并列展示两端倍率', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'models_fetch_all') {
+        return [
+          {
+            id: 'claude-sonnet-4.6',
+            name: 'Claude Sonnet 4.6',
+            credits: '0.8x',
+            credits_cn: '0.8x',
+            credits_intl: '1.6x',
+            max_input_tokens: 200_000,
+            max_output_tokens: 16384,
+            supports_reasoning: true,
+            can_disable_thinking: true,
+            supported_efforts: ['high'],
+            default_effort: 'high',
+            description: 'dual diff credits',
+            tags: ['双端'],
+            tags_cn: ['国内版'],
+            tags_intl: ['国际版'],
+            badges: [],
+            efforts_source: 'upstream',
+            availability: 'available',
+          },
+        ];
+      }
+      return {};
+    });
+
+    render(ModelsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    const rows = document.querySelectorAll('.credits-region-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('国内');
+    expect(rows[0].textContent).toContain('0.8x');
+    expect(rows[1].textContent).toContain('国际');
+    expect(rows[1].textContent).toContain('1.6x');
+  });
 });

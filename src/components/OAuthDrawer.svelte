@@ -17,6 +17,7 @@
   let region = $state<LoginRegion>('cn');
   let busy = $state(false);
   let activeAuthUrl = $state('');
+  let pendingRetryState = $state<string | null>(null);
   let statusText = $state('点击「开始网页授权登录」拉起浏览器完成腾讯 CodeBuddy / WorkBuddy 授权。');
 
   let pollGen = 0;
@@ -28,6 +29,18 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+  }
+
+  function finishAuthorized() {
+    ++pollGen;
+    clearPollingTimer();
+    busy = false;
+    activeAuthUrl = '';
+    pendingRetryState = null;
+    statusText = '登录成功！';
+    toast.push('登录成功！已自动保存凭据并更新活跃账号', 'success');
+    app.setOAuthDrawerOpen(false);
+    onAuthorized?.();
   }
 
   function selectRegion(next: LoginRegion) {
@@ -69,15 +82,17 @@
         });
         if (gen !== pollGen) return;
 
-        if (res?.code === 0 && res?.data) {
-          ++pollGen;
-          clearPollingTimer();
-          busy = false;
-          activeAuthUrl = '';
-          statusText = '登录成功！';
-          toast.push('登录成功！已自动保存凭据并更新活跃账号', 'success');
-          app.setOAuthDrawerOpen(false);
-          onAuthorized?.();
+        if (res?.code === 0) {
+          if (res.persisted === true) {
+            finishAuthorized();
+          } else {
+            ++pollGen;
+            clearPollingTimer();
+            busy = false;
+            pendingRetryState = oauthState;
+            statusText = res.persist_error || '已获取授权令牌，但保存账号资料失败，请重试保存。';
+            toast.push(statusText, 'error');
+          }
         }
       } catch (err) {
         if (gen !== pollGen) return;
@@ -88,6 +103,34 @@
     }, 2000);
   }
 
+  async function retryPersist() {
+    if (!pendingRetryState || busy) return;
+    const retryState = pendingRetryState;
+    const targetRegion = region;
+    const gen = ++pollGen;
+    busy = true;
+    statusText = '正在重试拉取账号资料并保存凭据...';
+    try {
+      const res = await invokeTauri<TokenPollResult>('auth_retry_persist', {
+        state: retryState,
+        region: targetRegion,
+      });
+      if (gen !== pollGen) return;
+      if (res?.code === 0 && res.persisted === true) {
+        finishAuthorized();
+      } else {
+        busy = false;
+        statusText = res?.persist_error || '重试保存账号资料仍失败，请稍后再试或重新授权。';
+        toast.push(statusText, 'error');
+      }
+    } catch (err) {
+      if (gen !== pollGen) return;
+      busy = false;
+      statusText = `重试保存失败: ${String(err)}`;
+      toast.push(statusText, 'error');
+    }
+  }
+
   async function startOAuth() {
     const gen = ++pollGen;
     const targetRegion = region;
@@ -95,6 +138,7 @@
     clearPollingTimer();
     busy = true;
     activeAuthUrl = '';
+    pendingRetryState = null;
     statusText =
       targetRegion === 'intl'
         ? '正在向国际版 WorkBuddy AI 请求授权链接...'
@@ -129,6 +173,7 @@
     clearPollingTimer();
     busy = false;
     activeAuthUrl = '';
+    pendingRetryState = null;
     statusText = '已取消本次授权流程。';
   }
 
@@ -219,6 +264,17 @@
         >
           开始网页授权登录
         </button>
+        {#if pendingRetryState}
+          <button
+            id="btn-oauth-retry-persist"
+            type="button"
+            class="btn btn-secondary"
+            disabled={busy}
+            onclick={() => void retryPersist()}
+          >
+            重试保存账号
+          </button>
+        {/if}
         <button
           id="btn-oauth-cancel"
           type="button"

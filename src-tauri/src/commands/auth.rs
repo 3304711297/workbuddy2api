@@ -22,6 +22,121 @@ pub struct TokenPollResult {
     pub code: i64,
     pub msg: String,
     pub data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_uid: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOAuthToken {
+    auth_val: serde_json::Value,
+    origin: &'static str,
+    domain: &'static str,
+    is_intl: bool,
+    auth_received_at_ms: i64,
+}
+
+const MAX_PENDING_OAUTH_TOKENS: usize = 32;
+static PENDING_OAUTH_TOKENS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, PendingOAuthToken>>,
+> = std::sync::OnceLock::new();
+
+fn pending_oauth_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, PendingOAuthToken>> {
+    PENDING_OAUTH_TOKENS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn stash_pending_oauth(state: &str, entry: PendingOAuthToken) {
+    if state.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = pending_oauth_store().lock() {
+        if map.len() >= MAX_PENDING_OAUTH_TOKENS && !map.contains_key(state) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.auth_received_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(state.to_string(), entry);
+    }
+}
+
+fn take_pending_oauth(state: &str) -> Option<PendingOAuthToken> {
+    pending_oauth_store().lock().ok()?.get(state).cloned()
+}
+
+fn clear_pending_oauth(state: &str) {
+    if let Ok(mut map) = pending_oauth_store().lock() {
+        map.remove(state);
+    }
+}
+
+async fn fetch_account_profile_at(
+    client: &reqwest::Client,
+    acct_url: &str,
+    origin: &str,
+    domain: &str,
+    is_intl: bool,
+    token: &str,
+) -> Result<(String, serde_json::Value), String> {
+    let mut acct_req = client
+        .get(acct_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-Domain", domain)
+        .header("User-Agent", "workbuddy2api/2.0");
+    if is_intl {
+        acct_req = acct_req
+            .header("X-No-Enterprise-Id", "1")
+            .header("Origin", origin)
+            .header("Referer", format!("{origin}/"));
+    }
+    let acct_resp = acct_req
+        .send()
+        .await
+        .map_err(|e| format!("获取账号资料失败（网络错误）: {e}"))?;
+    let status = acct_resp.status();
+    let raw = acct_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取账号资料响应失败: {e}"))?;
+    if !status.is_success() {
+        let snippet: String = raw.trim().chars().take(120).collect();
+        return Err(format!(
+            "获取账号资料失败（HTTP {}）: {snippet}",
+            status.as_u16()
+        ));
+    }
+    let acct_json: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("账号资料响应 JSON 解析失败: {e}"))?;
+    if acct_json.get("code").and_then(|v| v.as_i64()) != Some(0) {
+        let code_disp = acct_json
+            .get("code")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "None".to_string());
+        let msg_disp = acct_json
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("响应异常");
+        return Err(format!("获取账号资料失败（code={code_disp}）: {msg_disp}"));
+    }
+    let acct_data = acct_json
+        .get("data")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "获取账号资料失败：响应缺少有效 data 对象".to_string())?;
+    let uid = acct_data
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "获取账号资料失败：响应缺少有效 uid".to_string())?
+        .to_string();
+    Ok((uid, acct_data))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -135,18 +250,34 @@ fn auth_session_for_save(
     serde_json::json!({ "account": acct_data, "auth": saved_auth })
 }
 
-fn merge_refreshed_auth(session: &mut serde_json::Value, new_data: &serde_json::Value, now_ms: i64) {
-    if let Some(auth_mut) = session.get_mut("auth") {
-        if let Some(obj) = auth_mut.as_object_mut() {
-            if let Some(new_obj) = new_data.as_object() {
-                for (k, v) in new_obj {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-            obj.remove("invalidReason");
-        }
-        normalize_auth_expiry(auth_mut, now_ms);
+fn merge_refreshed_auth(
+    session: &mut serde_json::Value,
+    new_data: &serde_json::Value,
+    now_ms: i64,
+) -> Result<(), &'static str> {
+    let Some(new_obj) = new_data.as_object() else {
+        return Err("刷新响应缺少有效 data 对象");
+    };
+    let has_token = new_obj
+        .get("accessToken")
+        .or_else(|| new_obj.get("token"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_token {
+        return Err("刷新响应缺少有效 accessToken");
     }
+    let Some(auth_mut) = session.get_mut("auth") else {
+        return Err("账号缺少 auth 节点");
+    };
+    let Some(obj) = auth_mut.as_object_mut() else {
+        return Err("账号 auth 节点不是对象");
+    };
+    for (k, v) in new_obj {
+        obj.insert(k.clone(), v.clone());
+    }
+    obj.remove("invalidReason");
+    normalize_auth_expiry(auth_mut, now_ms);
+    Ok(())
 }
 
 /// 与账号卡片现有 60 秒宽限保持一致；缺失/非法 expiresAt 维持「已过期」。
@@ -221,65 +352,219 @@ pub async fn auth_poll(state: String, region: Option<String>) -> Result<TokenPol
         .send()
         .await
         .map_err(|e| format!("auth/token 轮询失败: {e}"))?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let resp_status = resp.status();
+    let raw_body = resp.text().await.map_err(|e| e.to_string())?;
+    if !resp_status.is_success() {
+        let snippet: String = raw_body.trim().chars().take(120).collect();
+        return Err(format!(
+            "auth/token 轮询 HTTP {}：{snippet}",
+            resp_status.as_u16()
+        ));
+    }
+    let body: serde_json::Value =
+        serde_json::from_str(&raw_body).map_err(|e| format!("auth/token 响应 JSON 解析失败: {e}"))?;
 
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     let msg = body.get("msg").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let data = body.get("data").cloned().filter(|v| !v.is_null());
 
-    // 如果拿到完整 Token 数据，自动保存入多账号库并设为活跃账号
-    if let Some(ref d) = data {
-        if let Some(auth_val) = d.get("auth").or(Some(d)) {
-            let token = auth_val.get("accessToken").and_then(|v| v.as_str()).unwrap_or_default();
-            if !token.is_empty() {
-                let auth_received_at_ms = chrono::Utc::now().timestamp_millis();
-                // 请求 account 接口以获取详细资料 (nickname, uid 等)
-                let acct_url = format!("{origin}/v2/plugin/account");
-                let mut acct_req = client
-                    .get(acct_url)
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("X-Domain", domain)
-                    .header("User-Agent", "workbuddy2api/2.0");
-                if is_intl {
-                    acct_req = acct_req
-                        .header("X-No-Enterprise-Id", "1")
-                        .header("Origin", origin)
-                        .header("Referer", format!("{origin}/"));
-                }
-                let acct_resp = acct_req.send().await;
-
-                if let Ok(acct_r) = acct_resp {
-                    if let Ok(acct_json) = acct_r.json::<serde_json::Value>().await {
-                        if let Some(acct_data) = acct_json.get("data") {
-                            let uid = acct_data.get("uid").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                            if !uid.is_empty() {
-                                let mut normalized_auth = auth_val.clone();
-                                ensure_auth_domain(&mut normalized_auth, domain, is_intl);
-                                let full_session = auth_session_for_save(
-                                    acct_data,
-                                    &normalized_auth,
-                                    auth_received_at_ms,
-                                );
-                                let guard = super::shared::lock_accounts()?;
-                                let mut st = load_accounts_state_locked(&guard);
-                                st.active_uid = uid.clone();
-                                st.accounts.insert(uid, full_session);
-                                save_accounts_state_locked(&guard, &st)
-                                    .map_err(|e| format!("保存账号凭据失败: {e}"))?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if code != 0 {
+        return Ok(TokenPollResult {
+            code,
+            msg,
+            data: None,
+            persisted: false,
+            persist_error: None,
+            account_uid: None,
+        });
     }
 
-    Ok(TokenPollResult { code, msg, data })
+    let Some(ref d) = data else {
+        return Ok(TokenPollResult {
+            code,
+            msg,
+            data: None,
+            persisted: false,
+            persist_error: Some("授权响应缺少 data 数据，账号未保存".to_string()),
+            account_uid: None,
+        });
+    };
+    let auth_val = d.get("auth").unwrap_or(d);
+    let token = auth_val
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Ok(TokenPollResult {
+            code,
+            msg,
+            data: None,
+            persisted: false,
+            persist_error: Some("授权响应缺少有效 accessToken，账号未保存".to_string()),
+            account_uid: None,
+        });
+    }
+
+    let auth_received_at_ms = chrono::Utc::now().timestamp_millis();
+    let mut normalized_auth = auth_val.clone();
+    ensure_auth_domain(&mut normalized_auth, domain, is_intl);
+    // 请求 account 接口以获取详细资料 (nickname, uid 等)，严格校验 HTTP 状态 / code / uid
+    let acct_url = format!("{origin}/v2/plugin/account");
+    let (uid, acct_data) = match fetch_account_profile_at(
+        &client,
+        &acct_url,
+        origin,
+        domain,
+        is_intl,
+        token,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            stash_pending_oauth(
+                &state,
+                PendingOAuthToken {
+                    auth_val: normalized_auth,
+                    origin,
+                    domain,
+                    is_intl,
+                    auth_received_at_ms,
+                },
+            );
+            return Ok(TokenPollResult {
+                code: 0,
+                msg,
+                data: None,
+                persisted: false,
+                persist_error: Some(err),
+                account_uid: None,
+            });
+        }
+    };
+
+    let full_session = auth_session_for_save(&acct_data, &normalized_auth, auth_received_at_ms);
+    let guard = super::shared::lock_accounts()?;
+    let mut st = load_accounts_state_locked(&guard);
+    st.active_uid = uid.clone();
+    st.accounts.insert(uid.clone(), full_session);
+    save_accounts_state_locked(&guard, &st)
+        .map_err(|e| format!("保存账号凭据失败: {e}"))?;
+    let verified = load_accounts_state_locked(&guard);
+    if !verified.accounts.contains_key(&uid) {
+        return Ok(TokenPollResult {
+            code: 0,
+            msg,
+            data: None,
+            persisted: false,
+            persist_error: Some("账号凭据写入后校验失败，未确认落盘".to_string()),
+            account_uid: None,
+        });
+    }
+    clear_pending_oauth(&state);
+
+    Ok(TokenPollResult {
+        code: 0,
+        msg,
+        data: Some(serde_json::json!({ "uid": uid })),
+        persisted: true,
+        persist_error: None,
+        account_uid: Some(uid),
+    })
 }
 
 // ---------------------------------------------------------------------------
 // 多账号管理 (Accounts Management)
 // ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn auth_retry_persist(
+    state: String,
+    region: Option<String>,
+) -> Result<TokenPollResult, String> {
+    let Some(pending) = take_pending_oauth(&state) else {
+        return Ok(TokenPollResult {
+            code: -1,
+            msg: String::new(),
+            data: None,
+            persisted: false,
+            persist_error: Some("未找到待重试的授权凭据，请重新发起网页授权登录".to_string()),
+            account_uid: None,
+        });
+    };
+    if let Some(raw_region) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (_, _, req_intl) = oauth_origin_and_domain(Some(raw_region));
+        if req_intl != pending.is_intl {
+            return Err("重试区域与原始授权区域不一致，请重新发起网页授权登录".to_string());
+        }
+    }
+    let token = pending
+        .auth_val
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    if token.is_empty() {
+        clear_pending_oauth(&state);
+        return Err("待保存凭据缺少有效 accessToken，请重新发起网页授权登录".to_string());
+    }
+    let client = super::shared::upstream_client(30);
+    let acct_url = format!("{}/v2/plugin/account", pending.origin);
+    let (uid, acct_data) = match fetch_account_profile_at(
+        &client,
+        &acct_url,
+        pending.origin,
+        pending.domain,
+        pending.is_intl,
+        token,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return Ok(TokenPollResult {
+                code: 0,
+                msg: String::new(),
+                data: None,
+                persisted: false,
+                persist_error: Some(err),
+                account_uid: None,
+            });
+        }
+    };
+    let full_session = auth_session_for_save(
+        &acct_data,
+        &pending.auth_val,
+        pending.auth_received_at_ms,
+    );
+    let guard = super::shared::lock_accounts()?;
+    let mut st = load_accounts_state_locked(&guard);
+    st.active_uid = uid.clone();
+    st.accounts.insert(uid.clone(), full_session);
+    save_accounts_state_locked(&guard, &st)
+        .map_err(|e| format!("保存账号凭据失败: {e}"))?;
+    let verified = load_accounts_state_locked(&guard);
+    if !verified.accounts.contains_key(&uid) {
+        return Ok(TokenPollResult {
+            code: 0,
+            msg: String::new(),
+            data: None,
+            persisted: false,
+            persist_error: Some("账号凭据写入后校验失败，未确认落盘".to_string()),
+            account_uid: None,
+        });
+    }
+    clear_pending_oauth(&state);
+    Ok(TokenPollResult {
+        code: 0,
+        msg: "ok".to_string(),
+        data: Some(serde_json::json!({ "uid": uid })),
+        persisted: true,
+        persist_error: None,
+        account_uid: Some(uid),
+    })
+}
 
 #[tauri::command]
 pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
@@ -642,10 +927,13 @@ fn is_definitive_refresh_dead(
     body: Option<&serde_json::Value>,
     raw_body: &str,
 ) -> bool {
-    let Some(obj) = body.and_then(|v| v.as_object()) else {
+    if status >= 500 {
+        return false;
+    }
+    let Some(body_val) = body.filter(|v| v.is_object()) else {
         return false;
     };
-    if obj.get("code").and_then(|v| v.as_i64()) == Some(0) && obj.get("data").is_some() {
+    if wb2a_kernel::auth::validate_refresh_response(status, body_val).is_ok() {
         return false;
     }
     let kind = refresh_dead_kind(raw_body);
@@ -774,24 +1062,57 @@ pub async fn accounts_refresh_token(uid: Option<String>) -> Result<String, Strin
             ))
         }
     };
-    if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        let detail = format_refresh_failure_detail_with_headers(status, &raw_text, &resp_headers);
-        if is_definitive_refresh_dead(status, Some(&body), &raw_text) {
-            mark_account_invalid_reason(&target_uid, &detail);
+    let new_data_obj = match wb2a_kernel::auth::validate_refresh_response(status, &body) {
+        Ok(obj) => obj,
+        Err(reason) => {
+            let detail = if (200..300).contains(&status)
+                && body.get("code").and_then(|v| v.as_i64()) == Some(0)
+            {
+                format!(
+                    "刷新失败（HTTP {status}，{reason}）{}",
+                    wb2a_kernel::auth::format_www_authenticate_suffix(&resp_headers)
+                )
+            } else {
+                format_refresh_failure_detail_with_headers(status, &raw_text, &resp_headers)
+            };
+            if is_definitive_refresh_dead(status, Some(&body), &raw_text) {
+                mark_account_invalid_reason(&target_uid, &detail);
+            }
+            return Err(detail);
         }
-        return Err(detail);
-    }
+    };
+    let expected_token = new_data_obj
+        .get("accessToken")
+        .or_else(|| new_data_obj.get("token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("刷新失败（HTTP {status}，刷新响应缺少有效 accessToken）"))?
+        .to_string();
 
-    if let Some(new_data) = body.get("data") {
-        // await 返回后重新持锁读取最新 accounts.json，避免覆盖并发期间的切换/删除/新增
-        let guard = super::shared::lock_accounts()?;
-        let mut st = load_accounts_state_locked(&guard);
-        let session = st
-            .accounts
-            .get_mut(&target_uid)
-            .ok_or_else(|| format!("账号在刷新期间已被移除: {target_uid}"))?;
-        merge_refreshed_auth(session, new_data, chrono::Utc::now().timestamp_millis());
-        save_accounts_state_locked(&guard, &st)?;
+    // await 返回后重新持锁读取最新 accounts.json，避免覆盖并发期间的切换/删除/新增
+    let new_data = serde_json::Value::Object(new_data_obj.clone());
+    let guard = super::shared::lock_accounts()?;
+    let mut st = load_accounts_state_locked(&guard);
+    let session = st
+        .accounts
+        .get_mut(&target_uid)
+        .ok_or_else(|| format!("账号在刷新期间已被移除: {target_uid}"))?;
+    merge_refreshed_auth(session, &new_data, chrono::Utc::now().timestamp_millis())
+        .map_err(|e| format!("刷新失败：{e}"))?;
+    save_accounts_state_locked(&guard, &st)?;
+
+    // 写入后重读确认新凭据确实生效且未残留失效标记
+    let reloaded = load_accounts_state_locked(&guard);
+    let persisted_tok = reloaded
+        .accounts
+        .get(&target_uid)
+        .and_then(|s| s.get("auth"))
+        .and_then(|a| a.get("accessToken").or_else(|| a.get("token")))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    if persisted_tok != Some(expected_token.as_str()) {
+        return Err(format!("刷新失败：写入后复核未确认新凭据生效 ({target_uid})"));
     }
 
     Ok("Token 刷新成功".into())
@@ -893,7 +1214,7 @@ mod tests {
             "refreshExpiresIn": 7_200,
         });
 
-        merge_refreshed_auth(&mut session, &new_data, refreshed_at_ms);
+        merge_refreshed_auth(&mut session, &new_data, refreshed_at_ms).unwrap();
 
         assert_eq!(
             session.pointer("/auth/expiresAt").and_then(|v| v.as_i64()),
@@ -960,8 +1281,109 @@ mod tests {
             &mut session,
             &json!({"accessToken": "new", "refreshToken": "new-rt", "expiresIn": 3600}),
             1_794_000_000_000_i64,
-        );
+        )
+        .unwrap();
         assert!(session.pointer("/auth/invalidReason").is_none());
+
+        // 空/缺 token 的 data 绝不得清除 invalidReason
+        let mut invalid_session = json!({
+            "account": { "uid": "u2" },
+            "auth": {
+                "accessToken": "old",
+                "invalidReason": "revoked"
+            }
+        });
+        assert!(merge_refreshed_auth(&mut invalid_session, &json!({}), 1_794_000_000_000_i64).is_err());
+        assert_eq!(
+            invalid_session.pointer("/auth/invalidReason").and_then(|v| v.as_str()),
+            Some("revoked")
+        );
+        assert!(merge_refreshed_auth(&mut invalid_session, &serde_json::Value::Null, 1_794_000_000_000_i64).is_err());
+        assert_eq!(
+            invalid_session.pointer("/auth/invalidReason").and_then(|v| v.as_str()),
+            Some("revoked")
+        );
+    }
+
+    #[test]
+    fn fetch_account_profile_validates_http_code_data_and_uid() {
+        use std::io::{Read, Write};
+        fn spawn_acct_mock(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/v2/plugin/account"), handle)
+        }
+        let client = super::super::shared::upstream_client(10);
+
+        for (status, body, needle) in [
+            ("502 Bad Gateway", r#"{"code":0,"data":{"uid":"u1"}}"#, "502"),
+            ("200 OK", r#"{"code":500,"msg":"boom","data":{"uid":"u1"}}"#, "code=500"),
+            ("200 OK", r#"{"code":0,"data":null}"#, "data"),
+            ("200 OK", r#"{"code":0,"data":{"uid":"   "}}"#, "uid"),
+        ] {
+            let (url, h) = spawn_acct_mock(status, body);
+            let err = tauri::async_runtime::block_on(fetch_account_profile_at(
+                &client,
+                &url,
+                "https://www.workbuddy.ai",
+                "www.workbuddy.ai",
+                true,
+                "tok-1",
+            ))
+            .unwrap_err();
+            let _ = h.join();
+            assert!(err.contains(needle), "expected {needle} in {err}");
+        }
+
+        let (ok_url, h_ok) = spawn_acct_mock("200 OK", r#"{"code":0,"data":{"uid":"u-ok","nickname":"Alice"}}"#);
+        let (uid, data) = tauri::async_runtime::block_on(fetch_account_profile_at(
+            &client,
+            &ok_url,
+            "https://www.workbuddy.ai",
+            "www.workbuddy.ai",
+            true,
+            "tok-1",
+        ))
+        .unwrap();
+        let _ = h_ok.join();
+        assert_eq!(uid, "u-ok");
+        assert_eq!(data["nickname"], "Alice");
+    }
+
+    #[test]
+    fn manual_refresh_validator_rejects_non_2xx_and_invalid_payloads() {
+        assert!(wb2a_kernel::auth::validate_refresh_response(
+            500,
+            &json!({"code": 0, "data": {"accessToken": "tok"}})
+        )
+        .is_err());
+        assert!(wb2a_kernel::auth::validate_refresh_response(
+            200,
+            &json!({"code": 0, "data": null})
+        )
+        .is_err());
+        assert!(wb2a_kernel::auth::validate_refresh_response(
+            200,
+            &json!({"code": 0, "data": {"expiresIn": 3600}})
+        )
+        .is_err());
+        assert!(wb2a_kernel::auth::validate_refresh_response(
+            200,
+            &json!({"code": 0, "data": {"accessToken": "tok-fresh"}})
+        )
+        .is_ok());
     }
 
     #[test]

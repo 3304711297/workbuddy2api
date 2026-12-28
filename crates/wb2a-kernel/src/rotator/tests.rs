@@ -347,3 +347,138 @@ async fn mixed_realm_restriction_pause_routes_around_paused_realm_in_all_modes_a
         "expected RestrictionHold when every realm is paused, got {held:?}"
     );
 }
+
+#[tokio::test]
+async fn roundrobin_and_override_exclude_decrypt_failed_accounts() {
+    use wb2a_atrest::{seal_frame, Framing};
+
+    let right_key = [0x33u8; 32];
+    let wrong_key = [0x44u8; 32];
+    let enc_at = seal_frame(&right_key, b"secret-at-bad", Framing::Field).unwrap();
+    let enc_rt = seal_frame(&right_key, b"secret-rt-bad", Framing::Field).unwrap();
+    let exp_token = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    let dir = TempGuard::new();
+    let app_dir = dir.0.join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        app_dir.join("accounts.json"),
+        serde_json::to_string_pretty(&json!({
+            "active_uid": "u_bad",
+            "accounts": {
+                "u_bad": {
+                    "auth": { "accessToken": enc_at, "refreshToken": enc_rt, "expiresAt": exp_token, "domain": "www.codebuddy.cn" },
+                    "account": { "uid": "u_bad", "nickname": "BadEnc" }
+                },
+                "u_ok1": future_session("u_ok1", "OK1", "www.codebuddy.cn", 5),
+                "u_ok2": future_session("u_ok2", "OK2", "www.codebuddy.cn", 6),
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let paths = KernelPaths {
+        app_dir,
+        ..Default::default()
+    };
+    let storage = Arc::new(StorageService::new(paths));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let cred = Arc::new(
+        CredentialManager::new(Arc::clone(&storage), turing, None)
+            .with_test_overrides(Some(wrong_key), None, None),
+    );
+    let store = Arc::new(RateLimitStore::new());
+    let rotator = AccountRotator::new(Some(Arc::clone(&cred)), Some(storage), store, "roundrobin", 1);
+
+    let cands = rotator.get_candidate_uids_tiered("glm-5");
+    assert!(!cands.contains(&"u_bad".to_owned()), "解密失败账号不得进入轮换候选池: {cands:?}");
+    assert_eq!(
+        rotator.resolve_header_overrides("glm-5", Some("u_bad"), None).0,
+        None,
+        "显式指定解密失败账号必须 Fail-Open"
+    );
+    for _ in 0..4 {
+        let out = rotator.select_account("glm-5", None, None).await.unwrap();
+        match out {
+            SelectOutcome::Selected { uid, headers, .. } => {
+                assert_ne!(uid, "u_bad", "轮换绝不得选中解密失败账号");
+                let auth_hdr = headers.get("authorization").unwrap().to_str().unwrap();
+                assert_eq!(auth_hdr, format!("Bearer tok-{uid}"));
+            }
+            other => panic!("expected Selected healthy account, got {other:?}"),
+        }
+    }
+
+    // 即使所有账号都解密失败，也不得误报为 11140 RestrictionHold。
+    let all_bad_dir = TempGuard::new();
+    let bad_app = all_bad_dir.0.join("app");
+    std::fs::create_dir_all(&bad_app).unwrap();
+    let enc_at2 = seal_frame(&right_key, b"secret-at-bad2", Framing::Field).unwrap();
+    std::fs::write(
+        bad_app.join("accounts.json"),
+        json!({
+            "active_uid": "u_bad_only",
+            "accounts": {
+                "u_bad_only": {
+                    "auth": { "accessToken": enc_at2, "expiresAt": exp_token, "domain": "www.codebuddy.cn" },
+                    "account": { "uid": "u_bad_only", "nickname": "BadOnly" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: bad_app,
+        ..Default::default()
+    }));
+    let bad_turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let bad_cred = Arc::new(
+        CredentialManager::new(bad_storage.clone(), bad_turing, None)
+            .with_test_overrides(Some(wrong_key), None, None),
+    );
+    let bad_rot = AccountRotator::new(Some(bad_cred), Some(bad_storage), Arc::new(RateLimitStore::new()), "off", 1);
+    let err = bad_rot.select_account("glm-5", None, None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("凭据") || format!("{err:?}").contains("解密失败"),
+        "全员解密失败应报错而非误入 RestrictionHold: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn select_account_and_failover_reject_deleted_uid_without_header_mismatch() {
+    let (_dir, cred, storage) = make_accounts_env(json!({
+        "active_uid": "u_a",
+        "accounts": {
+            "u_a": future_session("u_a", "A", "www.codebuddy.cn", 5),
+            "u_b": future_session("u_b", "B", "www.codebuddy.cn", 6),
+        }
+    }));
+    let store = Arc::new(RateLimitStore::new());
+    let rotator = AccountRotator::new(Some(Arc::clone(&cred)), Some(Arc::clone(&storage)), store, "failover", 1);
+
+    // 预热缓存后模拟并发删除 u_a（直接改写磁盘为仅剩 u_b）。
+    let _ = cred.read_all_accounts(true);
+    let acc_path = storage.paths().accounts_file();
+    let mut disk: Value = serde_json::from_str(&std::fs::read_to_string(&acc_path).unwrap()).unwrap();
+    disk["active_uid"] = json!("u_b");
+    disk["accounts"].as_object_mut().unwrap().remove("u_a");
+    std::fs::write(&acc_path, disk.to_string()).unwrap();
+
+    // 并发删除后，每次 Selected 的 uid 与 Authorization Bearer token 必须严格一一对应。
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let r = &rotator;
+        handles.push(async move { r.select_account("glm-5", Some("u_a"), None).await });
+    }
+    let results = futures_util::future::join_all(handles).await;
+    for res in results {
+        match res {
+            Ok(SelectOutcome::Selected { uid, headers, .. }) => {
+                let auth_hdr = headers.get("authorization").unwrap().to_str().unwrap();
+                assert_eq!(auth_hdr, format!("Bearer tok-{uid}"), "UID 与实际 Bearer Token 不一致");
+            }
+            Err(RotatorError::NoCredentials(_)) => {}
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+}

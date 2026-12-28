@@ -810,6 +810,25 @@
   opacity: 0.9;
 }
 
+.credits-region-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.credits-region-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.credits-region-tag {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 16px;
+}
+
 .tag-dropdown {
   position: relative;
 }

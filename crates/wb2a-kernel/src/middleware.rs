@@ -96,6 +96,9 @@ pub fn is_allowed_origin(origin: &str, extra_allowed: &HashSet<String>) -> bool 
     match parsed.scheme() {
         "http" | "https" => is_loopback_host(&host) || host == TAURI_ORIGIN_HOST,
         "tauri" => host == "localhost",
+        // Trust model: default listener is loopback-only and extensions still require explicit
+        // host permissions to call 127.0.0.1. Any extension ID is currently accepted to preserve
+        // existing browser-extension workflows; set `api_key` if stricter isolation is required.
         "chrome-extension" => true,
         _ => false,
     }
@@ -371,5 +374,24 @@ mod tests {
         let mut h_ok = HeaderMap::new();
         h_ok.insert("authorization", HeaderValue::from_static("bEaReR  secret-k "));
         assert!(check_auth(&h_ok, Some("secret-k")));
+    }
+
+    #[test]
+    fn origin_guard_enforces_exact_origin_shape_and_documents_extension_model() {
+        let extra = parse_allowed_origins("https://trusted.example");
+        assert!(is_allowed_origin("http://127.0.0.1:8787", &extra));
+        assert!(is_allowed_origin("http://tauri.localhost", &extra));
+        assert!(is_allowed_origin("tauri://localhost", &extra));
+        assert!(is_allowed_origin("https://trusted.example", &extra));
+        assert!(is_allowed_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop", &extra));
+
+        // 严格拒绝伪造主机名、userinfo、路径/查询串、null 与空扩展 ID
+        assert!(!is_allowed_origin("null", &extra));
+        assert!(!is_allowed_origin("https://evil.com", &extra));
+        assert!(!is_allowed_origin("http://localhost.evil.com", &extra));
+        assert!(!is_allowed_origin("http://localhost@evil.com", &extra));
+        assert!(!is_allowed_origin("chrome-extension://", &extra));
+        assert!(!is_allowed_origin("chrome-extension://abcdef/popup.html", &extra));
+        assert!(!is_allowed_origin("chrome-extension://abcdef?x=1", &extra));
     }
 }
