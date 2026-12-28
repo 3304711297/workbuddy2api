@@ -1,9 +1,19 @@
-use crate::responses::req::rand_id;
+use crate::responses::req::{apply_namespace_to_fc_item, rand_id, NamespaceToolMap};
 use crate::usage::build_responses_usage;
 use serde_json::{json, Value};
 
-/// Non-streaming conversion: OpenAI Chat Completions JSON -> Responses API response object.
 pub fn chat_response_to_responses(chat_resp: &Value, model: &str, created_ts: i64) -> Value {
+    chat_response_to_responses_with_ns(chat_resp, model, created_ts, &NamespaceToolMap::default())
+}
+
+/// Non-streaming conversion: OpenAI Chat Completions JSON -> Responses API response object,
+/// restoring `namespace` and original `name` on namespaced `function_call` items.
+pub fn chat_response_to_responses_with_ns(
+    chat_resp: &Value,
+    model: &str,
+    created_ts: i64,
+    ns_map: &NamespaceToolMap,
+) -> Value {
     let choice = chat_resp
         .get("choices")
         .and_then(Value::as_array)
@@ -48,14 +58,17 @@ pub fn chat_response_to_responses(chat_resp: &Value, model: &str, created_ts: i6
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("call_{resp_id}_{idx}"));
-            output.push(json!({
+            let raw_name = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+            let mut fc_item = json!({
                 "type": "function_call",
                 "id": rand_id("fc_"),
                 "call_id": call_id,
-                "name": fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or(""),
+                "name": raw_name,
                 "arguments": args,
                 "status": "completed"
-            }));
+            });
+            apply_namespace_to_fc_item(&mut fc_item, raw_name, ns_map);
+            output.push(fc_item);
         }
     }
 
@@ -143,5 +156,42 @@ mod tests {
         assert!(!cid0.is_empty(), "cid0 must not be empty");
         assert!(!cid1.is_empty(), "cid1 must not be empty");
         assert_ne!(cid0, cid1, "synthesized call_ids must be unique");
+    }
+
+    #[test]
+    fn restores_namespace_and_original_name_in_non_stream_function_calls() {
+        let (_chat, ns_map) = crate::responses::req::responses_request_to_chat_with_store_and_ns(
+            &json!({
+                "model": "deepseek-v4.1-flash",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "mcp__muselink",
+                    "tools": [{ "type": "function", "name": "muselink_claim_task", "parameters": { "type": "object" } }]
+                }],
+                "input": "list"
+            }),
+            &crate::responses::req::ResponseHistoryStore::default(),
+        )
+        .unwrap();
+        let chat_resp = json!({
+            "id": "resp-ns",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        { "id": "c1", "function": { "name": "mcp__muselink__muselink_claim_task", "arguments": "{}" } },
+                        { "id": "c2", "function": { "name": "plain_tool", "arguments": "{}" } }
+                    ]
+                }
+            }]
+        });
+        let res = chat_response_to_responses_with_ns(&chat_resp, "fallback", 1700000000, &ns_map);
+        let out = res["output"].as_array().unwrap();
+        assert_eq!(out[0]["namespace"], "mcp__muselink");
+        assert_eq!(out[0]["name"], "muselink_claim_task");
+        assert!(out[1].get("namespace").is_none());
+        assert_eq!(out[1]["name"], "plain_tool");
     }
 }

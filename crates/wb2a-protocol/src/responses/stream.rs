@@ -1,5 +1,5 @@
 use crate::chat::{is_error_finish_reason, normalize_tool_call_index, resolve_tool_slot_key};
-use crate::responses::req::rand_id;
+use crate::responses::req::{apply_namespace_to_fc_item, rand_id, NamespaceToolMap};
 use crate::usage::build_responses_usage;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -31,6 +31,7 @@ pub struct ResponsesStreamConverter {
     saw_terminal: bool,
     next_output_index: usize,
     msg_output_idx: Option<usize>,
+    ns_map: NamespaceToolMap,
 }
 
 impl ResponsesStreamConverter {
@@ -52,7 +53,13 @@ impl ResponsesStreamConverter {
             saw_terminal: false,
             next_output_index: 0,
             msg_output_idx: None,
+            ns_map: NamespaceToolMap::default(),
         }
+    }
+
+    pub fn with_namespace_map(mut self, ns_map: NamespaceToolMap) -> Self {
+        self.ns_map = ns_map;
+        self
     }
 
     pub fn is_failed(&self) -> bool {
@@ -108,15 +115,22 @@ impl ResponsesStreamConverter {
         item
     }
 
-    fn build_fc_item(resp_id: &str, tc: &ToolCallSlot, status: &str) -> Value {
-        json!({
+    fn build_fc_item(
+        resp_id: &str,
+        tc: &ToolCallSlot,
+        status: &str,
+        ns_map: &NamespaceToolMap,
+    ) -> Value {
+        let mut item = json!({
             "type": "function_call",
             "id": tc.fc_id,
             "call_id": Self::effective_call_id(resp_id, tc),
             "name": tc.name,
             "arguments": tc.args,
             "status": status
-        })
+        });
+        apply_namespace_to_fc_item(&mut item, &tc.name, ns_map);
+        item
     }
 
     fn build_response_obj(&self, status: &str) -> Value {
@@ -127,7 +141,10 @@ impl ResponsesStreamConverter {
         }
         for tc in self.tool_calls.values() {
             if tc.emitted {
-                items.push((tc.output_idx, Self::build_fc_item(&self.resp_id, tc, status)));
+                items.push((
+                    tc.output_idx,
+                    Self::build_fc_item(&self.resp_id, tc, status, &self.ns_map),
+                ));
             }
         }
         items.sort_by_key(|(oi, _)| *oi);
@@ -307,7 +324,12 @@ impl ResponsesStreamConverter {
                         let need_add = !slot.emitted;
                         if need_add {
                             slot.emitted = true;
-                            emit_item = Some(Self::build_fc_item(&self.resp_id, slot, "in_progress"));
+                            emit_item = Some(Self::build_fc_item(
+                                &self.resp_id,
+                                slot,
+                                "in_progress",
+                                &self.ns_map,
+                            ));
                         }
                         let args_piece = fn_obj
                             .and_then(|f| f.get("arguments"))
@@ -419,7 +441,7 @@ impl ResponsesStreamConverter {
                     tc.fc_id.clone(),
                     Self::effective_call_id(&self.resp_id, tc),
                     tc.args.clone(),
-                    Self::build_fc_item(&self.resp_id, tc, "completed"),
+                    Self::build_fc_item(&self.resp_id, tc, "completed", &self.ns_map),
                 )
             })
             .collect();
@@ -567,6 +589,56 @@ mod tests {
         assert!(
             done_ev.contains(&format!("\"call_id\":\"{replay_id}\"")),
             "done call_id mismatch: replay_id={replay_id} done_ev={done_ev}"
+        );
+    }
+
+    #[test]
+    fn streams_restored_namespace_and_keeps_flat_name_in_replay_history() {
+        let (_chat, ns_map) = crate::responses::req::responses_request_to_chat_with_store_and_ns(
+            &json!({
+                "model": "deepseek-v4.1-flash",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "mcp__muselink",
+                    "tools": [{ "type": "function", "name": "muselink_claim_task", "parameters": { "type": "object" } }]
+                }],
+                "input": "claim"
+            }),
+            &crate::responses::req::ResponseHistoryStore::default(),
+        )
+        .unwrap();
+        let mut conv = ResponsesStreamConverter::new("deepseek-v4.1-flash", 1700000000)
+            .with_namespace_map(ns_map);
+        let added = conv.feed_chunk(&json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_ns_1",
+                        "function": { "name": "mcp__muselink__muselink_claim_task", "arguments": "{}" }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }));
+        let _ = conv.feed_chunk(&json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+        }));
+        let done_ev = conv.finish();
+        for ev_block in [added.as_str(), done_ev.as_str()] {
+            assert!(
+                ev_block.contains("\"namespace\":\"mcp__muselink\""),
+                "missing namespace in SSE: {ev_block}"
+            );
+            assert!(
+                ev_block.contains("\"name\":\"muselink_claim_task\""),
+                "missing restored name in SSE: {ev_block}"
+            );
+        }
+        let replay = conv.build_assistant_message();
+        assert_eq!(
+            replay["tool_calls"][0]["function"]["name"],
+            "mcp__muselink__muselink_claim_task"
         );
     }
 }

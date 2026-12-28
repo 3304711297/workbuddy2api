@@ -204,6 +204,28 @@ fn content_has_nonempty(content: Option<&Value>) -> bool {
     }
 }
 
+/// Normalize missing, `null`, or empty-array `messages[].content` to `""`.
+/// Upstream rejects those forms with HTTP 400 `code=4001 param is invalid`,
+/// while accepting `content: ""` across roles.
+pub fn normalize_message_content(messages: &mut [Value]) -> bool {
+    let mut changed = false;
+    for msg in messages {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let needs_empty = match obj.get("content") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(arr)) => arr.is_empty(),
+            _ => false,
+        };
+        if needs_empty {
+            obj.insert("content".into(), Value::String(String::new()));
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// International realm requires message[0] to be a non-empty `system` message.
 pub fn ensure_intl_system(body: &mut Value, domain: &str) {
     if !is_intl_domain(domain) {
@@ -656,5 +678,25 @@ mod tests {
         let orig_empty = empty_id.clone();
         assert!(!repack_tool_result_blocks(&mut empty_id));
         assert_eq!(empty_id, orig_empty);
+    }
+
+    #[test]
+    fn normalize_message_content_handles_missing_null_and_empty_array() {
+        let mut msgs = vec![
+            json!({ "role": "user", "content": null }),
+            json!({ "role": "assistant" }),
+            json!({ "role": "user", "content": [] }),
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": "x" }] }),
+            json!("not-an-object"),
+        ];
+        assert!(normalize_message_content(&mut msgs));
+        assert_eq!(msgs[0]["content"], json!(""));
+        assert_eq!(msgs[1]["content"], json!(""));
+        assert_eq!(msgs[2]["content"], json!(""));
+        assert_eq!(msgs[3]["content"], json!("hi"));
+        assert_eq!(msgs[4]["content"], json!([{ "type": "text", "text": "x" }]));
+        assert_eq!(msgs[5], json!("not-an-object"));
+        assert!(!normalize_message_content(&mut msgs));
     }
 }

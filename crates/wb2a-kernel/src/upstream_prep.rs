@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use wb2a_protocol::anthropic::req::strip_anthropic_sidecar;
-use wb2a_protocol::chat::{ensure_intl_system, harden_tools_schema, repack_tool_result_blocks};
+use wb2a_protocol::chat::{
+    ensure_intl_system, harden_tools_schema, normalize_message_content, repack_tool_result_blocks,
+};
 use wb2a_protocol::desensitize::desensitize_body;
 use wb2a_protocol::thinking::{backfill_reasoning_content, inject_thinking};
 use wb2a_types::accounts::{is_intl_domain, UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL};
@@ -224,6 +226,7 @@ pub async fn prepare_outbound_body(
         }
         if let Some(arr) = msgs.as_array_mut() {
             repack_tool_result_blocks(arr);
+            normalize_message_content(arr);
         }
     }
 
@@ -418,6 +421,41 @@ mod tests {
         assert_eq!(obj.get("verbosity").and_then(Value::as_str), Some("low"));
         assert_eq!(obj.get("reasoning_summary").and_then(Value::as_str), Some("concise"));
         assert_eq!(obj.get("max_tokens").and_then(Value::as_i64), Some(512));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_outbound_body_normalizes_null_missing_and_empty_array_content() {
+        let dir = std::env::temp_dir().join(format!("wb2a_norm_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        });
+        let payload = json!({
+            "model": "glm-5.3",
+            "messages": [
+                { "role": "user", "content": null },
+                { "role": "assistant" },
+                { "role": "user", "content": [] },
+                { "role": "user", "content": [{ "type": "text", "text": "keep" }] }
+            ]
+        });
+        let prep = prepare_outbound_body(
+            &payload,
+            Some(&payload),
+            Some("glm-5.3"),
+            None,
+            false,
+            &KernelUpstreamConfig::default(),
+            &storage,
+        )
+        .await;
+        let msgs = prep.body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], json!(""));
+        assert_eq!(msgs[1]["content"], json!(""));
+        assert_eq!(msgs[2]["content"], json!(""));
+        assert_eq!(msgs[3]["content"], json!([{ "type": "text", "text": "keep" }]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

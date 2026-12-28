@@ -73,20 +73,18 @@ pub fn format_tool_result_content(content: Option<&Value>) -> Value {
             }
             let parts: Vec<Value> = arr
                 .iter()
-                .map(|item| match item {
+                .filter_map(|item| match item {
                     Value::Object(obj) if obj.get("type").and_then(Value::as_str) == Some("image") => {
-                        translate_content_part(item)
+                        Some(translate_content_part(item))
                     }
                     Value::Object(obj) if obj.get("type").and_then(Value::as_str) == Some("text") => {
-                        json!({
-                            "type": "text",
-                            "text": obj.get("text").and_then(Value::as_str).unwrap_or("")
-                        })
+                        let text = obj.get("text").and_then(Value::as_str).unwrap_or("");
+                        (!text.is_empty()).then(|| json!({ "type": "text", "text": text }))
                     }
-                    Value::String(s) => json!({ "type": "text", "text": s }),
+                    Value::String(s) => (!s.is_empty()).then(|| json!({ "type": "text", "text": s })),
                     other => {
                         let s = serde_json::to_string(other).unwrap_or_else(|_| other.to_string());
-                        json!({ "type": "text", "text": s })
+                        Some(json!({ "type": "text", "text": s }))
                     }
                 })
                 .collect();
@@ -259,7 +257,14 @@ fn translate_anthropic_messages(messages: &[Value]) -> Result<Vec<Value>, Protoc
                                 openai_msgs.push(json!({ "role": "user", "content": joined }));
                             }
                         } else {
-                            let parts: Vec<Value> = user_blocks.iter().map(|b| translate_content_part(b)).collect();
+                            let parts: Vec<Value> = user_blocks
+                                .iter()
+                                .filter(|b| {
+                                    b.get("type").and_then(Value::as_str) != Some("text")
+                                        || !b.get("text").and_then(Value::as_str).unwrap_or("").is_empty()
+                                })
+                                .map(|b| translate_content_part(b))
+                                .collect();
                             openai_msgs.push(json!({ "role": "user", "content": parts }));
                         }
                     }
@@ -613,5 +618,35 @@ mod tests {
         });
         let out4 = translate_anthropic_request(&blank_ignored).unwrap();
         assert!(out4.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn multimodal_image_content_omits_zero_length_text_blocks() {
+        let req = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "" },
+                    { "type": "image", "source": { "type": "url", "url": "https://example.invalid/a.png" } },
+                    { "type": "text", "text": "describe" },
+                    { "type": "text", "text": "" }
+                ]
+            }]
+        });
+        let out = translate_anthropic_request(&req).unwrap();
+        let parts = out["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "zero-length text blocks must be omitted: {parts:?}");
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[1]["text"], "describe");
+
+        let tr_parts = format_tool_result_content(Some(&json!([
+            { "type": "text", "text": "" },
+            { "type": "image", "source": { "type": "url", "url": "https://example.invalid/b.png" } },
+            ""
+        ])));
+        let tr_arr = tr_parts.as_array().unwrap();
+        assert_eq!(tr_arr.len(), 1, "empty text omitted in multimodal tool_result: {tr_arr:?}");
+        assert_eq!(tr_arr[0]["type"], "image_url");
     }
 }
