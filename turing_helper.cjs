@@ -90,6 +90,10 @@ function collectCandidateDirs() {
     if (v) {
       bases.push(path.join(v, "WorkBuddy"));
       bases.push(path.join(v, "workbuddy"));
+      if (ev === "LOCALAPPDATA") {
+        bases.push(path.join(v, "Programs", "WorkBuddy"));
+        bases.push(path.join(v, "Programs", "workbuddy"));
+      }
     }
   }
 

@@ -14,7 +14,7 @@ use super::accounts::{CredentialManager, RefreshError};
 use super::helpers::{
     auth_is_expired, auth_still_valid_now, build_refresh_headers, format_www_authenticate_suffix,
     is_definitive_refresh_dead, is_refresh_failure_fatal, refresh_dead_kind,
-    refresh_failure_detail,
+    refresh_failure_detail, session_token_fp,
 };
 
 impl CredentialManager {
@@ -268,8 +268,39 @@ impl CredentialManager {
             return self.get_headers_for_uid(&target_uid).await.ok();
         }
 
+        let old_fp = session_token_fp(&session);
+        let old_lr = session
+            .get("auth")
+            .and_then(|a| a.get("lastRefreshTime"))
+            .and_then(Value::as_i64);
         let _guard = self.active_refresh_lock.lock().await;
-        if let Err(err) = self.execute_refresh(&target_uid, &session).await {
+        // 并发 401 单飞复检：持锁后重读磁盘，若先行者已刷新成功则直接复用新头，
+        // 若已被标为永久失效则直接返回 None，避免重复冲击上游刷新接口。
+        let (_, fresh_accounts) = self.read_all_accounts(true);
+        let current_sess = if !target_uid.is_empty() {
+            fresh_accounts.get(&target_uid).cloned().unwrap_or_else(|| session.clone())
+        } else {
+            self.peek_active_session().unwrap_or_else(|_| session.clone())
+        };
+        if let Some(fresh_auth) = current_sess.get("auth") {
+            if fresh_auth
+                .get("invalidReason")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            let new_fp = session_token_fp(&current_sess);
+            let new_lr = fresh_auth.get("lastRefreshTime").and_then(Value::as_i64);
+            if new_fp != old_fp || (new_lr.is_some() && new_lr != old_lr) {
+                return if !target_uid.is_empty() {
+                    self.get_headers_for_uid(&target_uid).await.ok()
+                } else {
+                    self.get_headers().await.ok()
+                };
+            }
+        }
+        if let Err(err) = self.execute_refresh(&target_uid, &current_sess).await {
             self.storage.write_log(LogLevel::Info, &format!("[{rid}] ⚠️ 401 刷新失败: {}", err.msg));
             return None;
         }

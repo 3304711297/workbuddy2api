@@ -156,10 +156,13 @@ impl SdkSearchEnv {
     pub fn from_process() -> Self {
         let explicit_sdk_dir = env_nonempty("WORKBUDDY_TURING_SDK_DIR");
         let drives = env_nonempty("WORKBUDDY_TURING_DRIVES");
-        let base_dirs = BASE_ENV_KEYS
+        let mut base_dirs: Vec<String> = BASE_ENV_KEYS
             .into_iter()
             .filter_map(env_nonempty)
             .collect();
+        if let Some(local) = env_nonempty("LOCALAPPDATA") {
+            base_dirs.push(Path::new(&local).join("Programs").to_string_lossy().into_owned());
+        }
         Self {
             explicit_sdk_dir,
             drives,
@@ -300,26 +303,36 @@ pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
                 push(NodeRuntime::Standard(cand));
             }
         }
-        let wb_exe = Path::new(&local).join("WorkBuddy").join("WorkBuddy.exe");
-        if wb_exe.is_file() {
-            push(NodeRuntime::ElectronAsNode(wb_exe));
+        for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
+            let wb_exe = Path::new(&local).join("WorkBuddy").join(name);
+            if wb_exe.is_file() {
+                push(NodeRuntime::ElectronAsNode(wb_exe));
+            }
+            let prog_exe = Path::new(&local).join("Programs").join("WorkBuddy").join(name);
+            if prog_exe.is_file() {
+                push(NodeRuntime::ElectronAsNode(prog_exe));
+            }
         }
     }
 
     if let Some(sdk) = sdk_dir {
         for anc in sdk.ancestors().take(6) {
-            let wb_exe = anc.join("WorkBuddy.exe");
-            if wb_exe.is_file() {
-                push(NodeRuntime::ElectronAsNode(wb_exe));
+            for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
+                let wb_exe = anc.join(name);
+                if wb_exe.is_file() {
+                    push(NodeRuntime::ElectronAsNode(wb_exe));
+                }
             }
         }
     }
 
     for key in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = env_nonempty(key) {
-            let wb_exe = Path::new(&base).join("WorkBuddy").join("WorkBuddy.exe");
-            if wb_exe.is_file() {
-                push(NodeRuntime::ElectronAsNode(wb_exe));
+            for name in ["WorkBuddy.exe", "WorkBuddy-app.exe"] {
+                let wb_exe = Path::new(&base).join("WorkBuddy").join(name);
+                if wb_exe.is_file() {
+                    push(NodeRuntime::ElectronAsNode(wb_exe));
+                }
             }
         }
     }
@@ -352,6 +365,15 @@ pub fn resolve_helper_script() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub const MAX_DEVICE_TOKEN_BYTES: usize = 128 * 1024;
+
+/// 校验设备令牌：1..=128 KiB 且仅含可见 ASCII（0x21..=0x7e），避免非法字符/CRLF/超大载荷污染缓存。
+pub fn is_valid_device_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= MAX_DEVICE_TOKEN_BYTES
+        && tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 async fn run_subprocess_helper(helper: &Path, sdk_dir: Option<&Path>) -> Option<String> {
@@ -394,7 +416,10 @@ async fn run_subprocess_helper(helper: &Path, sdk_dir: Option<&Path>) -> Option<
             continue;
         };
         if let Ok(parsed) = serde_json::from_str::<HelperOutput>(text.trim()) {
-            if let Some(tok) = parsed.token.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            if let Some(tok) = parsed
+                .token
+                .map(|s| s.trim().to_owned())
+                .filter(|s| is_valid_device_token(s))
             {
                 return Some(tok);
             }
@@ -600,5 +625,17 @@ mod tests {
         assert_eq!(provider.get_token().await, None);
         assert_eq!(provider.get_token().await, None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn validates_device_token_ascii_and_128k_cap() {
+        let valid_38k = format!("v3:{}", "A".repeat(38 * 1024));
+        assert!(is_valid_device_token(&valid_38k));
+        assert!(is_valid_device_token(&"x".repeat(MAX_DEVICE_TOKEN_BYTES)));
+        assert!(!is_valid_device_token(""));
+        assert!(!is_valid_device_token(&"x".repeat(MAX_DEVICE_TOKEN_BYTES + 1)));
+        assert!(!is_valid_device_token("v3:bad token"));
+        assert!(!is_valid_device_token("v3:bad\ntoken"));
+        assert!(!is_valid_device_token("v3:中文"));
     }
 }

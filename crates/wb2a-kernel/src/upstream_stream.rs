@@ -17,7 +17,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +25,60 @@ use tokio::sync::{mpsc, oneshot};
 use wb2a_protocol::chat::{
     abnormal_finish_error_json, extract_sse_error_frame, is_blank_refusal,
     is_error_finish_reason, merge_usage_object, normalize_finish_reason, openai_error_body,
-    sse_error_event,
+    resolve_tool_slot_key, sse_error_event,
 };
 use wb2a_protocol::sse::{
     encode_sse_chunk, reasoning_text, sanitize_delta_obj, ReasoningCoalescer, SseLineBuffer,
 };
+
+const TOOL_ARGS_OBS_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Default)]
+struct ToolCallArgsObserver {
+    slots: BTreeMap<String, String>,
+    skipped: BTreeMap<String, bool>,
+    last_key: Option<String>,
+    anon_seq: usize,
+}
+
+impl ToolCallArgsObserver {
+    fn observe(&mut self, tc: &Value) {
+        let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) else {
+            return;
+        };
+        if args.is_empty() {
+            return;
+        }
+        let key = resolve_tool_slot_key(tc, self.last_key.as_deref(), &mut self.anon_seq);
+        self.last_key = Some(key.clone());
+        if self.skipped.get(&key).copied().unwrap_or(false) {
+            return;
+        }
+        let buf = self.slots.entry(key.clone()).or_default();
+        if buf.len().saturating_add(args.len()) > TOOL_ARGS_OBS_MAX_BYTES {
+            buf.clear();
+            self.skipped.insert(key, true);
+            return;
+        }
+        buf.push_str(args);
+    }
+
+    fn find_truncated_slot(&self) -> Option<&str> {
+        for (key, raw) in &self.slots {
+            if self.skipped.get(key).copied().unwrap_or(false) {
+                continue;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<Value>(trimmed).is_err() {
+                return Some(key.as_str());
+            }
+        }
+        None
+    }
+}
 use wb2a_protocol::usage::{has_usage_payload, usage_cache_counts, usage_int, usage_requested};
 
 const ABNORMAL_FINISH_DRAIN_FRAMES: u8 = 4;
@@ -172,6 +221,7 @@ struct AttemptObs {
     total_events: usize,
     saw_done: bool,
     saw_tool_calls: bool,
+    tool_args_obs: ToolCallArgsObserver,
     inband_err_raw: Option<String>,
     abnormal_finish_raw: Option<String>,
     abnormal_drain_left: u8,
@@ -415,6 +465,7 @@ impl AttemptObs {
                                 if let Some(nm) = tc.pointer("/function/name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                     self.tool_names.push(nm.to_owned());
                                 }
+                                self.tool_args_obs.observe(tc);
                             }
                         }
                         if !self.attempt_saw_progress
@@ -906,6 +957,38 @@ async fn drive_passthrough_stream(
         record_ok = false;
         record_err = Some("tool_calls stream interrupted before usage".to_owned());
     }
+    if record_ok {
+        if let Some(bad_slot) = obs.tool_args_obs.find_truncated_slot() {
+            record_ok = false;
+            record_err = Some(format!("truncated tool_calls JSON ({bad_slot})"));
+            ctx.storage.write_log(
+                LogLevel::Info,
+                &format!("[{rid}] ⚠️ 直通流检测到截断的 tool_calls JSON (slot={bad_slot})"),
+            );
+        }
+    }
     usage_guard.record_now(record_ok, record_err, None);
     usage_guard.terminal_error.is_none()
+}
+
+#[cfg(test)]
+mod tool_args_obs_tests {
+    use super::*;
+
+    #[test]
+    fn detects_truncated_and_accepts_valid_split_tool_call_json() {
+        let mut ok_obs = ToolCallArgsObserver::default();
+        ok_obs.observe(&json!({ "index": 0, "id": "call_1", "function": { "arguments": "{\"a\":" } }));
+        ok_obs.observe(&json!({ "function": { "arguments": "1}" } }));
+        assert_eq!(ok_obs.find_truncated_slot(), None);
+
+        let mut bad_obs = ToolCallArgsObserver::default();
+        bad_obs.observe(&json!({ "index": 0, "id": "call_2", "function": { "arguments": "{\"path\":\"foo" } }));
+        assert!(bad_obs.find_truncated_slot().is_some());
+
+        let mut huge_obs = ToolCallArgsObserver::default();
+        let big = format!("\"{}", "a".repeat(TOOL_ARGS_OBS_MAX_BYTES + 16));
+        huge_obs.observe(&json!({ "index": 0, "function": { "arguments": big } }));
+        assert_eq!(huge_obs.find_truncated_slot(), None, "超限槽位跳过观测避免误报/OOM");
+    }
 }

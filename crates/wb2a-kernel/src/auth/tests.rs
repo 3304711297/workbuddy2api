@@ -84,7 +84,11 @@ async fn decrypts_wb_encrypted_and_singleflights_refresh_across_concurrent_waite
         let hdrs = t.await.unwrap().expect("recovered headers");
         assert_eq!(hdrs.get("x-device-token").unwrap(), "v3:tok");
     }
-    assert!(refresh_hits.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        2,
+        "并发 5 个 401 恢复应单飞合并为 1 次上游刷新（含预刷新共 2 次）"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
