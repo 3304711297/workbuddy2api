@@ -40,7 +40,13 @@ fn format_utc_iso(ms: i64) -> String {
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let authenticated = state.cred.peek_active_session().is_ok();
-    Json(json!({ "status": "ok", "authenticated": authenticated }))
+    Json(json!({
+        "status": "ok",
+        "authenticated": authenticated,
+        "kernel": crate::KERNEL_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build_sha": env!("WORKBUDDY2API_BUILD_SHA"),
+    }))
 }
 
 pub async fn list_models(

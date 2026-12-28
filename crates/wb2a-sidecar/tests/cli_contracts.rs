@@ -158,7 +158,11 @@ async fn secret_precedence_cli_overrides_inherited_env_and_env_beats_open() {
     let base1 = format!("http://127.0.0.1:{}", proc1.port);
 
     let health: Value = client.get(format!("{base1}/health")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(health, json!({"status": "ok", "authenticated": false}));
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["authenticated"], false);
+    assert_eq!(health["kernel"], "workbuddy2api-core");
+    assert!(health["version"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+    assert!(health["build_sha"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
 
     assert_eq!(client.get(format!("{base1}/v1/models")).send().await.unwrap().status(), 401);
     assert_eq!(

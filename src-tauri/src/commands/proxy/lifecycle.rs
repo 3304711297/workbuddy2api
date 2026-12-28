@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::{Manager, State};
 
-use super::logs::{log_file_path, rotate_all_logs_if_oversized, rotate_proxy_log_if_oversized};
+use super::logs::{
+    log_file_path, rotate_all_logs_if_oversized, rotate_proxy_log_if_oversized,
+};
 use super::orphan::{kill_process_tree_by_pid, orphan_killer, spawn_kill_tree, wait_timeout};
 use super::snapshots::snapshot_cli_args;
 use crate::commands::shared::{self, env_compat, local_app_dir};
@@ -88,7 +90,7 @@ fn active_child_port_or_reap(guard: &mut Option<crate::ProxyChild>) -> Result<Op
 }
 
 #[tauri::command]
-pub fn proxy_start(
+pub async fn proxy_start(
     handle: State<'_, ProxyHandle>,
     app: tauri::AppHandle,
     port: Option<u16>,
@@ -99,11 +101,6 @@ pub fn proxy_start(
     let cfg = crate::load_app_config();
     let port = port.unwrap_or(cfg.port);
     let desensitize = desensitize.unwrap_or(cfg.desensitize);
-
-    let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
-    if let Some(actual_port) = active_child_port_or_reap(&mut guard)? {
-        return Ok(format!("already-running(port {actual_port})"));
-    }
 
     let sidecar = resolve_sidecar_binary(&app).ok_or_else(|| {
         "未找到 Rust 边车内核 workbuddy2api-core：可执行 node scripts/build-sidecar.mjs 构建。".to_string()
@@ -181,41 +178,91 @@ pub fn proxy_start(
         false
     };
 
-    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if !show_console {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = show_console;
 
-    // 旧进程句柄已在此处关闭（上方 already-running 检查排除了运行中状态），
-    // 启动新子进程前做日志轮转：超过阈值的旧日志整体后移（stdout 1MB/保留 1 份、
-    // 结构化日志 5MB/保留 3 份），避免无限增长；
-    // ⚠️ 必须在 spawn 之前——Windows 上对内核正在写的 converter.log 做 rename 会失败/丢写。
-    // rename 失败（文件被占用）静默跳过，不影响本次启动
-    rotate_all_logs_if_oversized();
+    let health_host = if listen_host == "::1" { "::1" } else { "127.0.0.1" };
+    let app_bg = app.clone();
+    let spawn_outcome = tokio::task::spawn_blocking(move || -> Result<Option<(u32, u64)>, String> {
+        let handle = app_bg.state::<ProxyHandle>();
+        let mut guard = handle.0.lock().map_err(|e| e.to_string())?;
+        if let Some(actual_port) = active_child_port_or_reap(&mut guard)? {
+            return Ok(None); // already-running
+        }
 
-    // 重定向标准输出与错误输出到本地日志文件，供控制台实时查看
-    let log_path = log_file_path();
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| format!("无法创建日志文件: {e}"))?;
+        // 启动前识别端口占用者：孤儿内核 / 旧版 Python 后端按进程树清理并等端口释放，
+        // 其它无关进程（含仍被存活 GUI 管理的内核）绝不误杀，直接给出可操作错误。
+        if let Some(notice) = orphan_killer::clear_port_for_start(port)? {
+            eprintln!("[proxy_start] {notice}");
+        }
 
-    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+        // 旧进程句柄已在此处关闭（上方 already-running 检查排除了运行中状态），
+        // 启动新子进程前做日志轮转：超过阈值的旧日志整体后移（stdout 1MB/保留 1 份、
+        // 结构化日志 5MB/保留 3 份），避免无限增长；
+        // ⚠️ 必须在 spawn 之前——Windows 上对内核正在写的 converter.log 做 rename 会失败/丢写。
+        // rename 失败（文件被占用）静默跳过，不影响本次启动
+        rotate_all_logs_if_oversized();
 
-    let child = cmd
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .map_err(|e| format!("启动反代失败: {e}"))?;
-    write_runtime_port_hint(port);
-    *guard = Some(crate::ProxyChild { child, port });
+        // 重定向标准输出与错误输出到本地日志文件，供控制台实时查看
+        let log_path = log_file_path();
+        let pre_spawn_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("无法创建日志文件: {e}"))?;
+
+        let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+
+        let child = cmd
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .map_err(|e| format!("启动反代失败: {e}"))?;
+        let child_pid = child.id();
+        write_runtime_port_hint(port);
+        *guard = Some(crate::ProxyChild { child, port });
+        Ok(Some((child_pid, pre_spawn_offset)))
+    })
+    .await
+    .map_err(|e| format!("启动反代后台任务异常: {e}"))??;
+
+    let Some((child_pid, pre_spawn_offset)) = spawn_outcome else {
+        let actual_port = handle
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.port))
+            .unwrap_or(port);
+        return Ok(format!("already-running(port {actual_port})"));
+    };
+
+    // 启动确认：子进程存活 + 端口监听者就是刚拉起的子进程 + /health 正常。
+    // 失败时仅在子进程仍未退出时结束它，并只读取本次 spawn 之后新增的脱敏日志尾部。
+    if let Err(failure) = confirm_kernel_started(&handle, health_host, port, child_pid).await {
+        let reason = match failure {
+            ConfirmFailure::Exited(r) => r,
+            ConfirmFailure::TimedOut(r) => {
+                let app_abort = app.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let h = app_abort.state::<ProxyHandle>();
+                    abort_started_child(&h, child_pid);
+                })
+                .await;
+                r
+            }
+        };
+        clear_runtime_port_hint();
+        let tail = read_log_tail_since(&log_file_path(), pre_spawn_offset, 4096);
+        let err = start_failure_message(&reason, tail.as_deref());
+        eprintln!("[proxy_start] {err}");
+        return Err(err);
+    }
 
     // 广播服务状态变更事件
     use tauri::Emitter;
@@ -432,9 +479,188 @@ pub async fn proxy_restart(
     desensitize: Option<bool>,
     stop_port: Option<u16>,
 ) -> Result<String, String> {
-    proxy_stop(handle.clone(), app.clone(), stop_port)?;
+    let app_stop = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let h = app_stop.state::<ProxyHandle>();
+        proxy_stop(h, app_stop.clone(), stop_port)
+    })
+    .await
+    .map_err(|e| format!("停止反代后台任务异常: {e}"))??;
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    proxy_start(handle, app, port, desensitize)
+    proxy_start(handle, app, port, desensitize).await
+}
+
+/// 启动确认超时（毫秒）：子进程存活、端口监听者归属、`/health` 三项都通过才算启动成功。
+/// 放宽至 8s 兼容冷启动/杀软首扫场景，避免误杀健康内核。
+const START_CONFIRM_TIMEOUT_MS: u64 = 8000;
+const START_CONFIRM_POLL_INTERVAL_MS: u64 = 100;
+
+enum ConfirmFailure {
+    Exited(String),
+    TimedOut(String),
+}
+
+fn read_log_tail_since(path: &Path, start_offset: u64, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= start_offset {
+        return None;
+    }
+    let delta = (len - start_offset) as usize;
+    let to_read = delta.min(max_bytes);
+    let seek_pos = len - to_read as u64;
+    file.seek(SeekFrom::Start(seek_pos)).ok()?;
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf[..n]);
+    Some(wb2a_kernel::storage::sanitize_log_text(&raw))
+}
+
+/// 轮询确认刚拉起的内核真正就绪：
+/// 1. 子进程仍存活（未因 `os error 10048` 等端口占用立即退出）；
+/// 2. 端口监听者 PID 就是刚拉起的子进程；
+/// 3. `/health` 返回正常（正式构建同时核验内核身份字段）。
+async fn confirm_kernel_started(
+    handle: &ProxyHandle,
+    host: &str,
+    port: u16,
+    pid: u32,
+) -> Result<(), ConfirmFailure> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(START_CONFIRM_TIMEOUT_MS);
+    let mut last_reason: String;
+    loop {
+        {
+            let mut guard = handle
+                .0
+                .lock()
+                .map_err(|e| ConfirmFailure::TimedOut(e.to_string()))?;
+            match guard.as_mut() {
+                Some(entry) if entry.child.id() == pid => match entry.child.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = guard.take();
+                        return Err(ConfirmFailure::Exited(format!("内核进程已退出（{status}）")));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(ConfirmFailure::TimedOut(format!("读取内核进程状态失败: {e}")));
+                    }
+                },
+                _ => {
+                    return Err(ConfirmFailure::Exited(
+                        "启动确认期间内核句柄已被回收".to_string(),
+                    ));
+                }
+            }
+        }
+
+        match orphan_killer::find_listener_pid(port) {
+            Ok(Some(listener)) if listener == pid => {
+                match fetch_health_host(host, port, std::time::Duration::from_millis(800)).await {
+                    Ok(payload) => {
+                        if !cfg!(debug_assertions) {
+                            let expected_sha = env!("WORKBUDDY2API_BUILD_SHA");
+                            let actual_sha = payload
+                                .get("build_sha")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let actual_ver = payload
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if actual_ver != env!("CARGO_PKG_VERSION")
+                                || (expected_sha != "unknown" && actual_sha != expected_sha)
+                            {
+                                return Err(ConfirmFailure::TimedOut(format!(
+                                    "启动的内核版本与当前 GUI 不一致（期望 {}@{}，实际 {}@{}）",
+                                    env!("CARGO_PKG_VERSION"),
+                                    expected_sha,
+                                    actual_ver,
+                                    actual_sha
+                                )));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => last_reason = format!("健康检查未通过: {e}"),
+                }
+            }
+            Ok(Some(other)) => {
+                last_reason = format!("端口 {port} 的监听者不是刚启动的内核（PID {other}）");
+            }
+            Ok(None) => last_reason = format!("端口 {port} 尚未开始监听"),
+            Err(e) => last_reason = e,
+        }
+
+        if std::time::Instant::now() >= deadline {
+            return Err(ConfirmFailure::TimedOut(format!(
+                "等待内核就绪超时（{}ms，{last_reason}）",
+                START_CONFIRM_TIMEOUT_MS
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(
+            START_CONFIRM_POLL_INTERVAL_MS,
+        ))
+        .await;
+    }
+}
+
+/// 启动确认失败后的收尾：先持锁核实句柄归属 PID 未变再终止，仅确认退出才回收句柄。
+fn abort_started_child(handle: &ProxyHandle, pid: u32) {
+    let Ok(mut guard) = handle.0.lock() else {
+        return;
+    };
+    let same = guard.as_ref().map(|entry| entry.child.id()) == Some(pid);
+    if !same {
+        return;
+    }
+    let already_exited = guard
+        .as_mut()
+        .and_then(|entry| entry.child.try_wait().ok().flatten())
+        .is_some();
+    if already_exited {
+        let _ = guard.take();
+        return;
+    }
+    let kill_ok = kill_process_tree_by_pid(pid).is_ok();
+    let exited = if let Some(entry) = guard.as_mut() {
+        wait_timeout(&mut entry.child, std::time::Duration::from_millis(500))
+    } else {
+        false
+    };
+    if exited || (kill_ok && guard.as_mut().is_some_and(|e| matches!(e.child.try_wait(), Ok(Some(_))))) {
+        let _ = guard.take();
+    }
+}
+
+/// 把启动确认失败原因与 `proxy_stdout.log` 尾部拼成可诊断的错误信息。
+fn start_failure_message(reason: &str, log_tail: Option<&str>) -> String {
+    match log_tail.map(str::trim).filter(|tail| !tail.is_empty()) {
+        Some(tail) => {
+            let lines: Vec<&str> = tail.lines().collect();
+            let start = lines.len().saturating_sub(20);
+            format!(
+                "内核启动确认失败: {reason}；proxy_stdout.log 尾部:\n{}",
+                lines[start..].join("\n")
+            )
+        }
+        None => format!("内核启动确认失败: {reason}（proxy_stdout.log 无输出）"),
+    }
+}
+
+/// GUI 当前构建期望的内核身份：与内核 `/health` 的 `kernel/version/build_sha` 逐项比对，
+/// 缺字段或任一项不一致即判定为陈旧后端。
+#[tauri::command]
+pub fn proxy_kernel_identity() -> serde_json::Value {
+    serde_json::json!({
+        "kernel": wb2a_kernel::KERNEL_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build_sha": env!("WORKBUDDY2API_BUILD_SHA"),
+    })
 }
 
 fn validate_health_response(status: u16, body_text: &str) -> Result<serde_json::Value, String> {
@@ -449,19 +675,45 @@ fn validate_health_response(status: u16, body_text: &str) -> Result<serde_json::
     Ok(payload)
 }
 
-#[tauri::command]
-pub async fn proxy_health(port: u16) -> Result<serde_json::Value, String> {
-    let url = format!("http://127.0.0.1:{port}/health");
+async fn fetch_health_host(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let url = if host == "::1" {
+        format!("http://[::1]:{port}/health")
+    } else {
+        format!("http://127.0.0.1:{port}/health")
+    };
     // 本机环回直连，绕过环境代理：否则 ALL_PROXY 指向 3067 时，
     // Karing 未连节点会让健康检查挂起，误报「内核未启动」
-    let resp = shared::local_client(10)
-        .get(&url)
-        .send()
+    let fut = async {
+        let resp = shared::local_client(10)
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let body_text = resp.text().await.map_err(|e| e.to_string())?;
+        validate_health_response(status, &body_text)
+    };
+    tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    let body_text = resp.text().await.map_err(|e| e.to_string())?;
-    validate_health_response(status, &body_text)
+        .map_err(|_| "健康检查请求超时".to_string())?
+}
+
+async fn fetch_health(
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let cfg = crate::load_app_config();
+    let host = if cfg.listen_host.trim() == "::1" { "::1" } else { "127.0.0.1" };
+    fetch_health_host(host, port, timeout).await
+}
+
+#[tauri::command]
+pub async fn proxy_health(port: u16) -> Result<serde_json::Value, String> {
+    fetch_health(port, std::time::Duration::from_secs(10)).await
 }
 
 #[cfg(test)]

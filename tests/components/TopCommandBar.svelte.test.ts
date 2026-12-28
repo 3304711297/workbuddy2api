@@ -73,9 +73,9 @@ describe('TopCommandBar', () => {
 
     await vi.advanceTimersByTimeAsync(600);
     resolveHealth({ status: 'ok', runtime_mode: 'Direct Proxy' });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
     await tick();
 
     expect(startBtn).toBeDisabled();

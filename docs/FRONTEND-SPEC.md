@@ -22,7 +22,7 @@
    | `auth_poll` | `{state: string}` | `{code: number, msg: string, data: object\|null}` | 轮询登录结果。**`code === 11217` = 登录进行中**（继续轮询，建议 2s 间隔）；`data !== null` = 登录成功（含 accessToken/refreshToken/account）；其他 = 失败 |
    | `proxy_start` | `{port: number}` | `string`（如 `"started(port 8787)"`） | 启动 Python 反代；幂等 |
    | `proxy_stop` | 无 | `string` | 停止反代 |
-   | `proxy_health` | `{port: number}` | `{status: string, authenticated: bool}` | 健康检查（安全收窄：不再返回身份信息）；**失败会 reject**（连接拒绝），需 catch 并显示「服务未运行」。账号昵称等身份信息改用 `accounts_list` 获取 |
+   | `proxy_health` | `{port: number}` | `{status: string, authenticated: bool, kernel: string, version: string, build_sha: string}` | 健康检查（不返回账号/密钥/路径等敏感信息，仅附内核身份字段供旧版后端识别）；**失败会 reject**（连接拒绝），需 catch 并显示「服务未运行」。账号昵称等身份信息改用 `accounts_list` 获取 |
 
 4. 不需要实现真实二维码渲染（登录页直接展示 authUrl 链接 + 「打开浏览器登录」按钮即可）。
 

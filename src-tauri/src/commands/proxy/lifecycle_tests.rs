@@ -194,6 +194,27 @@ mod lifecycle_tests {
         let ok = validate_health_response(200, r#"{"status":"ok","authenticated":true}"#).unwrap();
         assert_eq!(ok["status"], "ok");
     }
+
+    #[test]
+    fn test_start_failure_message_includes_reason_and_log_tail() {
+        let lines: Vec<String> = (1..=30).map(|i| format!("line-{i}")).collect();
+        let tail = lines.join("\n");
+        let msg = start_failure_message("内核进程已退出", Some(&tail));
+        assert!(msg.contains("内核进程已退出"));
+        assert!(msg.contains("line-30"), "应保留日志尾部最后一行");
+        assert!(!msg.contains("line-1\n"), "超长日志只保留最后 20 行");
+        let no_tail = start_failure_message("超时", None);
+        assert!(no_tail.contains("超时"));
+        assert!(no_tail.contains("proxy_stdout.log"));
+    }
+
+    #[test]
+    fn test_kernel_identity_reports_compile_time_fields() {
+        let id = proxy_kernel_identity();
+        assert_eq!(id["kernel"], "workbuddy2api-core");
+        assert!(!id["version"].as_str().unwrap_or("").is_empty());
+        assert!(!id["build_sha"].as_str().unwrap_or("").is_empty());
+    }
 }
 
 mod sidecar_resolver_tests {

@@ -202,6 +202,9 @@ async fn security_middlewares_enforce_origin_host_body_limit_hold_and_auth() {
     let h_json: Value = r_health.json().await.unwrap();
     assert_eq!(h_json["status"], "ok");
     assert_eq!(h_json["authenticated"], true);
+    assert_eq!(h_json["kernel"], "workbuddy2api-core");
+    assert!(h_json["version"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+    assert!(h_json["build_sha"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
 
     // 2. Evil Origin rejected before body parsing
     let r_evil = client

@@ -136,11 +136,13 @@ pub(crate) fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                                     } else {
                                         // 每次触发时从磁盘现读 settings.json，确保托盘与 UI 最新设置一致（不用启动时缓存）
                                         let cfg = load_app_config();
-                                        let _ = commands::proxy_start(
-                                            handle.clone(),
-                                            app_handle.clone(),
-                                            Some(cfg.port),
-                                            Some(cfg.desensitize),
+                                        let _ = tauri::async_runtime::block_on(
+                                            commands::proxy_start(
+                                                handle.clone(),
+                                                app_handle.clone(),
+                                                Some(cfg.port),
+                                                Some(cfg.desensitize),
+                                            ),
                                         );
                                     }
                                     update_tray_status(&handle, &status_item, &toggle_item);
@@ -167,11 +169,13 @@ pub(crate) fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                                         || commands::proxy_stop(stop_handle, stop_app, None),
                                         || std::thread::sleep(std::time::Duration::from_millis(350)),
                                         || {
-                                            commands::proxy_start(
-                                                start_handle,
-                                                start_app,
-                                                Some(cfg.port),
-                                                Some(cfg.desensitize),
+                                            tauri::async_runtime::block_on(
+                                                commands::proxy_start(
+                                                    start_handle,
+                                                    start_app,
+                                                    Some(cfg.port),
+                                                    Some(cfg.desensitize),
+                                                ),
                                             )
                                         },
                                     ) {
