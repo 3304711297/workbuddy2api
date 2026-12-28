@@ -83,13 +83,20 @@ base_url = "http://127.0.0.1:8787/v1"
    * 源代码完全开放，架构解耦且包含覆盖三端的 900+ 项自动化契约测试，行为清晰透明，无任何恶意后门。
 
 <details>
-<summary><b>⚙️ 查看 Turing Shield SDK 与高级运行环境加固机制</b></summary>
+<summary><b>⚙️ 查看 Turing Shield SDK、双通道与高级环境变量加固机制</b></summary>
 
 * **流式 tool_calls 损坏防御**：针对上游在 `stream=true` 且模型生成 `tool_calls` 时偶发分片损坏的问题，内核内建聚合校验与自动损坏重试，避免 Agent 死循环。
-* **Turing Shield SDK 搜索范围**：
-  1. 环境变量 `WORKBUDDY_TURING_SDK_DIR`（用户显式指定，最高优先级）；
-  2. 系统用户目录（`%LOCALAPPDATA%`, `%APPDATA%`, `%ProgramFiles%` 等）下的官方安装目录（严格特征校验：`index.cjs` + 原生模块与 turing 标识）；
-  3. **磁盘根目录（如 `D:\WorkBuddy`）默认不扫描**（防恶意伪造 SDK 注入）。非常规路径请使用 `setx WORKBUDDY_TURING_SDK_DIR "D:\workbuddy"` 显式放行。
+* **WorkBuddy 5.13.x 布局与双通道 SDK 隔离**：
+  * 自动兼容新版 `<install_root>/versions/<ver>/` 版本目录布局（按版本号降序探测，跳过 `.stub` 隐藏目录），优先选择 `WorkBuddyAI-app.exe` / `WorkBuddy-app.exe`。
+  * 国内版（`domestic`）与国际版（`overseas`）Turing SDK、缓存与单飞锁严格隔离，不跨区域回退；支持 `index.cjs` 缺失时安全回落至合规裸 `turing_sdk*.node`。
+  * 桌面端账号导入同时探测旧版 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 与新版 `%USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info`、`%USERPROFILE%\.workbuddy-ai\auth\workbuddy-desktop-ai.info`；按 `(lastRefreshTime, expiresAt)` 取最新并拒绝用旧凭据覆盖健康会话，`$wbEncrypted` 解密失败报错直接透出，不再被明文旧文件静默吞掉。
+* **Turing Shield SDK 与桌面端凭据搜索范围**：
+  1. 环境变量 `WORKBUDDY_TURING_SDK_DIR`（显式指定 SDK 目录，最高优先级）；
+  2. 系统用户目录（`%LOCALAPPDATA%`, `%APPDATA%`, `%ProgramFiles%` 等）以及 `HKLM`/`HKCU` Uninstall 注册表精确安装根（`wb2a-atrest` 解密 `$wbEncrypted` 凭据）；
+  3. **磁盘根目录（如 `D:\WorkBuddy`）默认不扫描**（防恶意伪造 SDK 注入）。非常规路径或非 `C:` 盘安装可通过 `WORKBUDDY_TURING_SDK_DIR`、`WORKBUDDY_TURING_DRIVES`（显式放行盘符，如 `D`）、`WORKBUDDY_APP_EXECUTABLE` 或 `WORKBUDDY_AT_REST_KEY` 显式放行。
+* **可选热读开关（均默认关闭，保存至 `settings.json` 即时生效）**：
+  * **国际版账号发送 `X-Device-Token` (`device_token_intl`)**：国内版始终尝试携带本机 Turing SDK 设备令牌；国际版默认关闭（`www.workbuddy.ai` 直连已验证无需携带），按需开启。
+  * **低频会话保活心跳 (`session_heartbeat`)**：默认关闭；开启后按上游 `next_heartbeat_seconds`（10–3600s）发送低频 `POST /v2/plugin/auth/sessions/heartbeat` 以缓解闲置会话 `12153` 吊销，失败退避 5 分钟且绝不标记账号失效。
 
 </details>
 
@@ -101,7 +108,7 @@ base_url = "http://127.0.0.1:8787/v1"
 
 | 模块 | 视觉与能力亮点 |
 | :--- | :--- |
-| **资产与多账号看板** | 实时逆向官方计量接口，呈现真实积分余额、资源包到期进度条与 **「🌙 夜间限免中」** 动态感知徽章 |
+| **资产与多账号看板** | 实时逆向官方计量接口，呈现真实积分余额、国内 CN / 国际 Global 区域徽标、资源包到期进度条与 **「🌙 夜间限免中」** 动态感知徽章 |
 | **多账号调度矩阵** | 支持 **按到期日分层调度**（先烧快过期的额度）、Failover（遇 429 毫秒级静默切号重试）与轮询负载均衡 |
 | **原生用量分析下钻** | 4h / 24h / 今日 / 7d 多档时间切片，零外部依赖手写 SVG 趋势图，支持按模型、时延与成败全链路下钻 |
 | **内置 API 调试台** | 最近 200 条请求快照下钻回溯，支持一键参数回填重放与脱敏 curl 命令复制导出 |
@@ -117,6 +124,7 @@ base_url = "http://127.0.0.1:8787/v1"
 * **DeepSeek 思维链开关注入与多轮一致性回填**：自动对 DeepSeek 模型注入 `thinking: {"type": "enabled"}` 与 effort 档位，多轮历史自动补齐占位，根除上游 `11133 model_param_invalid` 报错。
 
 ### 🔀 智能多账号调度与资产治理
+* **国内版 / 国际版双通道 OAuth 与分流**：支持国内版（`copilot.tencent.com` / `www.codebuddy.cn`）与国际版（`www.workbuddy.ai`）OAuth 授权、区域分流路由及账号列表区域徽标；服务看板「实时连通性探测」支持显式区分国内版与国际版并手动展开选择对应区域模型（默认不预选模型）。
 * **到期日优先分层调度**：自动按日粒度识别各账号资产最早到期日，优先消耗临期额度，杜绝资产临期作废；同档账号平均轮换，未标记账号兜底。
 * **智能故障转移 (Failover)**：遇 429 频控或 6004 限制时毫秒级自动切号重试；支持「账号 + 模型」维度的账号级独立冷却。
 * **动态热加载**：调度策略与配置运行时热读 `settings.json`，GUI 修改后**免重启内核即刻生效**。
@@ -130,7 +138,7 @@ base_url = "http://127.0.0.1:8787/v1"
 ### 🛡️ 工程级安全脱敏与风控防御
 * **流量削峰平滑器 (RequestPacer)**：内置并发槽位调度器与后台主动令牌续期器，削平脉冲并发防止触发上游 6004 频控。
 * **客户端指纹脱敏改写**：精准改写 Claude Code 身份短语并剔除触发特征，彻底消除系统提示词误触发 11128 安全风控拦截。
-* **413 超限熔断与多模态 Data-URI**：ASGI 块级累计超限（默认 16MB）秒级熔断；多模态图片自动异步下载并内嵌 Data-URI，配备严格 SSRF 校验。
+* **413 超限熔断与多模态 Data-URI**：Axum / Tokio 流式块级累计超限（默认 16MB）秒级熔断；多模态图片自动异步下载并内嵌 Data-URI，配备严格 SSRF 校验。
 * **User-Agent 规范仿真**：出站请求智能仿真官方客户端标识，规避非标 UA 触发 10085 拦截与使用端归因失真。
 
 ---
@@ -235,8 +243,8 @@ cd workbuddy2api
 # 2. 安装前端依赖
 npm install
 
-# 3. 编译并放置 Rust 反代边车（workbuddy2api-core -> src-tauri/binaries/）
-npm run build:sidecar                    # Release 边车（打包前必须执行；调试可用 node scripts/build-sidecar.mjs --dev）
+# 3. 调试开发时先置入 dev 边车（Release 打包时 beforeBuildCommand 已自动前置 npm run build:sidecar）
+node scripts/build-sidecar.mjs --dev
 
 # 4. 运行 Tauri 开发模式或构建 Release 版本（走已内置的 @tauri-apps/cli）
 npm run tauri -- dev                     # 调试模式（自动编译并拉起桌面窗口）
@@ -247,8 +255,7 @@ npm run tauri build                      # 完整构建（含 NSIS 独立安装�
 .\build.cmd                              # 或 PowerShell 执行 .\build.ps1
 ```
 
-> **打安装包前需先就位边车二进制**：`tauri.conf.json` 的 `bundle.externalBin` 会把
-> `src-tauri/binaries/workbuddy2api-core-<triple>.exe` 打进安装包；请先执行 `npm run build:sidecar`（或 `node scripts/build-sidecar.mjs --dev`）。
+> **边车自动前置构建**：`src-tauri/tauri.conf.json` 的 `build.beforeBuildCommand` 已配置为 `npm run build:sidecar && npm run build`，执行 `npm run tauri build` 或 `npm run tauri build -- --no-bundle` 时会自动编译并就位 `src-tauri/binaries/workbuddy2api-core-<triple>.exe`，确保主程序与边车版本 / `build_sha` 一致。仅 `npm run tauri -- dev` 或单独运行 `cargo test` 时需提前执行 `node scripts/build-sidecar.mjs --dev`。
 
 > **提示**：若习惯使用 Cargo 原生 CLI，需先执行 `cargo install tauri-cli --version "^2"`，随后可在 `src-tauri` 目录下执行 `cargo tauri dev` 或 `cargo tauri build --no-bundle`。
 

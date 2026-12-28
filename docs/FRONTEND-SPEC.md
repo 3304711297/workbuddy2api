@@ -1,3 +1,11 @@
+# WorkBuddy2API 桌面控制台 — 历史前端需求规格（已归档）
+
+> **⚠️ 已归档 / 停用（Archived）**：本文档为早期 `v0.1.0` 原生 HTML/CSS/JS + Python 反代时期的设计草案，**不再代表当前架构与命令契约**。
+>
+> 现行实现已升级为 **Svelte 5 (Runes) + TypeScript + Vite 8**（5 工作区：`overview` / `accounts` / `models` / `observability` / `settings`）+ **Safe Rust 独立边车 `workbuddy2api-core`**（零 Python 运行时依赖）。最新架构与维护契约请参阅 [AGENTS.md](../AGENTS.md)、`src/` 及 [docs/superpowers/specs/2026-12-06-frontend-redesign-design.md](superpowers/specs/2026-12-06-frontend-redesign-design.md)。
+
+---
+
 # WorkBuddy2API 桌面控制台 — 前端需求规格（给前端实现者）
 
 > 你负责实现 Tauri v2 应用的**前端**（纯静态 HTML/CSS/JS，由 Vite 构建，产物输出到 `dist/`）。

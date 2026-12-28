@@ -18,11 +18,70 @@ pub struct TestChatResult {
     /// 本次测试实际使用的协议：chat | messages | responses
     #[serde(default)]
     pub protocol: String,
+    /// 本次测试目标区域：cn | intl
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// 实际承接本次探测的账号 UID（优先取内核响应头 X-WorkBuddy-Active-Account）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_uid: Option<String>,
+    /// 实际承接本次探测的账号显示名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
 // 连通性测试探针（纯函数，便于单测；proxy_test_chat 调用）
 // ---------------------------------------------------------------------------
+
+fn resolve_probe_model(model: Option<&str>) -> Result<String, String> {
+    let trimmed = model.unwrap_or_default().trim();
+    if trimmed.is_empty() {
+        return Err("请先展开并选择要探测的模型".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn lookup_account_label(
+    state: Option<&shared::AccountsState>,
+    uid: Option<&str>,
+) -> Option<String> {
+    let uid = uid?;
+    if let Some(sess) = state.and_then(|s| s.accounts.get(uid)) {
+        Some(shared::account_display_label(uid, sess))
+    } else {
+        Some(uid.chars().take(8).collect())
+    }
+}
+
+fn verify_probe_response_region(
+    state: Option<&shared::AccountsState>,
+    expected: Option<(shared::AccountRegion, &str)>,
+    active_header_uid: Option<&str>,
+    is_success_status: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let fallback_uid = expected.map(|(_, u)| u).filter(|_| is_success_status);
+    let actual_uid = active_header_uid.or(fallback_uid);
+    let actual_label = lookup_account_label(state, actual_uid);
+
+    if let (Some((want_region, _)), Some(hdr_uid), Some(st)) = (expected, active_header_uid, state) {
+        if let Some(sess) = st.accounts.get(hdr_uid) {
+            let actual_region = shared::account_region_of(sess.get("auth"));
+            if actual_region != want_region {
+                let disp = actual_label.clone().unwrap_or_else(|| hdr_uid.chars().take(8).collect());
+                let msg = format!(
+                    "请求区域为{}，但内核实际回退到了{}账号（{}），可能目标账号正在冷却或受限，未计为{}连通通过",
+                    want_region.label(),
+                    actual_region.label(),
+                    disp,
+                    want_region.label(),
+                );
+                return (Some(hdr_uid.to_string()), actual_label, Some(msg));
+            }
+        }
+    }
+
+    (actual_uid.map(str::to_string), actual_label, None)
+}
 
 /// 协议归一：chat（默认）| messages（Anthropic）| responses（Codex）
 fn test_chat_proto(protocol: Option<&str>) -> &'static str {
@@ -80,43 +139,82 @@ fn test_chat_payload(model: &str, proto: &str) -> serde_json::Value {
     }
 }
 
-#[tauri::command]
-pub async fn proxy_test_chat(
-    port: u16,
-    model: Option<String>,
-    protocol: Option<String>,
+async fn execute_probe_request(
+    url: &str,
+    target_model: &str,
+    proto: &str,
+    expected: Option<(shared::AccountRegion, &str)>,
+    accounts_state: Option<&shared::AccountsState>,
 ) -> Result<TestChatResult, String> {
-    let target_model = model.unwrap_or_else(|| "glm-5.3-flash".into());
-    let proto = test_chat_proto(protocol.as_deref());
-    let url = test_chat_url(port, proto);
     let start = std::time::Instant::now();
+    let region_str = expected.map(|(r, _)| r.as_str().to_string());
 
     // 30s 总超时：reqwest 客户端级 timeout 覆盖「发起连接 → 响应体读取完毕」全过程，
     // 流式读取中途挂起同样会在 30s 处触发 Err，无需单独的读超时
     // 同时绕过环境代理，避免本机请求被送去 3067 而受 Karing 节点状态牵连
     let client = shared::local_client(30);
+    let payload = test_chat_payload(target_model, proto);
 
-    let payload = test_chat_payload(&target_model, proto);
+    let mut req = authorize(client.post(url).json(&payload), configured_api_key().as_deref());
+    if let Some((_, uid)) = expected {
+        req = req.header("X-WorkBuddy-Account", uid);
+    }
 
-    let req = authorize(client.post(&url).json(&payload), configured_api_key().as_deref());
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             return Ok(TestChatResult {
                 success: false,
-                model: target_model,
+                model: target_model.to_string(),
                 response: String::new(),
                 latency_ms: start.elapsed().as_millis() as u64,
                 ttft_ms: None,
                 error: Some(e.to_string()),
                 protocol: proto.to_string(),
+                region: region_str,
+                account_uid: None,
+                account_label: None,
             });
         }
     };
 
+    let active_header_uid = resp
+        .headers()
+        .get("x-workbuddy-active-account")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let status = resp.status();
+    let (account_uid, account_label, region_mismatch) = verify_probe_response_region(
+        accounts_state,
+        expected,
+        active_header_uid.as_deref(),
+        status.is_success(),
+    );
+
+    if let Some(mismatch_msg) = region_mismatch {
+        let detail = if !status.is_success() {
+            format!("{mismatch_msg}（上游返回 HTTP {status}）")
+        } else {
+            mismatch_msg
+        };
+        return Ok(TestChatResult {
+            success: false,
+            model: target_model.to_string(),
+            response: String::new(),
+            latency_ms: start.elapsed().as_millis() as u64,
+            ttft_ms: None,
+            error: Some(detail),
+            protocol: proto.to_string(),
+            region: region_str,
+            account_uid,
+            account_label,
+        });
+    }
+
     // 非 2xx：按原有「错误体提取」思路取响应体前 300 字符作为错误信息，整体判失败
-    if !resp.status().is_success() {
-        let status = resp.status();
+    if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
         let snippet: String = body_text.chars().take(300).collect();
         // 401/403 额外点明「核对密钥」，这是用户唯一能采取的动作
@@ -128,12 +226,15 @@ pub async fn proxy_test_chat(
         };
         return Ok(TestChatResult {
             success: false,
-            model: target_model,
+            model: target_model.to_string(),
             response: String::new(),
             latency_ms: start.elapsed().as_millis() as u64,
             ttft_ms: None,
             error: Some(format!("HTTP {status}: {snippet}{hint}")),
             protocol: proto.to_string(),
+            region: region_str,
+            account_uid,
+            account_label,
         });
     }
 
@@ -222,24 +323,106 @@ pub async fn proxy_test_chat(
     if let Some(err) = stream_err {
         return Ok(TestChatResult {
             success: false,
-            model: target_model,
+            model: target_model.to_string(),
             response: String::new(),
             latency_ms,
             ttft_ms: None,
             error: Some(err),
             protocol: proto.to_string(),
+            region: region_str,
+            account_uid,
+            account_label,
         });
     }
 
     Ok(TestChatResult {
         success: !response_acc.is_empty(),
-        model: target_model,
+        model: target_model.to_string(),
         response: response_acc,
         latency_ms,
         ttft_ms,
         error: None,
         protocol: proto.to_string(),
+        region: region_str,
+        account_uid,
+        account_label,
     })
+}
+
+#[tauri::command]
+pub async fn proxy_test_chat(
+    port: u16,
+    model: Option<String>,
+    protocol: Option<String>,
+    region: Option<String>,
+) -> Result<TestChatResult, String> {
+    let target_model = resolve_probe_model(model.as_deref())?;
+    let proto = test_chat_proto(protocol.as_deref());
+    let url = test_chat_url(port, proto);
+
+    let parsed_region = match region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(shared::AccountRegion::parse(raw)?),
+        None => None,
+    };
+
+    let accounts_state = shared::load_accounts_state().ok();
+    let expected = match parsed_region {
+        Some(r) => {
+            let st = match accounts_state.as_ref() {
+                Some(s) => s,
+                None => {
+                    return Ok(TestChatResult {
+                        success: false,
+                        model: target_model,
+                        response: String::new(),
+                        latency_ms: 0,
+                        ttft_ms: None,
+                        error: Some(format!(
+                            "当前没有可用的{}账号，请先授权登录或导入{}账号",
+                            r.label(),
+                            r.label()
+                        )),
+                        protocol: proto.to_string(),
+                        region: Some(r.as_str().to_string()),
+                        account_uid: None,
+                        account_label: None,
+                    });
+                }
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match shared::select_account_for_region(st, r, now_ms) {
+                Some((uid, _)) => Some((r, uid)),
+                None => {
+                    return Ok(TestChatResult {
+                        success: false,
+                        model: target_model,
+                        response: String::new(),
+                        latency_ms: 0,
+                        ttft_ms: None,
+                        error: Some(format!(
+                            "当前没有可用的{}账号，请先授权登录或导入{}账号",
+                            r.label(),
+                            r.label()
+                        )),
+                        protocol: proto.to_string(),
+                        region: Some(r.as_str().to_string()),
+                        account_uid: None,
+                        account_label: None,
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+
+    execute_probe_request(
+        &url,
+        &target_model,
+        proto,
+        expected.as_ref().map(|(r, u)| (*r, u.as_str())),
+        accounts_state.as_ref(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -290,5 +473,92 @@ mod tests {
             test_chat_payload("my-model", "chat").get("model").and_then(|v| v.as_str()),
             Some("my-model")
         );
+    }
+
+    #[test]
+    fn chat_probe_rejects_empty_model() {
+        assert!(resolve_probe_model(None).is_err());
+        assert!(resolve_probe_model(Some("")).is_err());
+        assert!(resolve_probe_model(Some("   ")).is_err());
+        assert_eq!(resolve_probe_model(Some("  deepseek-v4.1-flash  ")).unwrap(), "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn chat_probe_sends_account_header_and_blocks_cross_region_fallback() {
+        use std::io::{Read, Write};
+        use super::shared::{AccountRegion, AccountsState};
+        use std::collections::HashMap;
+
+        fn spawn_sse_mock(active_header: Option<&'static str>, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = tx.send(req);
+                    let hdr = active_header
+                        .map(|u| format!("X-WorkBuddy-Active-Account: {u}\r\n"))
+                        .unwrap_or_default();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/v1/chat/completions"), rx, handle)
+        }
+
+        let mut accounts = HashMap::new();
+        accounts.insert(
+            "uid-cn".to_string(),
+            serde_json::json!({"account": {"nickname": "CN号"}, "auth": {"domain": "www.codebuddy.cn"}}),
+        );
+        accounts.insert(
+            "uid-intl".to_string(),
+            serde_json::json!({"account": {"nickname": "Intl号"}, "auth": {"realm": "global", "domain": "www.workbuddy.ai"}}),
+        );
+        let st = AccountsState { active_uid: "uid-cn".to_string(), accounts };
+
+        // 1. 国际版探测命中预期账号：透传 X-WorkBuddy-Account 且返回 region=intl / account_label=Intl号
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"PONG\"}}]}\n\ndata: [DONE]\n\n";
+        let (ok_url, ok_rx, h1) = spawn_sse_mock(Some("uid-intl"), sse);
+        let ok_res = tauri::async_runtime::block_on(execute_probe_request(
+            &ok_url,
+            "deepseek-v4.1-flash",
+            "chat",
+            Some((AccountRegion::Intl, "uid-intl")),
+            Some(&st),
+        ))
+        .unwrap();
+        let captured = ok_rx.recv().unwrap().to_ascii_lowercase();
+        let _ = h1.join();
+        assert!(captured.contains("x-workbuddy-account: uid-intl"), "应携带目标账号头: {captured}");
+        assert!(ok_res.success);
+        assert_eq!(ok_res.response, "PONG");
+        assert_eq!(ok_res.region.as_deref(), Some("intl"));
+        assert_eq!(ok_res.account_uid.as_deref(), Some("uid-intl"));
+        assert_eq!(ok_res.account_label.as_deref(), Some("Intl号"));
+
+        // 2. 内核 Fail-Open 回退到了国内账号：必须判失败并点出跨区域回退，不能假绿
+        let (fb_url, _fb_rx, h2) = spawn_sse_mock(Some("uid-cn"), sse);
+        let fb_res = tauri::async_runtime::block_on(execute_probe_request(
+            &fb_url,
+            "deepseek-v4.1-flash",
+            "chat",
+            Some((AccountRegion::Intl, "uid-intl")),
+            Some(&st),
+        ))
+        .unwrap();
+        let _ = h2.join();
+        assert!(!fb_res.success, "跨区域回退绝不能报成功");
+        let err = fb_res.error.unwrap_or_default();
+        assert!(err.contains("国际版") && err.contains("国内版"), "应明确说明跨区域回退: {err}");
+        assert_eq!(fb_res.region.as_deref(), Some("intl"));
+        assert_eq!(fb_res.account_uid.as_deref(), Some("uid-cn"));
     }
 }

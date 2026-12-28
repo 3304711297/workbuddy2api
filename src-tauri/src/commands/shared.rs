@@ -76,6 +76,108 @@ pub(super) fn upstream_client(timeout_secs: u64) -> reqwest::Client {
 /// 上游出口基址与区域选择委托 `wb2a_types::accounts`（避免桌面端与 sidecar 漂移）。
 pub(super) use wb2a_types::accounts::upstream_base_for;
 
+/// 账号与探测区域（国内版 CN / 国际版 Global）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AccountRegion {
+    Cn,
+    Intl,
+}
+
+impl AccountRegion {
+    pub(super) fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cn" | "domestic" => Ok(Self::Cn),
+            "intl" | "global" | "overseas" => Ok(Self::Intl),
+            other => Err(format!("不支持的区域：{other}（仅支持 cn / intl）")),
+        }
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cn => "cn",
+            Self::Intl => "intl",
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Cn => "国内版",
+            Self::Intl => "国际版",
+        }
+    }
+}
+
+pub(super) fn account_region_of(auth: Option<&serde_json::Value>) -> AccountRegion {
+    if auth.is_some_and(|a| upstream_base_for(a) == wb2a_types::UPSTREAM_BASE_INTL) {
+        AccountRegion::Intl
+    } else {
+        AccountRegion::Cn
+    }
+}
+
+pub(super) fn account_display_label(uid: &str, session: &serde_json::Value) -> String {
+    if let Some(nick) = session
+        .pointer("/account/nickname")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return nick.to_string();
+    }
+    if let Some(phone) = session
+        .pointer("/account/phoneNumber")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return phone.to_string();
+    }
+    uid.chars().take(8).collect()
+}
+
+/// 按区域选出优先账号：跳过 disabled / invalidReason / 未解密信封；
+/// 未过期优先于已过期（已过期账号仍保留兜底，以便内核按需续期或返回真实 401），
+/// 同档内优先活跃账号，最后按 UID 字典序稳定选择。
+pub(super) fn select_account_for_region(
+    state: &AccountsState,
+    region: AccountRegion,
+    now_ms: i64,
+) -> Option<(String, serde_json::Value)> {
+    let mut candidates: Vec<(bool, bool, String, serde_json::Value)> = Vec::new();
+    for (uid, sess) in &state.accounts {
+        if sess.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let auth = sess.get("auth");
+        if account_region_of(auth) != region {
+            continue;
+        }
+        let invalid = auth
+            .and_then(|a| a.get("invalidReason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if invalid {
+            continue;
+        }
+        if auth
+            .and_then(|a| a.get("accessToken"))
+            .is_some_and(wb2a_atrest::is_envelope)
+        {
+            continue;
+        }
+        let exp = auth
+            .and_then(|a| a.get("expiresAt"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let expired = now_ms >= exp.saturating_sub(60_000);
+        let not_active = uid != &state.active_uid;
+        candidates.push((expired, not_active, uid.clone(), sess.clone()));
+    }
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    candidates.into_iter().next().map(|(_, _, uid, sess)| (uid, sess))
+}
+
 /// %LOCALAPPDATA%（委托 `wb2a_types::fs_util`）
 pub(crate) fn local_appdata() -> PathBuf {
     wb2a_types::fs_util::local_appdata()
@@ -564,5 +666,91 @@ mod tests {
             1,
             "upstream_client(30) 应复用连接池，3 次请求只建立 1 条 TCP 连接"
         );
+    }
+
+    #[test]
+    fn region_account_selection_isolates_cn_and_intl_and_prefers_healthy_active() {
+        let now_ms = 1_700_000_000_000i64;
+        let valid_exp = now_ms + 3_600_000;
+        let expired_exp = now_ms - 60_000;
+
+        assert_eq!(AccountRegion::parse("cn").unwrap(), AccountRegion::Cn);
+        assert_eq!(AccountRegion::parse("domestic").unwrap(), AccountRegion::Cn);
+        assert_eq!(AccountRegion::parse("INTL").unwrap(), AccountRegion::Intl);
+        assert_eq!(AccountRegion::parse("global").unwrap(), AccountRegion::Intl);
+        assert!(AccountRegion::parse("mars").is_err());
+
+        let mut accounts = HashMap::new();
+        accounts.insert(
+            "cn-invalid".to_string(),
+            serde_json::json!({
+                "account": {"nickname": "bad-cn"},
+                "auth": {"accessToken": "tok", "domain": "www.codebuddy.cn", "expiresAt": valid_exp, "invalidReason": "revoked"}
+            }),
+        );
+        accounts.insert(
+            "cn-expired".to_string(),
+            serde_json::json!({
+                "account": {"nickname": "exp-cn"},
+                "auth": {"accessToken": "tok", "domain": "www.codebuddy.cn", "expiresAt": expired_exp}
+            }),
+        );
+        accounts.insert(
+            "cn-ok".to_string(),
+            serde_json::json!({
+                "account": {"nickname": "ok-cn"},
+                "auth": {"accessToken": "tok", "domain": "www.codebuddy.cn", "expiresAt": valid_exp}
+            }),
+        );
+        accounts.insert(
+            "intl-enc".to_string(),
+            serde_json::json!({
+                "account": {"nickname": "enc-intl"},
+                "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "AAAA"}, "domain": "www.workbuddy.ai", "expiresAt": valid_exp}
+            }),
+        );
+        accounts.insert(
+            "intl-disabled".to_string(),
+            serde_json::json!({
+                "disabled": true,
+                "account": {"nickname": "dis-intl"},
+                "auth": {"accessToken": "tok", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": valid_exp}
+            }),
+        );
+        accounts.insert(
+            "intl-ok".to_string(),
+            serde_json::json!({
+                "account": {"nickname": "ok-intl"},
+                "auth": {"accessToken": "tok", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": valid_exp}
+            }),
+        );
+
+        let st = AccountsState {
+            active_uid: "intl-ok".to_string(),
+            accounts,
+        };
+
+        let (cn_uid, cn_sess) = select_account_for_region(&st, AccountRegion::Cn, now_ms).expect("应选出健康国内账号");
+        assert_eq!(cn_uid, "cn-ok");
+        assert_eq!(account_display_label(&cn_uid, &cn_sess), "ok-cn");
+
+        let (intl_uid, intl_sess) = select_account_for_region(&st, AccountRegion::Intl, now_ms).expect("应选出健康国际账号");
+        assert_eq!(intl_uid, "intl-ok");
+        assert_eq!(account_display_label(&intl_uid, &intl_sess), "ok-intl");
+
+        // 仅剩已过期但未失效账号时仍允许选出（供内核按需续期）；完全无有效账号则返回 None
+        let mut only_exp = HashMap::new();
+        only_exp.insert(
+            "cn-expired".to_string(),
+            serde_json::json!({
+                "account": {"phoneNumber": "13800000000"},
+                "auth": {"accessToken": "tok", "domain": "www.codebuddy.cn", "expiresAt": expired_exp}
+            }),
+        );
+        let st_exp = AccountsState { active_uid: "cn-expired".to_string(), accounts: only_exp };
+        let (exp_uid, exp_sess) = select_account_for_region(&st_exp, AccountRegion::Cn, now_ms).unwrap();
+        assert_eq!(exp_uid, "cn-expired");
+        assert_eq!(account_display_label(&exp_uid, &exp_sess), "13800000000");
+        assert!(select_account_for_region(&st_exp, AccountRegion::Intl, now_ms).is_none());
     }
 }

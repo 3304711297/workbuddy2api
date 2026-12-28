@@ -3,6 +3,7 @@ export type RotateMode = 'off' | 'failover' | 'roundrobin';
 export type ModelListMode = 'all' | 'available';
 export type LogLevel = 'info' | 'debug' | 'trace';
 export type TestProtocol = 'chat' | 'messages' | 'responses';
+export type ProbeRegion = 'cn' | 'intl';
 
 export interface AppConfig {
   close_action: CloseAction;
@@ -203,6 +204,9 @@ export interface TestChatResult {
   ttft_ms?: number | null;
   error?: string | null;
   protocol: string;
+  region?: ProbeRegion | string | null;
+  account_uid?: string | null;
+  account_label?: string | null;
 }
 
 export interface UsageBucket {

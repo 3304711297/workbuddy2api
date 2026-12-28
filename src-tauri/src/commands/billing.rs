@@ -447,6 +447,45 @@ fn combine_dual_endpoint_models(
     }
 }
 
+fn models_urls_for_account(
+    auth: &serde_json::Value,
+    explicit_region: Option<super::shared::AccountRegion>,
+) -> (String, Option<String>) {
+    match explicit_region {
+        Some(super::shared::AccountRegion::Cn) => (
+            "https://copilot.tencent.com/v2/enterprises/personal/models".to_string(),
+            None,
+        ),
+        Some(super::shared::AccountRegion::Intl) => {
+            ("https://www.workbuddy.ai/v3/config".to_string(), None)
+        }
+        None => (
+            format!(
+                "{}/v2/enterprises/personal/models",
+                super::shared::upstream_base_for(auth)
+            ),
+            Some("https://www.codebuddy.ai/v3/config".to_string()),
+        ),
+    }
+}
+
+async fn fetch_models_single_url(
+    client: &reqwest::Client,
+    label: &str,
+    url: &str,
+    token: &str,
+    acct_uid: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let res = client
+        .get(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-User-Id", acct_uid)
+        .header("User-Agent", "WorkBuddy/2.0.0")
+        .send()
+        .await;
+    read_models_endpoint_result(label, res).await
+}
+
 async fn fetch_models_from_urls(
     client: &reqwest::Client,
     cb_url: &str,
@@ -477,28 +516,59 @@ async fn fetch_models_from_urls(
 }
 
 #[tauri::command]
-pub async fn models_fetch_all() -> Result<Vec<ModelMetaItem>, String> {
+pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaItem>, String> {
     let st = load_accounts_state()?;
-    let mut session = st
-        .accounts
-        .get(&st.active_uid)
-        .cloned()
-        .ok_or_else(|| "当前未登录任何账号".to_string())?;
+    let explicit_region = match region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(super::shared::AccountRegion::parse(raw)?),
+        None => None,
+    };
+    let (target_uid, mut session) = match explicit_region {
+        Some(r) => {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            super::shared::select_account_for_region(&st, r, now_ms).ok_or_else(|| {
+                format!(
+                    "当前没有可用的{}账号，请先授权登录或导入{}账号",
+                    r.label(),
+                    r.label()
+                )
+            })?
+        }
+        None => {
+            let s = st
+                .accounts
+                .get(&st.active_uid)
+                .cloned()
+                .ok_or_else(|| "当前未登录任何账号".to_string())?;
+            (st.active_uid.clone(), s)
+        }
+    };
     super::shared::ensure_session_decrypted(&mut session)?;
     let auth = session.get("auth").ok_or("auth 数据不存在")?;
     let account = session.get("account").ok_or("account 数据不存在")?;
     let token = auth.get("accessToken").and_then(|v| v.as_str()).ok_or("缺少 accessToken")?;
     let acct_uid = account.get("uid").and_then(|v| v.as_str()).unwrap_or_default();
 
-    // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401），绕过环境代理避免节点故障
+    // 上游出口按账号区域选（国际版 token 打国内站会被边缘 401，且 v2 models 在国际站为 404），绕过环境代理避免节点故障
     let client = super::shared::upstream_client(30);
-    let cb_url = format!("{}/v2/enterprises/personal/models", super::shared::upstream_base_for(auth));
-    let wb_url = "https://www.codebuddy.ai/v3/config";
-    let (cb_models, wb_models) = fetch_models_from_urls(&client, &cb_url, wb_url, token, acct_uid).await?;
+    let (cb_url, wb_url_opt) = models_urls_for_account(auth, explicit_region);
+    let (cb_models, wb_models) = match (explicit_region, wb_url_opt) {
+        (Some(super::shared::AccountRegion::Intl), None) => {
+            let list = fetch_models_single_url(&client, "WorkBuddy", &cb_url, token, acct_uid).await?;
+            (Vec::new(), list)
+        }
+        (Some(super::shared::AccountRegion::Cn), None) => {
+            let list = fetch_models_single_url(&client, "CodeBuddy", &cb_url, token, acct_uid).await?;
+            (list, Vec::new())
+        }
+        (_, Some(wb_url)) => {
+            fetch_models_from_urls(&client, &cb_url, &wb_url, token, acct_uid).await?
+        }
+        (None, None) => (Vec::new(), Vec::new()),
+    };
 
     let custom_settings = load_model_settings();
-    // 可用性：活跃账号运行时证据 + GPT_FALLBACK_MAP 预标记
-    let unavailable = load_unavailable_models(&st.active_uid);
+    // 可用性：目标账号运行时证据 + GPT_FALLBACK_MAP 预标记
+    let unavailable = load_unavailable_models(&target_uid);
     let mut list = Vec::new();
 
     let cb_id_set: std::collections::HashSet<String> = cb_models
@@ -1197,5 +1267,28 @@ mod reasoning_matrix_tests {
         assert_eq!(summary.packages[0].code, "CREDIT-1");
         assert_eq!(summary.packages[1].unit, "credits");
         assert_eq!(summary.packages[2].unit, "credit");
+    }
+
+    #[test]
+    fn models_urls_split_explicit_cn_and_intl_without_cross_region_noise() {
+        use super::super::shared::AccountRegion;
+        let cn_auth = serde_json::json!({"domain": "www.codebuddy.cn"});
+        let intl_auth = serde_json::json!({"realm": "global", "domain": "www.workbuddy.ai"});
+
+        assert_eq!(
+            models_urls_for_account(&cn_auth, Some(AccountRegion::Cn)),
+            ("https://copilot.tencent.com/v2/enterprises/personal/models".to_string(), None)
+        );
+        assert_eq!(
+            models_urls_for_account(&intl_auth, Some(AccountRegion::Intl)),
+            ("https://www.workbuddy.ai/v3/config".to_string(), None)
+        );
+        assert_eq!(
+            models_urls_for_account(&cn_auth, None),
+            (
+                "https://copilot.tencent.com/v2/enterprises/personal/models".to_string(),
+                Some("https://www.codebuddy.ai/v3/config".to_string()),
+            )
+        );
     }
 }

@@ -522,6 +522,7 @@
 }
 
 .seg-tab[aria-selected="true"],
+.seg-tab[aria-pressed="true"],
 .seg-tab.active {
   background: var(--bg-card);
   color: var(--text-primary);
@@ -850,6 +851,52 @@
   background: var(--accent-subtle);
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.probe-model-picker-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.probe-model-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 190px;
+  max-width: 260px;
+}
+
+.probe-model-menu {
+  min-width: 280px;
+  max-width: 360px;
+  max-height: 320px;
+  gap: 6px;
+}
+
+.probe-model-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.probe-model-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  max-height: 240px;
+}
+
+.probe-model-option {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
 }
 
 .agents-grid {
