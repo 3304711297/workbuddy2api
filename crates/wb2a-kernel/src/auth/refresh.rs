@@ -35,7 +35,7 @@ impl CredentialManager {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let dev_tok = if super::helpers::should_send_device_token(&auth, intl_enabled) {
-            self.turing.get_token().await
+            self.turing.get_token_for(super::helpers::sdk_variant_for(&auth)).await
         } else {
             None
         };

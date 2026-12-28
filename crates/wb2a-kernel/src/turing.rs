@@ -41,6 +41,22 @@ struct HelperOutput {
     token: Option<String>,
 }
 
+/// Target Turing SDK channel variant matching the account domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdkVariant {
+    Domestic,
+    Overseas,
+}
+
+impl SdkVariant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Domestic => "domestic",
+            Self::Overseas => "overseas",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct VariantMeta {
     variant: Option<String>,
@@ -216,7 +232,7 @@ fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, can
 }
 
 fn append_install_base_variants(out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, base: &Path) {
-    for app_dir in ["WorkBuddy", "workbuddy"] {
+    for app_dir in ["WorkBuddy", "workbuddy", "WorkBuddyAI", "workbuddyai"] {
         let app_root = base.join(app_dir);
         append_app_root_candidates(out, seen, &app_root);
     }
@@ -308,8 +324,9 @@ pub fn collect_candidate_dirs() -> Vec<PathBuf> {
     collect_candidate_dirs_with(&SdkSearchEnv::from_process())
 }
 
-/// Two-round SDK selection against provided search environment.
-pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
+/// Two-round SDK selection against provided search environment for the requested channel variant.
+/// For `SdkVariant::Overseas`, Round 1 accepts only `variant == "overseas"` and never falls back to domestic.
+pub fn find_sdk_dir_for_variant_with(env: &SdkSearchEnv, variant: SdkVariant) -> Option<PathBuf> {
     let (explicit_root, _) = explicit_sdk_base_and_candidates(env);
     let explicit_key = explicit_root
         .as_ref()
@@ -330,17 +347,20 @@ pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
         if !looks_like_sdk(cand, true) {
             continue;
         }
-        match read_sdk_variant(cand).as_deref() {
-            Some("domestic") => return Some(cand.clone()),
-            Some("overseas") => continue,
-            _ => {
+        let sdk_var = read_sdk_variant(cand);
+        match (variant, sdk_var.as_deref()) {
+            (SdkVariant::Overseas, Some("overseas")) => return Some(cand.clone()),
+            (SdkVariant::Overseas, _) => continue,
+            (SdkVariant::Domestic, Some("domestic")) => return Some(cand.clone()),
+            (SdkVariant::Domestic, Some("overseas")) => continue,
+            (SdkVariant::Domestic, _) => {
                 if fallback_unspecified.is_none() {
                     fallback_unspecified = Some(cand.clone());
                 }
             }
         }
     }
-    if fallback_unspecified.is_some() {
+    if variant == SdkVariant::Domestic && fallback_unspecified.is_some() {
         return fallback_unspecified;
     }
 
@@ -358,6 +378,16 @@ pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
     None
 }
 
+/// Two-round SDK selection against provided search environment (domestic default).
+pub fn find_sdk_dir_with(env: &SdkSearchEnv) -> Option<PathBuf> {
+    find_sdk_dir_for_variant_with(env, SdkVariant::Domestic)
+}
+
+/// Two-round SDK selection for a specific channel variant.
+pub fn find_sdk_dir_for_variant(variant: SdkVariant) -> Option<PathBuf> {
+    find_sdk_dir_for_variant_with(&SdkSearchEnv::from_process(), variant)
+}
+
 /// Two-round SDK selection: Round 1 scans non-explicit candidates with `strict = true`;
 /// Round 2 falls back to explicit `WORKBUDDY_TURING_SDK_DIR` with `strict = false`.
 pub fn find_sdk_dir() -> Option<PathBuf> {
@@ -370,18 +400,22 @@ pub enum NodeRuntime {
     ElectronAsNode(PathBuf),
 }
 
-/// Push Electron runtimes from `dir`, preferring `WorkBuddy-app.exe` and only
-/// accepting `WorkBuddy.exe` when sibling `resources/` exists (avoids outer Squirrel stubs).
+/// Push Electron runtimes from `dir`, preferring `WorkBuddy*-app.exe` and only
+/// accepting `WorkBuddy*.exe` when sibling `resources/` exists (avoids outer Squirrel stubs).
 fn append_electron_runtimes_in_dir(dir: &Path, push: &mut impl FnMut(NodeRuntime)) {
     let has_resources = dir.join("resources").is_dir();
-    let app_exe = dir.join("WorkBuddy-app.exe");
-    if app_exe.is_file() {
-        push(NodeRuntime::ElectronAsNode(app_exe));
+    for name in ["WorkBuddyAI-app.exe", "WorkBuddy-app.exe"] {
+        let app_exe = dir.join(name);
+        if app_exe.is_file() {
+            push(NodeRuntime::ElectronAsNode(app_exe));
+        }
     }
     if has_resources {
-        let wb_exe = dir.join("WorkBuddy.exe");
-        if wb_exe.is_file() {
-            push(NodeRuntime::ElectronAsNode(wb_exe));
+        for name in ["WorkBuddyAI.exe", "WorkBuddy.exe"] {
+            let wb_exe = dir.join(name);
+            if wb_exe.is_file() {
+                push(NodeRuntime::ElectronAsNode(wb_exe));
+            }
         }
     }
 }
@@ -396,7 +430,7 @@ fn append_electron_runtimes_under_app_root(app_root: &Path, push: &mut impl FnMu
     }
 }
 
-/// Resolve Node runtime cleanly: PATH `node` -> managed `.workbuddy/binaries/node` -> `WorkBuddy-app.exe` / `WorkBuddy.exe` (`ELECTRON_RUN_AS_NODE=1`).
+/// Resolve Node runtime cleanly: PATH `node` -> managed `.workbuddy/binaries/node` -> `WorkBuddy*-app.exe` / `WorkBuddy*.exe` (`ELECTRON_RUN_AS_NODE=1`).
 pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
     let mut runtimes = Vec::new();
     let mut seen = HashSet::new();
@@ -431,11 +465,6 @@ pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
                 push(NodeRuntime::Standard(cand));
             }
         }
-        append_electron_runtimes_under_app_root(&Path::new(&local).join("WorkBuddy"), &mut push);
-        append_electron_runtimes_under_app_root(
-            &Path::new(&local).join("Programs").join("WorkBuddy"),
-            &mut push,
-        );
     }
 
     if let Some(sdk) = sdk_dir {
@@ -444,9 +473,21 @@ pub fn find_node_runtimes(sdk_dir: Option<&Path>) -> Vec<NodeRuntime> {
         }
     }
 
+    if let Some(local) = env_nonempty("LOCALAPPDATA") {
+        for app_dir in ["WorkBuddy", "WorkBuddyAI"] {
+            append_electron_runtimes_under_app_root(&Path::new(&local).join(app_dir), &mut push);
+            append_electron_runtimes_under_app_root(
+                &Path::new(&local).join("Programs").join(app_dir),
+                &mut push,
+            );
+        }
+    }
+
     for key in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = env_nonempty(key) {
-            append_electron_runtimes_under_app_root(&Path::new(&base).join("WorkBuddy"), &mut push);
+            for app_dir in ["WorkBuddy", "WorkBuddyAI"] {
+                append_electron_runtimes_under_app_root(&Path::new(&base).join(app_dir), &mut push);
+            }
         }
     }
     runtimes
@@ -489,7 +530,11 @@ pub fn is_valid_device_token(tok: &str) -> bool {
         && tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-async fn run_subprocess_helper(helper: &Path, sdk_dir: Option<&Path>) -> Option<String> {
+async fn run_subprocess_helper(
+    helper: &Path,
+    sdk_dir: Option<&Path>,
+    variant: SdkVariant,
+) -> Option<String> {
     let runtimes = find_node_runtimes(sdk_dir);
     for rt in runtimes {
         let mut cmd = match &rt {
@@ -505,11 +550,15 @@ async fn run_subprocess_helper(helper: &Path, sdk_dir: Option<&Path>) -> Option<
             }
         };
         cmd.arg(helper)
+            .env("WORKBUDDY_TURING_VARIANT", variant.as_str())
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(sdk) = sdk_dir {
+            cmd.env("WORKBUDDY_TURING_SDK_DIR", sdk);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -542,7 +591,7 @@ async fn run_subprocess_helper(helper: &Path, sdk_dir: Option<&Path>) -> Option<
 }
 
 type FetchFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-type FetchFn = Box<dyn Fn() -> FetchFuture + Send + Sync>;
+type VariantFetchFn = Box<dyn Fn(SdkVariant) -> FetchFuture + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct CacheState {
@@ -552,9 +601,11 @@ struct CacheState {
 }
 
 pub struct TuringTokenProvider {
-    cache: Mutex<CacheState>,
-    flight: tokio::sync::Mutex<()>,
-    fetcher: FetchFn,
+    domestic_cache: Mutex<CacheState>,
+    overseas_cache: Mutex<CacheState>,
+    domestic_flight: tokio::sync::Mutex<()>,
+    overseas_flight: tokio::sync::Mutex<()>,
+    fetcher: VariantFetchFn,
 }
 
 impl Default for TuringTokenProvider {
@@ -571,11 +622,11 @@ impl std::fmt::Debug for TuringTokenProvider {
 
 impl TuringTokenProvider {
     pub fn new() -> Self {
-        Self::with_fetcher(|| {
+        Self::with_variant_fetcher(|variant| {
             Box::pin(async move {
                 let helper = resolve_helper_script()?;
-                let sdk_dir = find_sdk_dir()?;
-                run_subprocess_helper(&helper, Some(&sdk_dir)).await
+                let sdk_dir = find_sdk_dir_for_variant(variant)?;
+                run_subprocess_helper(&helper, Some(&sdk_dir), variant).await
             })
         })
     }
@@ -584,18 +635,36 @@ impl TuringTokenProvider {
     where
         F: Fn() -> FetchFuture + Send + Sync + 'static,
     {
+        Self::with_variant_fetcher(move |_variant| fetcher())
+    }
+
+    pub fn with_variant_fetcher<F>(fetcher: F) -> Self
+    where
+        F: Fn(SdkVariant) -> FetchFuture + Send + Sync + 'static,
+    {
         Self {
-            cache: Mutex::new(CacheState::default()),
-            flight: tokio::sync::Mutex::new(()),
+            domestic_cache: Mutex::new(CacheState::default()),
+            overseas_cache: Mutex::new(CacheState::default()),
+            domestic_flight: tokio::sync::Mutex::new(()),
+            overseas_flight: tokio::sync::Mutex::new(()),
             fetcher: Box::new(fetcher),
         }
     }
 
-    /// Return cached device token or fetch via singleflight mutex, backing off 60s on failure.
+    /// Return cached domestic device token or fetch via singleflight mutex, backing off 60s on failure.
     pub async fn get_token(&self) -> Option<String> {
+        self.get_token_for(SdkVariant::Domestic).await
+    }
+
+    /// Return cached device token for the given SDK channel variant (isolated cache & singleflight).
+    pub async fn get_token_for(&self, variant: SdkVariant) -> Option<String> {
+        let (cache, flight) = match variant {
+            SdkVariant::Domestic => (&self.domestic_cache, &self.domestic_flight),
+            SdkVariant::Overseas => (&self.overseas_cache, &self.overseas_flight),
+        };
         let now = Instant::now();
         {
-            let st = self.cache.lock();
+            let st = cache.lock();
             if let (Some(tok), Some(at)) = (&st.token, st.token_at) {
                 if now.saturating_duration_since(at) < TURING_TTL {
                     return Some(tok.clone());
@@ -607,10 +676,10 @@ impl TuringTokenProvider {
             }
         }
 
-        let _flight = self.flight.lock().await;
+        let _flight = flight.lock().await;
         let now2 = Instant::now();
         {
-            let st = self.cache.lock();
+            let st = cache.lock();
             if let (Some(tok), Some(at)) = (&st.token, st.token_at) {
                 if now2.saturating_duration_since(at) < TURING_TTL {
                     return Some(tok.clone());
@@ -622,8 +691,8 @@ impl TuringTokenProvider {
             }
         }
 
-        let fetched = (self.fetcher)().await;
-        let mut st = self.cache.lock();
+        let fetched = (self.fetcher)(variant).await;
+        let mut st = cache.lock();
         let done_at = Instant::now();
         match fetched {
             Some(tok) if !tok.trim().is_empty() => {
@@ -848,6 +917,47 @@ mod tests {
             base_dirs: vec![sandbox.to_string_lossy().into_owned()],
         };
         assert_eq!(find_sdk_dir_with(&env), None);
+        assert_eq!(
+            find_sdk_dir_for_variant_with(&env, SdkVariant::Overseas).as_deref(),
+            Some(sdk.as_path())
+        );
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[tokio::test]
+    async fn turing_provider_isolates_domestic_and_overseas_caches() {
+        let dom_calls = Arc::new(AtomicUsize::new(0));
+        let ov_calls = Arc::new(AtomicUsize::new(0));
+        let d_ref = Arc::clone(&dom_calls);
+        let o_ref = Arc::clone(&ov_calls);
+        let provider = TuringTokenProvider::with_variant_fetcher(move |variant| {
+            let d = Arc::clone(&d_ref);
+            let o = Arc::clone(&o_ref);
+            Box::pin(async move {
+                match variant {
+                    SdkVariant::Domestic => {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        Some("v3:dom".to_owned())
+                    }
+                    SdkVariant::Overseas => {
+                        o.fetch_add(1, Ordering::SeqCst);
+                        Some("v3:ov".to_owned())
+                    }
+                }
+            })
+        });
+
+        assert_eq!(provider.get_token().await.as_deref(), Some("v3:dom"));
+        assert_eq!(
+            provider.get_token_for(SdkVariant::Overseas).await.as_deref(),
+            Some("v3:ov")
+        );
+        assert_eq!(provider.get_token().await.as_deref(), Some("v3:dom"));
+        assert_eq!(
+            provider.get_token_for(SdkVariant::Overseas).await.as_deref(),
+            Some("v3:ov")
+        );
+        assert_eq!(dom_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ov_calls.load(Ordering::SeqCst), 1);
     }
 }

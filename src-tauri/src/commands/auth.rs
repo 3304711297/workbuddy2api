@@ -397,8 +397,9 @@ async fn shared_turing_token_for_auth(auth: &serde_json::Value) -> Option<String
     if !wb2a_kernel::auth::should_send_device_token(auth, intl_enabled) {
         return None;
     }
+    let variant = wb2a_kernel::auth::sdk_variant_for(auth);
     let turing = SHARED_TURING.get_or_init(wb2a_kernel::turing::TuringTokenProvider::new);
-    turing.get_token().await
+    turing.get_token_for(variant).await
 }
 
 pub(crate) fn build_manual_refresh_headers(

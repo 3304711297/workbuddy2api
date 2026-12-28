@@ -136,6 +136,23 @@ async fn intl_headers_and_revoked_invalid_reason_persist_while_html_does_not() {
     assert_eq!(intl_hdrs.get("x-no-enterprise-id").unwrap(), "1");
     assert_eq!(intl_hdrs.get("origin").unwrap(), "https://www.workbuddy.ai");
     assert!(intl_hdrs.get("x-device-token").is_none());
+    let conv_id = intl_hdrs.get("x-conversation-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let req_id = intl_hdrs.get("x-conversation-request-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let msg_id = intl_hdrs.get("x-conversation-message-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(!conv_id.is_empty() && conv_id.contains('-'));
+    assert_eq!(req_id.len(), 32);
+    assert!(req_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(msg_id.len(), 32);
+    assert!(msg_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let intl_hdrs_2 = mgr
+        .build_headers_for(&serde_json::json!({"accessToken": "a", "domain": "www.workbuddy.ai"}), &serde_json::json!({"uid": "u1"}))
+        .await;
+    assert_ne!(
+        intl_hdrs.get("x-conversation-request-id"),
+        intl_hdrs_2.get("x-conversation-request-id")
+    );
+    assert!(intl_hdrs.get("baggage").is_none());
+    assert!(intl_hdrs.get("x-product").is_none());
 
     assert!(mgr.get_active_session().await.is_err());
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("accounts.json")).unwrap()).unwrap();
@@ -162,6 +179,8 @@ async fn device_token_intl_setting_gates_intl_without_blocking_cn() {
     assert!(should_send_device_token(&cn_auth, false));
     assert!(!should_send_device_token(&intl_auth, false));
     assert!(should_send_device_token(&intl_auth, true));
+    assert_eq!(sdk_variant_for(&cn_auth), crate::turing::SdkVariant::Domestic);
+    assert_eq!(sdk_variant_for(&intl_auth), crate::turing::SdkVariant::Overseas);
 
     // 默认（无 settings.json 或 device_token_intl=false）：CN 带头，Intl 不带头
     let cn_hdrs = mgr.build_headers_for(&cn_auth, &acct).await;

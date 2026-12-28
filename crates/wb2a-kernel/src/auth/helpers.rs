@@ -40,6 +40,15 @@ pub fn should_send_device_token(auth: &Value, device_token_intl: bool) -> bool {
     }
 }
 
+/// Select the matching Turing SDK variant for the account's domain (never mix domestic/overseas).
+pub fn sdk_variant_for(auth: &Value) -> crate::turing::SdkVariant {
+    if upstream_base_for(auth) == UPSTREAM_BASE_INTL {
+        crate::turing::SdkVariant::Overseas
+    } else {
+        crate::turing::SdkVariant::Domestic
+    }
+}
+
 /// Build the full upstream request header map for CN/Global accounts.
 pub fn build_upstream_headers(
     auth: &Value,
@@ -72,9 +81,16 @@ pub fn build_upstream_headers(
     insert(&mut map, "x-domain", domain);
     insert(&mut map, "user-agent", &ua);
     if intl {
+        let conv_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = uuid::Uuid::new_v4().simple().to_string();
+        let msg_id = uuid::Uuid::new_v4().simple().to_string();
         insert(&mut map, "x-no-enterprise-id", "1");
         insert(&mut map, "origin", UPSTREAM_BASE_INTL);
         insert(&mut map, "referer", &format!("{UPSTREAM_BASE_INTL}/"));
+        // workbuddy.ai channel verification requires this minimal 3-header pair (otherwise 400/11128).
+        insert(&mut map, "x-conversation-id", &conv_id);
+        insert(&mut map, "x-conversation-request-id", &turn_id);
+        insert(&mut map, "x-conversation-message-id", &msg_id);
     } else {
         insert(&mut map, "x-enterprise-id", ent);
         insert(&mut map, "x-tenant-id", ent);

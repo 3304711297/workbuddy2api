@@ -102,11 +102,16 @@ fn env_usize(suffix: &str, default: usize) -> usize {
 }
 
 fn resolve_auth_dirs() -> Vec<PathBuf> {
-    vec![local_appdata()
-        .join("CodeBuddyExtension")
-        .join("Data")
-        .join("Public")
-        .join("auth")]
+    let home = wb2a_types::user_home();
+    vec![
+        local_appdata()
+            .join("CodeBuddyExtension")
+            .join("Data")
+            .join("Public")
+            .join("auth"),
+        home.join(".workbuddy").join("auth"),
+        home.join(".workbuddy-ai").join("auth"),
+    ]
 }
 
 fn parse_log_level(raw: &str) -> LogLevel {
@@ -401,13 +406,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_auth_dirs_points_to_codebuddy_extension_auth() {
+    fn resolve_auth_dirs_includes_legacy_and_513_desktop_auth_dirs() {
         let dirs = resolve_auth_dirs();
-        assert_eq!(dirs.len(), 1);
-        let s = dirs[0].to_string_lossy().replace('\\', "/");
-        assert!(
-            s.ends_with("/CodeBuddyExtension/Data/Public/auth"),
-            "unexpected auth dir: {s}"
-        );
+        assert_eq!(dirs.len(), 3);
+        let norm: Vec<String> = dirs
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(norm[0].ends_with("/CodeBuddyExtension/Data/Public/auth"), "{}", norm[0]);
+        assert!(norm[1].ends_with("/.workbuddy/auth"), "{}", norm[1]);
+        assert!(norm[2].ends_with("/.workbuddy-ai/auth"), "{}", norm[2]);
     }
 }

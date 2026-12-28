@@ -150,11 +150,11 @@ function collectCandidateDirs() {
   for (const ev of ["LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE", "HOME"]) {
     const v = process.env[ev];
     if (v) {
-      bases.push(path.join(v, "WorkBuddy"));
-      bases.push(path.join(v, "workbuddy"));
-      if (ev === "LOCALAPPDATA") {
-        bases.push(path.join(v, "Programs", "WorkBuddy"));
-        bases.push(path.join(v, "Programs", "workbuddy"));
+      for (const appDir of ["WorkBuddy", "workbuddy", "WorkBuddyAI", "workbuddyai"]) {
+        bases.push(path.join(v, appDir));
+        if (ev === "LOCALAPPDATA") {
+          bases.push(path.join(v, "Programs", appDir));
+        }
       }
     }
   }
@@ -175,8 +175,9 @@ function collectCandidateDirs() {
     } else {
       root = d + "\\";
     }
-    bases.push(path.join(root, "workbuddy"));
-    bases.push(path.join(root, "WorkBuddy"));
+    for (const appDir of ["workbuddy", "WorkBuddy", "workbuddyai", "WorkBuddyAI"]) {
+      bases.push(path.join(root, appDir));
+    }
   }
 
   for (const base of bases) {
@@ -185,28 +186,38 @@ function collectCandidateDirs() {
   return out;
 }
 
-function findSdkDir() {
+function findSdkDir(preferredVariant) {
   const dirs = collectCandidateDirs();
+  const target = String(preferredVariant !== undefined ? preferredVariant : (process.env.WORKBUDDY_TURING_VARIANT || "domestic"))
+    .trim()
+    .toLowerCase();
+  const wantOverseas = target === "overseas";
   // 第一轮：跳过显式 env 路径，用严格特征扫描常规安装位置；
-  // 优先匹配 domestic 变体，其次无变体标记目录，跳过 overseas 变体防错配。
+  // domestic：优先匹配 domestic，其次无变体标记目录，跳过 overseas；
+  // overseas：仅匹配显式 overseas 变体，绝不回落至 domestic 防错配。
   const explicit = process.env.WORKBUDDY_TURING_SDK_DIR ? path.resolve(process.env.WORKBUDDY_TURING_SDK_DIR) : null;
   let fallbackUnspecified = null;
   for (const dir of dirs) {
     if (explicit && path.resolve(dir) === explicit) continue;
     if (!looksLikeSdk(dir, true)) continue;
     const variant = readSdkVariant(dir);
+    if (wantOverseas) {
+      if (variant === "overseas") return dir;
+      continue;
+    }
     if (variant === "domestic") return dir;
     if (variant === "overseas") continue;
     if (!fallbackUnspecified) fallbackUnspecified = dir;
   }
-  if (fallbackUnspecified) return fallbackUnspecified;
+  if (!wantOverseas && fallbackUnspecified) return fallbackUnspecified;
   // 第二轮：显式 env 路径走用户显式信任（宽松特征：index.cjs 存在即可）
   if (explicit && looksLikeSdk(explicit, false)) return explicit;
   return null;
 }
 
 if (require.main === module) {
-  const sdkDir = findSdkDir();
+  const requestedVariant = String(process.env.WORKBUDDY_TURING_VARIANT || "domestic").trim().toLowerCase();
+  const sdkDir = findSdkDir(requestedVariant);
   if (!sdkDir) {
     process.stderr.write(
       "TuringShield SDK 未找到。本脚本依赖本机已安装的 WorkBuddy 桌面端自带的 TuringShieldSDK 原生模块。\n" +
@@ -235,9 +246,15 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  const channelId = parseInt(process.env.WORKBUDDY_TURING_CHANNEL_ID || "109144", 10);
-  const productName = process.env.WORKBUDDY_TURING_PRODUCT_NAME || "WorkBuddy";
-  const productVersion = process.env.WORKBUDDY_TURING_VERSION || "2.0.0";
+  const effectiveVariant = readSdkVariant(sdkDir) || requestedVariant;
+  const isOverseas = effectiveVariant === "overseas";
+  const channelId = parseInt(
+    process.env.WORKBUDDY_TURING_CHANNEL_ID || (isOverseas ? "400111" : "109144"),
+    10
+  );
+  const productName = process.env.WORKBUDDY_TURING_PRODUCT_NAME || (isOverseas ? "WorkBuddy AI" : "WorkBuddy");
+  const productVersion = process.env.WORKBUDDY_TURING_VERSION || (isOverseas ? "5.13.4" : "2.0.0");
+  const tmfServerUrl = process.env.WORKBUDDY_TURING_TMF_SERVER_URL || (isOverseas ? "https://www.turingfraud.net" : "");
 
   function isSupported() {
     try {
@@ -255,7 +272,11 @@ if (require.main === module) {
       process.exit(1);
     }
     try {
-      turing.configure(channelId, productName, productVersion);
+      if (isOverseas && tmfServerUrl) {
+        turing.configure(channelId, productName, productVersion, false, tmfServerUrl);
+      } else {
+        turing.configure(channelId, productName, productVersion);
+      }
       const token = await turing.fetchDeviceToken({
         usingCachedMessage: true,
         includesOutdatedMessage: true,

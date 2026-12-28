@@ -242,6 +242,23 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
 
     withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined, WORKBUDDY_TURING_DRIVES: undefined }, () => {
       assert.strictEqual(findSdkDir(), null, '自动扫描不应选中 overseas 变体');
+      assert.strictEqual(findSdkDir('overseas'), sdk, '显式请求 overseas 变体时应精确选中 5.13.4');
+    });
+  });
+
+  await t.test('L. overseas 变体请求绝不回落至 domestic 变体（双通道隔离）', () => {
+    const fakeLocal = makeDir(sandbox, 'base-l');
+    const domesticSdk = path.join(fakeLocal, 'WorkBuddy', 'versions', '5.13.2', 'resources', 'app.asar.unpacked', 'native', 'turing-sdk');
+    fs.mkdirSync(path.join(domesticSdk, 'build', 'Release'), { recursive: true });
+    writeStrictSdk(domesticSdk);
+    fs.writeFileSync(
+      path.join(domesticSdk, 'build', 'Release', 'turing-sdk-variant.json'),
+      JSON.stringify({ variant: 'domestic' })
+    );
+
+    withEnv({ ...redirectBases(sandbox), LOCALAPPDATA: fakeLocal, WORKBUDDY_TURING_SDK_DIR: undefined, WORKBUDDY_TURING_DRIVES: undefined }, () => {
+      assert.strictEqual(findSdkDir('domestic'), domesticSdk);
+      assert.strictEqual(findSdkDir('overseas'), null, '仅装国内版时请求 overseas 必须返回 null，严禁误用国内 SDK');
     });
   });
 });

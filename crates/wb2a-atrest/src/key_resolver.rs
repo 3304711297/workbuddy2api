@@ -110,10 +110,53 @@ pub fn forget_key() {
     }
 }
 
-/// Return desktop executable candidate paths on Windows.
+fn list_sorted_version_dirs(parent: &Path, prefix_filter: Option<&str>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(Vec<u32>, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            if let Some(prefix) = prefix_filter {
+                if !name.to_ascii_lowercase().starts_with(prefix) {
+                    return None;
+                }
+            }
+            let mut nums = Vec::new();
+            let mut cur: Option<u32> = None;
+            for ch in name.chars() {
+                if let Some(d) = ch.to_digit(10) {
+                    cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+                } else if let Some(n) = cur.take() {
+                    nums.push(n);
+                }
+            }
+            if let Some(n) = cur {
+                nums.push(n);
+            }
+            if nums.is_empty() {
+                nums.push(0);
+            }
+            Some((nums, name, path))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// Return desktop executable candidate paths on Windows (versioned `*-app.exe` preferred).
 pub fn desktop_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
+    let app_names = ["WorkBuddy-app.exe", "WorkBuddyAI-app.exe"];
+    let root_names = ["WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy", "WorkBuddyAI"];
     let mut bases = Vec::new();
     for env_name in [
         "LOCALAPPDATA",
@@ -123,14 +166,27 @@ pub fn desktop_candidates() -> Vec<PathBuf> {
         "USERPROFILE",
     ] {
         if let Some(root) = wb2a_types::env_nonempty(env_name) {
-            for name in ["WorkBuddy", "workbuddy"] {
+            for name in ["WorkBuddy", "workbuddy", "WorkBuddyAI", "workbuddyai"] {
                 bases.push(Path::new(&root).join(name));
                 bases.push(Path::new(&root).join("Programs").join(name));
             }
         }
     }
     for base in bases {
-        for exe in names {
+        for ver_dir in list_sorted_version_dirs(&base.join("versions"), None) {
+            for exe in app_names {
+                out.push(ver_dir.join(exe));
+            }
+            if ver_dir.join("resources").is_dir() {
+                for exe in ["WorkBuddy.exe", "WorkBuddyAI.exe"] {
+                    out.push(ver_dir.join(exe));
+                }
+            }
+        }
+        for exe in app_names {
+            out.push(base.join(exe));
+        }
+        for exe in root_names {
             out.push(base.join(exe));
         }
     }
