@@ -13,7 +13,7 @@ Tauri v2 桌面应用 + **Safe Rust 独立反代边车 (`workbuddy2api-core`)**�
 |---|---|---|---|
 | 反代内核边车 | `crates/wb2a-{types,atrest,protocol,kernel,sidecar}/` + `turing_helper.cjs` | Safe Rust (`#![forbid(unsafe_code)]`) | Rust / Node |
 | 桌面前端 | `index.html`, `src/{App.svelte,main.ts}`, `src/{styles,lib,components,views}/` | 5 工作区架构 | Svelte 5 + TypeScript + Vite 8 |
-| Rust 宿主后端 | `src-tauri/src/`（`commands/` 7 文件） | ~2.7k 行 | Rust |
+| Rust 宿主后端 | `src-tauri/src/`（28 个 `.rs` 文件，`commands/` 含 7 个顶层文件及 `proxy/`、`update/` 子目录） | ~12.8k 行 | Rust |
 
 ## 2. 改完怎么验证（缺一不可）
 
@@ -41,19 +41,19 @@ npm test                                                         # Node 核心�
 脚本、不要试图「在不影响会话的情况下构建」——内核 `workbuddy2api-core.exe` 是 GUI 的子进程，
 任何绕过方案都会弄断正在进行的对话链路。
 
-若确需命令行（仅限明确要求时）：
+若确需命令行（仅限明确要求时；`tauri.conf.json` 的 `beforeBuildCommand` 已自动执行 `npm run build:sidecar && npm run build`）：
 
 ```bash
-npm run build:sidecar && npm run build && cd src-tauri && cargo tauri build --no-bundle
+npm run tauri build -- --no-bundle
 ```
 
-⚠️ **NSIS 打包与边车二进制安置契约（M5 已退役 Python 运行时）**：
+⚠️ **NSIS 打包与边车二进制安置契约**：
 `src-tauri/tauri.conf.json` 通过：
 - `bundle.externalBin = ["binaries/workbuddy2api-core"]` 打包原生 Rust 边车可执行文件；
 - `bundle.resources = {"../turing_helper.cjs": "turing_helper.cjs"}` 以 **map 形态**放置 Turing SDK 辅助脚本到资源根（防 `_up_/` 路径错位）。
 - `src-tauri/binaries/` 下真实编译产物由 `.gitignore` 排除、不入库，仅保留占位 `src-tauri/binaries/README.md`；发版或本地构建前先运行 `npm run build:sidecar`（Release）或 `node scripts/build-sidecar.mjs --dev`。
 - `.github/workflows/release.yml` 在 `npm run tauri build` **之前**自动执行 `npm run build:sidecar`（仅 Windows），`ci.yml` 保持「只检查、不打包」。
-- 边车二进制解析顺序（改动必读，`proxy.rs::sidecar_resolver_tests` 锁定）：
+- 边车二进制解析顺序（改动必读，`proxy/lifecycle_tests.rs::sidecar_resolver_tests` 锁定）：
   主程序同目录（NSIS `externalBin` 落点）→ Tauri `resource_dir`（直接或 `binaries/` 子目录）→ 祖先目录 `binaries/<triple>` / `src-tauri/binaries/<triple>` / `target/{release,debug}/<plain>` → 当前工作目录候选。
 - 契约：`tests/test_bundle_runtime_workflow_contract.test.js`。
 
@@ -134,25 +134,24 @@ Rust 侧**不得再设置任何 `creation_flags`**。契约锁定：
 
 **绝不跑裸 `cargo build --release`**：`custom-protocol` feature 只有 tauri CLI 会带上，
 plain cargo 会**静默产出无前端的空壳 exe**（且照常打印 "Built application at..."，不报错）。
-（历史背景：早先使用 reqwest/rustls 时空壳约 15.57MB，完整约 15.66MB；3929e62 优化为 Windows native-tls 后，
-二进制免去 ring/rustls 静态代码，整体体积缩减至约 13.6MB。正确产物尺寸随依赖与功能演进，脚本尺寸下限基准已校准为 10MB 防残损，决定性判据为前端资源内嵌命中，而非死记数字）。
+产物尺寸下限基准为 `10MB`（当前约 15.6MB），决定性判据为前端资源内嵌命中而非死记数字。
 
 **构建加速与增量优化（借鉴 Hermes 输入感知机制）**：
 Release 配置采用 `lto = "thin"` + `codegen-units = 16` + `incremental = true`，摆脱单核 Fat LTO 链接数分钟的泥潭，实现多核并行代码生成与增量对象缓存；
-更新脚本 `windows.ps1` 采用输入感知判断：若本次提交未改动前端源码（`src/`、`index.html`、`vite.config.ts`、`tsconfig.json`、`svelte.config.js` 等），自动复用既有 `dist/` 产物跳过 `npm run build`，使只改动反代内核/文档时的更新重编耗时大幅下降。
+更新脚本 `windows.ps1` 采用输入感知判断：若本次提交未改动前端源码（`src/`、`index.html`、`vite.config.js`、`tsconfig.json`、`svelte.config.js` 等），自动复用既有 `dist/` 产物跳过 `npm run build`，使只改动反代内核/文档时的更新重编耗时大幅下降。
 
 **验证产物真伪的方法**（构建日志说成功不算数）：
 
 ```python
 d = open("src-tauri/target/release/workbuddy2api.exe","rb").read()
-len(d)                                                        # 尺寸应大于下限基准（> 10MB，当前约 13.6MB）
+len(d)                                                        # 尺寸应大于下限基准（> 10MB，当前约 15.6MB）
 d.count(b"index-XXXXXX.js")                                   # 从 dist/assets 取实际文件名，命中=前端已内嵌
 d.count(b"hermes_proxy_base_url")                             # Rust 侧 ASCII 标记物
 ```
 
 ⚠️ 前端中文文案在 bundle 里被 **brotli 压缩**，在 exe 内搜不到不等于没进包——
 要验前端文案，请读 `dist/assets/*.js`。Rust 侧字符串（如字段名）不压缩，可直接搜。
-另：**不能用资源 hash 判新鲜度**——`vite.config.js` 把 git hash + 构建日期注入
+另：**不能用资源 hash 判新鲜度**——`vite.config.js` 把 git hash 注入
 fingerprint，每次构建都会漂移。
 
 判断跑的是不是新版本：
@@ -162,7 +161,7 @@ Get-CimInstance Win32_Process -Filter "Name='workbuddy2api.exe'" |
   Select-Object ProcessId, CreationDate   # CreationDate 晚于 exe mtime = 正在跑新版本
 ```
 
-**界面上的版本标识即当前产物的构建提交**（形如 `v0.2.1 7e7a9c1`，由 `build.rs` 烘焙进
+**界面上的版本标识即当前产物的构建提交**（形如 `v0.6.1 b4a952b`，由 `build.rs` 烘焙进
 二进制 + `vite.config.js` 注入前端）。**不要**用工作树 `git rev-parse HEAD` 判断「跑的是哪个
 版本」——源码留在检出目录、工作树会被 pull 推进，与运行中的产物无关（详见第 4 节更新检测）。
 
@@ -189,35 +188,25 @@ workbuddy2api.exe (GUI)
   └─ workbuddy2api-core.exe --desensitize --usage-log ...   ← 8787 监听
 ```
 
-判断链路是否活着：`curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8787/v1/models`
-返回 200 即正常。
+判断链路是否活着：`curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8787/health`
+返回 200 即正常（免鉴权；配了 `api_key` 时无认证请求 `/v1/models` 会回 401）。
 
 ## 4. 各文件的硬约束
 
 - **反代内核源码（`crates/wb2a-types` / `wb2a-atrest` / `wb2a-protocol` / `wb2a-kernel` / `wb2a-sidecar`）**：
-  原 `converter.py` 与配套 `.py` 内核模块已在 M5 退役；用脚本批量改写仓库文件时留意 `core.autocrlf=true`，
-  防止写回 `
-\n` 二次转义为 `
-
-\n`。
+  用脚本批量改写仓库文件时留意 `core.autocrlf=true`，防止写回换行符被二次转义成字面量空行。
 - **`/api/rate_limit` 的 `state` 三态**：`limited`=冷却中 / `expired`=曾限过已恢复 /
   `ok`=从未被限（无条目）。**改这个枚举时必须同步排查消费端**——Hermes 的 token-stats
   插件（`plugin_api.py` + `desktop-plugins/token-stats/plugin.js`）直接读它，漏改会显示
   「未知」。这是 a404e80 踩过的坑。
-- **`RateLimitStore`（`crates/wb2a-kernel/src/rotator.rs`）状态条目只增不减**，`resetAt`/`message` 字段必须保留，
+- **`RateLimitStore`（`crates/wb2a-kernel/src/rotator/`）状态条目只增不减**，`resetAt`/`message` 字段必须保留，
   前端 `src/views/AccountsView.svelte` 靠它渲染「冷却已于 X 结束」，删了会残缺成「冷却已于 结束」。
 - **出站脱敏（`crates/wb2a-protocol/src/desensitize.rs`）**：改脱敏词表会直接影响风控命中率。已知触发点包括
   `x-anthropic-billing-header:`、`"You are Claude Code, Anthropic's official CLI"`、
   `"Main branch (you will usually use this for PRs):"`。改动后需实测模型可调用性，
   不能只看单测。
-  当前词表 49 条（常量 `SENSITIVE_TERMS`），分三类：① 安全术语（DoS/exploit/…，
-  来自真实被拦的客户端 system 模板）；② 已实证的客户端 system prompt 指纹；
-  ③ 竞争品牌词（Claude/Anthropic/OpenAI/Gemini 等，借鉴 DistPub/workbuddy2api）。
-  **「精细化」属可选演进、非当前缺陷**：现词表按「整串/词边界匹配 + 零宽空格打断」
-  工作，且 `\b` 边界与 `rewrite_known_fingerprints()` 精确改写两层顺序不可颠倒
-  （精确改写优先，零宽兜底）。若要继续精细化，方向是「按上下文分级」而非「加词」——
-  例如区分「用户真的在讨论安全话题」（不该动）与「客户端模板里的合规声明」（该动），
-  但那需要语义判断，收益与风险都需重新评估；**在拿到新的真实 11128 样本之前不要动**。
+  当前词表 `SENSITIVE_TERMS` 共 49 条，分三类：安全术语、客户端 system prompt 指纹、竞争品牌词；
+  `rewrite_known_fingerprints()` 精确改写必须先于零宽空格兜底执行。**在拿到新的真实 11128 样本之前不要动**。
   作用角色由调用方传入（生产三端点经 `upstream_prep.rs` 显式传 `&["system", "assistant"]`
   以对齐上游拦截面——后端实测只拦 system/assistant，不拦 user/tool）。
 - **思考档位矩阵（`billing.rs` 的 `EFFORT_CATALOG`）**：上游 `/v2/enterprises/personal/models`
@@ -311,7 +300,7 @@ workbuddy2api.exe (GUI)
   （剥离 `#` 与 `<# #>` 注释后）断言其中不含 8787 字面量。
 
   ⚠️ **探活必须打 `/health`（免鉴权），绝不能打 `/v1/models`**：`/v1/models` 走
-  `_check_auth`，配了密钥后任何无认证请求一律 401 → 探活恒失败 → 90s 后误判
+  `check_auth`，配了密钥后任何无认证请求一律 401 → 探活恒失败 → 90s 后误判
   `startup-unhealthy` → **把正常的新版回滚掉**（与端口写死同类，属鉴权维度）。
   二次伤害：`Wait-PortReleased` 也复用该 URL，401 会让它在 0.1s 内误判「端口已释放」，
   使「旧内核残留」的时序判据同时失效。`/health` 在内核里明确免鉴权且只返回
@@ -349,7 +338,7 @@ workbuddy2api.exe (GUI)
   必须**一律 Fail-Closed 返回 Err 中止清理，严禁 kill**。
   另 `find_listener_pid` 依靠 `Get-NetTCPConnection ... -ErrorAction SilentlyContinue`，查询异常时
   安全退化为 `None`（无监听者）直接返回放弃清理，同样天然满足 Fail-Safe（放弃清理优于误杀）。
-  契约单测：`proxy.rs::orphan_climb_tests`。
+  契约单测：`proxy/orphan_tests.rs::orphan_climb_tests`。
   端口超时未释放时**必须中止更新**（`Throw-Failure 'port-not-released'`，外部评审 P1 采纳，
   推翻早先的 WARN 宽容策略）：端口被占时 `workbuddy2api-core` `TcpListener::bind` 失败并
   `std::process::exit(1)`——新版内核**必然起不来**，
@@ -397,7 +386,7 @@ workbuddy2api.exe (GUI)
   **④ 契约**：前端字段名走 **snake_case**（`update_available` / `current_sha` / `target_sha` /
   `behind` / `dirty` / `commits` / `failure_kind` / `latest_version` / `release_url`），写驼峰会静默 `undefined`；
   远端 commit 标题**必须**用 `textContent` 渲染（不可信输入，防注入）；
-  阶段名在「脚本 / 前端 UPDATE_PHASES / index.html 步骤条」三处必须一致，
+  阶段名在「脚本 / 前端 UPDATE_PHASES / UpdateModal.svelte 步骤条」三处必须一致，
   失败分类在「脚本 kind / Rust 字段 / 前端 FAILURE_HINTS」三处必须一致
   （`tests/test_app_update_contract.test.js` 会逐项对拍，漏一处即红）。
 
@@ -536,14 +525,14 @@ workbuddy2api.exe (GUI)
 - **DeepSeek 思维链注入与历史一致性回填 (`crates/wb2a-protocol/src/thinking.rs`)**：
   `inject_thinking` 与 `backfill_reasoning_content` 对 `deepseek*` 模型自动注入 `thinking: {"type": "enabled"}` 与 effort 档位（默认 high）；多轮对话检测到任一 assistant 含有 reasoning 时，自动为缺少该字段的 assistant 补齐 `reasoning_content: ""`，根除上游 `11133 model_param_invalid` 错误。
 - **按积分到期日分层选号（先烧快过期额度，原借鉴 `momo0410/workbuddy-switch-gateway`，原仓已 404，现延续 `moshouhot/workbuddy-switch-gateway`，见 `THIRD_PARTY_NOTICES.md`）**：
-  `AccountRotator::get_candidate_uids_tiered()`（`crates/wb2a-kernel/src/rotator.rs`）从各账号 session/credit 提取有效到期日（兼容秒/毫秒、带 `Z`/显式偏移的 RFC3339 与无偏移本地时间串），按日粒度（YYYY-MM-DD）分层分组。最早到期日的账号集合拥有最高调度优先级，同档内平均轮换，未标记到期日账号作为保底垫底。确保快过期额度被确定性优先消耗，杜绝资产过期浪费。
+  `AccountRotator::get_candidate_uids_tiered()`（`crates/wb2a-kernel/src/rotator/selector.rs`）从各账号 session/credit 提取有效到期日（兼容秒/毫秒、带 `Z`/显式偏移的 RFC3339 与无偏移本地时间串），按日粒度（YYYY-MM-DD）分层分组。最早到期日的账号集合拥有最高调度优先级，同档内平均轮换，未标记到期日账号作为保底垫底。确保快过期额度被确定性优先消耗，杜绝资产过期浪费。
 - **并发削峰平滑器 (`crates/wb2a-kernel/src/pacer.rs::RequestPacer`)**：
   基于 `tokio::sync::Semaphore` 与单调时钟 `Instant` 调度槽，支持环境变量 `WORKBUDDY2API_MAX_CONCURRENCY`（默认 5，兼容旧名 `CODEBUDDY2OPENAI_MAX_CONCURRENCY`）与 `WORKBUDDY2API_MIN_INTERVAL_MS`（默认 50ms，兼容旧名）削平并发脉冲。通过 `PacerPermit` 的 `Drop` 实现自动持槽与归还，杜绝断连泄漏信号量。环境变量统一经 `wb2a_types::fs_util::env_compat_sidecar()` 读取：新名优先，旧名兜底，避免升级后行为静默变化。
-- **后台主动令牌续期 (`crates/wb2a-kernel/src/auth.rs::BackgroundTokenRefresher`)**：
-  由 `wb2a-sidecar` 在启动后拉起、退出前显式 `stop().await`，定期巡检活跃账号凭据并异步续期（配合 per-UID `Mutex` 单飞防护），避免用户请求遭遇被动刷新时延。
+- **后台主动令牌续期 (`crates/wb2a-kernel/src/auth/refresh.rs::BackgroundTokenRefresher`)**：
+  由 `wb2a-sidecar` 在启动后自动拉起（每 120s 巡检，提前 300s 续期）、退出前显式 `stop().await`，配合 per-UID `Mutex` 单飞防护异步续期；同循环内的 `sessions/heartbeat` 低频会话保活为 opt-in 开关（`settings.json.session_heartbeat`，默认关闭，即时生效，失败仅退避 300s 且绝不写 `invalidReason`）。
 - **413 请求体大小保护与官方 User-Agent 仿真（2026-09 横向对比采纳）**：
   - **413 防护**：`MAX_BODY_MB`（环境变量 `WORKBUDDY2API_MAX_BODY_MB`，默认 16MB），由 `middleware::request_body_limit_middleware`（`crates/wb2a-kernel/src/middleware.rs`）按体上限熔断，超限直接返回 413（按 OpenAI / Anthropic 端点形状输出），不转发上游、不触发切号、不罚账号。
-  - **出站 User-Agent**：出站请求（计费、对话、模型）统一仿真官方客户端（国服 `CLI/2.63.2 CodeBuddy/2.63.2` / 国际版 `WorkBuddy/5.5.2...`），规避非标 UA 导致的 10085 违规拦截，并使官网使用端归因正常。亦支持 `WORKBUDDY2API_USER_AGENT`（兼容旧名 `CODEBUDDY2OPENAI_USER_AGENT`）自定义。
+  - **出站 User-Agent**：出站请求（计费、对话、模型）统一仿真官方客户端（国服 `CLI/2.185.0 CodeBuddy/2.185.0` / 国际版 `WorkBuddy/5.13.4 WorkBuddy AI/5.13.4 CLI/2.185.0`），规避非标 UA 导致的 10085 违规拦截，并使官网使用端归因正常。亦支持 `WORKBUDDY2API_USER_AGENT`（兼容旧名 `CODEBUDDY2OPENAI_USER_AGENT`）自定义。
   - **多模态远程图片转 Data-URI (`crates/wb2a-kernel/src/media.rs`)**：腾讯后端对 `image_url` 仅接受 `data:image/...;base64,...`，直接传 http 链接报错 400。网关 `inline_remote_images` 自动异步下载远程图片并内联为 base64 data URI（原借鉴 `neipor/codebuddy-cli2api`，原仓已 404，见 `THIRD_PARTY_NOTICES.md` §7.2）。**安全边界（P0，改动此逻辑必读）**：下载前经 `url_is_safe_for_fetch` / `resolve_public_connect_ip` 做 SSRF 校验——仅允许 http(s)，拒绝回环/私网/链路本地/云元数据地址与 CGNAT 共享地址段，域名解析后逐个 IP 校验；**重定向逐跳重新校验**（`Policy::none()` 手动跟踪，防「公网跳内网」）；**连接绑定已校验公网 IP**（`reqwest::dns::Resolve` 自定义解析器，保留原始域名 SNI 与 Host 头，根除 DNS rebinding 窗口）；单图默认 8MB 上限（`WORKBUDDY2API_MAX_IMAGE_MB`，设 0 则禁用远程下载），按 `Content-Length` 预判 + 流式累计双保险；响应必须为 `image/*`，否则拒绝内联；内置 BMP→PNG 转码（限 40MP 上限防膨胀）。
   - **11140 三形态分流（2026-11-07 扩展，改动必读；原借鉴 `icebears111/workbuddy2api`，连坐保护借鉴 `misakano7545/workbuddy2api-panel`）**：上游同一个错误码 `11140` 承载三种语义，由 `classifier::classify_11140` 按 **code + 文案双条件**分流，不能只看 code（旧实现只看 code，会把模型限流误判成内容审核）：
     - `content`（`request illegal` / 「内容未通过安全审核」/ 无文案）：用户 Prompt 命中上游安全策略，与账号配额和网络可用性无关。**严禁切号重试、严禁记入账号冷却池**，按 HTTP 400 返回。
@@ -619,7 +608,7 @@ workbuddy2api.exe (GUI)
 
 ## 6. 提交与 CI
 
-- 提交信息用中文 + conventional 前缀（`feat:` / `fix:` / `docs:` / `chore:`）。
+- 提交信息用中文结构化前缀（`修复:` / `新增:` / `完善:` / `发布:` / `重构:` / `文档:`）。
 - push 后**必须盯 CI 到绿**：`gh run list -R 3304711297/workbuddy2api --limit 3`。
   CI（Windows）覆盖 Build frontend / Typecheck (`svelte-check`) / 预编译 dev 边车 / `check-premarked-sync.mjs` / `npm test` / `cargo clippy` / `cargo test`。
 - 推送若报 `Recv failure`，改走 Karing 代理（`127.0.0.1:3067`）；两种都试。
@@ -627,7 +616,7 @@ workbuddy2api.exe (GUI)
   要 5~15 分钟 runner 时间，不该挂在每次 push 上）。`.github/workflows/release.yml` 单独负责发版：
   推 `v*` tag 或手动 `workflow_dispatch` 时跑 `npm run tauri build`，把 NSIS 安装包与 `SHA256SUMS.txt`
   发到 GitHub Release。
-  - 发版前必须把 `src-tauri/tauri.conf.json` 的 `version` 改成与 tag 相同（`v0.2.1` ↔ `0.2.1`），
+  - 发版前必须把 `src-tauri/tauri.conf.json` 的 `version` 改成与 tag 相同（`v0.6.1` ↔ `0.6.1`），
     否则工作流 fail-closed 直接拒绝，不会发出版本号说谎的安装包。
   - **边界**：GitHub Release 是**安装包分发渠道**（给没有 Rust/Node 工具链的用户）。
     源码检出仍走 commit SHA 比对 + 就地重建；无 `.git` 的安装包只查 latest Release
@@ -644,10 +633,10 @@ workbuddy2api.exe (GUI)
     Windows runner 的 cp1252 控制台打印中文会假失败。契约：
     `tests/test_verify_build_artifact.test.js` 与 `tests/test_release_workflow_contract.test.js`。
 
-## 7. 已知待办（未实现，别重复造）
+## 7. 核心能力与接口契约
 
-- **多账号调度（已交付，2026-09-11）**：
-  `AccountRotator`（`crates/wb2a-kernel/src/rotator.rs`）支持三模式 `off`（默认）/ `failover`（429/6004 自动切号重试）/
+- **多账号调度**：
+  `AccountRotator`（`crates/wb2a-kernel/src/rotator/`）支持三模式 `off`（默认）/ `failover`（429/6004 自动切号重试）/
   `roundrobin`（按请求数轮询）；账号级冷却存储在 `RateLimitStore`（按 `(uid, model)` 索引）；
   切号原子写 `active_uid`，外部凭 `(mtime, size)` 签名缓存感知无需重启；CLI 参数 `--rotate-mode` / `--rotate-count`
   （仅作 settings.json 不可读时的启动兜底默认值）。
@@ -656,7 +645,7 @@ workbuddy2api.exe (GUI)
   `/api/rate_limit` 的 `rotation.config_source` 字段可观测（`hot`=已热加载 / `default`=回退兜底）。
   GUI 策略卡在「账号与资产」页，配置存 `settings.json`，`proxy_start` 始终透传参数（兜底用途）。
   ⚠️ 改这块先读第 4 节「AppConfig 整对象覆盖写盘」两条铁律。
-- **今日用量与夜间限免窗口（A2/A3/B1/C1/C2 已完成，2026-09-11 交付）**：
+- **今日用量与夜间限免窗口**：
   已在 Rust 边车内核 / 宿主聚合、`src/views/AccountsView.svelte`、`token-stats` 插件落地：自然日（UTC+8）今日用量（`reqsToday`/`tokensToday`/`err429_today`）优先展示，兼容 5h/24h；动态感知 `23:00–08:00` 免费时段并打上「🌙 夜间限免中」徽章。
 - **用量明细契约（usage_events，对标 EasyCLIProxyAPI v0.2.90）**：
   `UsageRecord` 必须完整解析 `wb2a-kernel::storage::record_usage` 写入的 JSONL 字段（`model`/`error`/`retry_count`/`retry_reason`/`requested_model`/`actual_model`/`fallback_reason`）——少解析字段会让前端明细缺列而不报错。
@@ -695,12 +684,12 @@ workbuddy2api.exe (GUI)
   ③ 两者皆无 → 不鉴权（回环默认）。
   刻意**不**做「GUI 空密钥时清除环境变量」：那会破坏上述高级配置用法，且
   ① 已保证无覆盖风险。契约锁定：`tests/test_secret_precedence.test.js`。
-  **GUI 侧转发命令的密钥解析必须复刻以上三档**（`proxy.rs::resolve_api_key`）：
+  **GUI 侧转发命令的密钥解析必须复刻以上三档**（`proxy/checkin.rs::resolve_api_key`）：
   `proxy_rate_limit` / `proxy_checkin_claim` / `proxy_checkin_status` /
   `proxy_test_chat` 向本机内核转发时，密钥需按「GUI 配置 > 环境变量 > 无」解析。
   只读 GUI 配置会在 ② 路径（GUI 留空 + 父进程有环境变量）下 401 —— 而这正是
   「GUI 里看不到密钥、内核却要求鉴权」的困惑场景。Rust 单测：
-  `proxy.rs::api_key_resolution_matches_documented_precedence`。
+  `proxy/checkin.rs::tests::api_key_resolution_matches_documented_precedence`。
   ⚠️ **环境变量旧名以边车内核 `env_compat_sidecar` 为准：`CODEBUDDY2OPENAI_KEY`**
   （`crates/wb2a-types/src/fs_util.rs`）。`shared.rs::env_compat`（即 `env_compat_host`）用的是 Go 时代
   遗留的 `C2O_` 前缀，与内核**不一致**，故 `resolve_api_key` 刻意不经过它 —— 
@@ -712,7 +701,7 @@ workbuddy2api.exe (GUI)
   四个调用点统一写成 `if let Some(msg) = forward_failure_message(status) { return Err(msg) }`。
   **禁止**再把任意状态码无条件塞进失败枚举——调用方按 `Option` 判失败，200 落进枚举
   就会把成功当错误抛给前端（曾致签到完全不可用：toast「签到请求失败: 内核返回 HTTP 200」，
-  且四个转发命令全部受影响）。契约锁定：`proxy.rs::test_chat_probe_tests` 的
+  且四个转发命令全部受影响）。契约锁定：`proxy/checkin.rs::tests` 的
   `success_status_is_never_classified_as_failure`（200/201/202/204/299 既非失败也无失败文案）
   与 `failure_statuses_still_classified_and_actionable`（真失败仍被识别，401 文案含
   「密钥」「服务设置」）。变异验证：把 `is_failure_status` 改成恒 `true` → 两条测试立刻变红。
@@ -753,24 +742,19 @@ workbuddy2api.exe (GUI)
   **改动必读**：① 只比对解析出的 scheme + 主机名，**严禁**改成前缀字符串匹配（会放行 `localhost.evil.com` / `localhost@evil.com`）；
   ② 网关**不返回任何 CORS 头**——放行 ≠ 浏览器 JS 能读到响应；需要浏览器直连的 Web UI 属另一个功能，不要为此放宽本校验；
   ③ 局限：浏览器发起的「无 Origin」跨站 GET（如 `<img src>`）不在防线内，因此所有 GET 端点必须保持只读。契约锁定：`crates/wb2a-kernel/tests/http_routes.rs`。
-- **凭证轮换（P1，**已交付** 2026-09-11，见上方「多账号调度」条目）**：
-  多账号就位后按既定要点实施完毕（`AccountRotator` + GUI 策略卡）。
-  token 续期由 `CredentialManager`（`crates/wb2a-kernel/src/auth.rs`）处理（`expiresIn` 60 天 /
-  `refreshExpiresIn` 90 天）；激活的账号在 `refresh_session_tokens()` 中按 uid 定向续期。
-  设计约束（仍然有效）：**必须 opt-in 且默认关闭**，不做定时/自动的上游交互
-  （09-08 用户裁定）；参考 `IceeAn/codebuddy2api`（MIT，看门条目 `c2api-upstream-iceean`），
-  只借思路不搬文件，取代码须出自其当前树并署名（合规红线见第 5 节）。
+- **凭证续期与 OAuth 落盘校验**：
+  token 续期由 `CredentialManager`（`crates/wb2a-kernel/src/auth/refresh.rs`）处理，`BackgroundTokenRefresher`
+  在边车启动后每 120s 巡检（提前 300s 续期）并配合 per-UID `Mutex` 单飞防护；低频会话保活心跳
+  `sessions/heartbeat` 为 opt-in（`settings.json.session_heartbeat`，默认关闭）。
 
-  ⚠️ **OAuth 登录与手动刷新落盘前必须把相对 TTL 归一成绝对时间戳（#41）**：
+  ⚠️ **OAuth 登录与刷新必须严格校验成功并归一相对 TTL**：
   `auth/token` 与 refresh 响应给的是 `expiresIn` / `refreshExpiresIn`（相对秒数），
-  而 Rust 账号卡片与内核 `auth_is_expired()`（`crates/wb2a-kernel/src/auth.rs`）都只认
-  `expiresAt` / `refreshExpiresAt`；缺失会被当成 0，刚签发的新 token 立即显示「已过期」。
-  `auth_poll` 必须经 `auth_session_for_save()`、`accounts_refresh_token` 必须经
-  `merge_refreshed_auth()` 调用 `normalize_auth_expiry()`；刷新响应带新相对 TTL 时，
-  必须覆盖旧 token 的绝对过期时间（不能只 insert 缺失字段）。
-  账号列表统一走 `auth_token_expiry()`（保留 60s 宽限）。契约锁定：
-  `commands::auth::tests::auth_poll_persists_absolute_expiry_for_relative_token_ttl`、
-  `refresh_uses_new_relative_ttl_instead_of_stale_absolute_expiry` 与接线断言。
+  而 Rust 账号卡片与内核 `auth_is_expired()`（`crates/wb2a-kernel/src/auth/helpers.rs`）都只认
+  `expiresAt` / `refreshExpiresAt`。`auth_poll` 必须校验 `/v2/plugin/account`（HTTP 2xx / `code==0` / 非空 `uid`）并在落盘后重读确认才返回 `persisted: true`（失败暂存待 `auth_retry_persist`）；
+  前后台刷新统一复用 `validate_refresh_response(status, body)`（HTTP 2xx、`code==0`、`data` 为对象且含非空 `accessToken`/`token`），`merge_refreshed_auth()` 拒收无效载荷且不得误清 `invalidReason`。
+  `auth_poll` 经 `auth_session_for_save()`、`accounts_refresh_token` 经 `merge_refreshed_auth()` 调用 `normalize_auth_expiry()`（带新相对 TTL 时必须覆盖旧绝对过期时间）。
+  调度路径与 401 恢复统一走 `get_headers_for_uid_strict()`，目标 UID 缺失/删除/解密失败时严格 fail-closed，绝不回退 `active_uid`。
+  账号列表统一走 `auth_token_expiry()`（保留 60s 宽限）。
 
   ⚠️ **refresh 失败文案必须带「死法标签」（2026-12-04 吸收 misakano7545 `369526f1`）**：上游对「真被吊销」（`invalid_grant: refresh token revoked`，平台批量清 session，重登即恢复）与「网关层直接回 HTML 页」（边缘拦截，RT 可能还活着）共用同一个 12153 信封，运维动作相反。两处刷新路径统一经 `auth::refresh_failure_detail(status, data)`：网络异常 → 「网络失败」；非 JSON 响应 → 「非 JSON 响应 / kind=gateway_html」+ HTTP 状态；JSON 失败 → `code=` + `kind=`（revoked / expired / invalid_grant / 12153 / unknown）+ 原文。**标签只进文案与日志，不进状态机、不改惩罚逻辑**。
 
@@ -782,8 +766,9 @@ workbuddy2api.exe (GUI)
   Tauri 宿主统一使用 `commands::shared::upstream_base_for(auth)`。
   国际版出站头用 `X-No-Enterprise-Id: 1` + 同域 `Origin/Referer`，首条非 system 时补中性兜底；
   CN 分支逐字保持原样。换号后必须按新 headers 重算主机（池内可同时有两区域账号）。
-  `realm` 目前全仓无写入方，实际靠 `domain` 回退；legacy `.info` 无 domain 时保守走国内站。
-  真实国际版 token 端到端未验证（无凭据），改动此逻辑须用真实账号复验。
+  国际版 OAuth 与桌面端导入经 `ensure_auth_domain()` 写入 `realm: "global"` 与 `domain: "www.workbuddy.ai"`；旧记录缺 `realm` 时按 `domain` 回退，legacy `.info` 无 `domain` 时保守走国内站。
+  2026-12-28 已用真实国际版账号（`www.workbuddy.ai`）实测通过 `/v2/plugin/account`、`/v2/plugin/auth/sessions/heartbeat`、`/v3/config`、直连 `/v2/chat/completions` 及本地网关三协议（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`）；真实 `/v2/plugin/auth/token/refresh` 刻意跳过以免轮换现有 refreshToken。
+  连通性探测（`proxy_test_chat`）要求指定区域响应携带匹配的 `X-WorkBuddy-Active-Account`（缺失或未知 UID 判「区域未验证」）且 SSE 流含协议完成标记（`[DONE]` / `message_stop` / `response.completed`）。
   契约锁定：`tests/test_premarked_and_wiring.test.js`、`wb2a_types::accounts::tests::upstream_base_follows_realm_then_domain_and_defaults_cn`、
   `commands::shared::tests::upstream_base_follows_realm_then_domain`。
 
@@ -808,16 +793,8 @@ workbuddy2api.exe (GUI)
   明文凭据（老版本 / accounts.json）原样保留，一次密钥都不取（`decrypt_session_secrets` 先探形态再取钥）。
   ⚠️ `.info` 回写仍是明文：客户端 `decodeString` 对字符串直接返回，
   容忍明文；且这与加密版客户端共存时会被它下次写入重新加密，故不在此另加封印逻辑。
-  契约锁定：`crates/wb2a-atrest/tests/python_cross_check.rs` 与 `wb2a-atrest::tests`。
-
-- **前端极客 UI 规范（对标 EasyCLIProxyAPI 设计语言，2026-09-17 重构）**：
-  采用双列控制中心（左侧服务核心控制面板 + 状态胶囊 `state-pill` 与呼吸发光灯 `dotPulse`；右侧三大协议端点卡片网格 `endpoint-card`，支持完整端点与端口动态联动）。
-  卡片采用现代极客立体微高光双层边框（`inset 0 1px 0 rgba(255,255,255,0.05)` + 渐变微光）；
-  设置页采用四分组现代功能卡（网络端点/安全鉴权/模型客户端/日志调试）；
-  用量统计页采用大号等宽指标卡（`tabular-nums`）与 Sticky 表头明细表；
-  日志控制台引入终端呼吸微光灯与毛玻璃模态弹窗（`backdrop-filter: blur(10px)`）；
-  引导面板采用等宽代码微凹槽与胶囊分段切换 Tab（`snippet-tab-pills` 就地切换 Bash/PS/JSON）。
-  所有视觉改动必须保持前端契约与 Vitest 组件测试全绿，严禁破坏既有 DOM 元素 ID 与键盘无障碍焦点规范。
+  内核 `AccountsCacheState` 维护 `decrypt_errors`：解密失败账号保留列表可读并写脱敏日志（不含明文 Token），`credential_readiness` 判 `2`，调度/覆盖/轮询/续期/心跳统一排除；全员解密失败直接报 `NoCredentials`。
+  契约锁定：`crates/wb2a-atrest/tests/python_cross_check.rs`、`wb2a-atrest::tests` 与 `wb2a-kernel::{auth,rotator}::tests`。
 
 - **签名缓存提交流程与测试数据隔离（2026-09-17 踩坑沉淀，改动必读）**：
   1. **签名提交原则（解析成功才提交新签名）**：
@@ -827,9 +804,9 @@ workbuddy2api.exe (GUI)
   2. **测试数据隔离铁律**：
      本地/单元测试绝对禁止读写 `%LOCALAPPDATA%/workbuddy2api/accounts.json` 等真实用户数据路径；
      必须通过临时目录隔离（Rust 临时目录隔离 / Node `os.tmpdir()`），严禁将 mock token 写进宿主真实配置导致客户端报 401。
-  3. **模型标签极简口径**：
-     控制台模型表标签列仅保留 Agent 来源端标识（`CodeBuddy` / `WorkBuddy` / `双端`），
-     上游业务修饰标签（主力/深度推理/高智商等）一律过滤剔除。
+  3. **模型标签与双端倍率口径**：
+     `filterModelTags`（`src/lib/domain/models.ts`）与 `billing.rs::parse_model_tags_and_badges` 仅剔除内部技术标签 `craft`，保留区域来源标签（`国内版` / `国际版` / `双端`）与上游动态 `badge:*` 标签。
+     双端模型同时保留 `credits_cn`/`credits_intl` 与 `tags_cn`/`tags_intl`；当双端倍率数值或夜间优惠不同时，`ModelsView` 经 `describeRegionalMultipliers` 并列展示「国内」「国际」两行并隔离各自夜间优惠标签。
 
 - **请求级控制头与全冷却 Half-Open 单飞探针（2026-09-19 借鉴 9router 吸收交付，改动必读）**：
   1. **请求级旁路控制头（`X-WorkBuddy-Account` / `X-WorkBuddy-Strategy`）**：
@@ -837,7 +814,7 @@ workbuddy2api.exe (GUI)
      - 契约修正 A：无效或冷却的 Account 覆盖不会清空同请求中合法的 Strategy 覆盖；
      - 重名 alias 视为输入歧义直接 Fail-Open；非法 Strategy 安全回退全局；
      - 契约修正 B：实际发往后端的请求在响应头回传 `X-WorkBuddy-Active-Account: <uid>`，未发生真实调用的错误请求不返回该头。
-  2. **全冷却 Half-Open 单飞探针与防惊群保护（`_PROBE_INFLIGHT`）**：
+  2. **全冷却 Half-Open 单飞探针与防惊群保护（`acquire_probe` / `is_probe_inflight`）**：
      - 契约修正 C：全池冷却时，`best_uid` 必须通过「当前有效账号池 ∩ 冷却字典」交集计算，绝不选择已删除/禁用的残留账号；
      - 契约修正 D：放行单飞探针时保持全局 active_uid 稳定（不提前切换防惊群），并发请求自动避让回退；
      - 探针由 `ProbeGuard`（`crates/wb2a-kernel/src/upstream_prep.rs`）托管生命周期，无论成功、失败、异常还是客户端断连丢弃流，`Drop` 自动调用 `release_probe` 释放锁；
@@ -850,5 +827,5 @@ workbuddy2api.exe (GUI)
 - **配置读取边界剥 BOM（2026-12-04 吸收 misakano7545 `ede60451`，改动必读）**：Windows 记事本「UTF-8 带 BOM」另存、PowerShell 5.1 `Set-Content -Encoding UTF8` / `Out-File` 手改过的 settings.json / accounts.json / model_settings.json / model_availability.json / legacy .info 以 `\ufeff` 开头，`serde_json::from_str` 会直接失败——而本仓所有读取点失败后都是**静默回退默认值**：settings.json 回退默认后用户随手一保存即整对象抹掉 port / api_key / 调度策略，accounts.json 回退空表 = 「没有账号」。规则：**边车与宿主 Rust 侧读用户可手改的 JSON 一律经 `wb2a_types::fs_util::read_text_strip_bom()`**（`shared::read_text_strip_bom` 委托于此，覆盖 `load_app_config` / `load_accounts_state` / `load_model_settings` / `load_unavailable_models` 以及内核 `StorageService` / `auth` / `billing`；`update.rs` 状态文件的同款兜底属历史遗留，不合并）。新增读取点必须照此办理；JSONL 日志（usage / snapshots）由本程序自己写，不需要。契约锁定：`wb2a-types::fs_util::tests::read_text_strip_bom_handles_bom_and_clean_files`、`wb2a-kernel::storage::tests::settings_and_model_settings_tolerate_bom_and_hot_reload_on_file_change` 与 `shared.rs::strips_leading_bom_and_leaves_bomless_text_untouched`。
 
 - **托盘最小化销毁重建 WebView 与首次启动一次性门控（`src-tauri/src/lib.rs` + `src/lib/stores/app.svelte.ts`）**：
-  桌面前端已重构为 **Svelte 5 (Runes) + TypeScript + Vite 8**（5 工作区：`overview` / `accounts` / `models` / `observability` / `settings`），单页仅挂载当前工作区视图。点击关闭按钮处于 `HideToTray` 语义时，Rust 后端**直接关闭并销毁 `"main"` `WebviewWindow`**（彻底释放 WebView2 内存），从托盘菜单「显示主窗口」或双击托盘图标时由 `show_or_recreate_main_window()` 按 `tauri.conf.json` 的主窗口配置重建并按当前 `settings.json.theme` 同步底色。为防止托盘重建窗口时重新触发开机自动拉起反代或重复静默检查更新，Rust 侧维护原子一次性门控 `InitialStartupGate`（`claim_initial_startup` 命令：仅首轮调用返回 `true`，之后恒返回 `false`），前端 `app.boot()` 严格依据该返回值决定是否执行 `auto_start_proxy` 与启动后 1500ms 静默检查更新；真正退出路径在 `RunEvent::ExitRequested` 中通过 `ExitIntent` 放行并调用 `stop_proxy_on_exit`。契约与单测：`src-tauri/src/lib.rs` 单元测试 + `tests/stores/app.test.ts`。
+  桌面前端采用 **Svelte 5 (Runes) + TypeScript + Vite 8**（5 工作区：`overview` / `accounts` / `models` / `observability` / `settings`），单页仅挂载当前工作区视图。点击关闭按钮处于 `HideToTray` 语义时，Rust 后端**直接关闭并销毁 `"main"` `WebviewWindow`**（彻底释放 WebView2 内存），从托盘菜单「显示主窗口」或双击托盘图标时由 `show_or_recreate_main_window()` 按 `tauri.conf.json` 的主窗口配置重建并按当前 `settings.json.theme` 同步底色。为防止托盘重建窗口时重新触发开机自动拉起反代或重复静默检查更新，Rust 侧维护原子一次性门控 `InitialStartupGate`（`claim_initial_startup` 命令：仅首轮调用返回 `true`，之后恒返回 `false`），前端 `app.boot()` 严格依据该返回值决定是否执行 `auto_start_proxy` 与启动后 1500ms 静默检查更新；真正退出路径在 `RunEvent::ExitRequested` 中通过 `ExitIntent` 放行并调用 `stop_proxy_on_exit`。契约与单测：`src-tauri/src/lib.rs` 单元测试 + `tests/stores/app.test.ts`。
 
