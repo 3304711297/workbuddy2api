@@ -45,7 +45,7 @@ describe('OAuthDrawer', () => {
     render(OAuthDrawer);
 
     await fireEvent.click(screen.getByRole('button', { name: '开始网页授权登录' }));
-    expect(mockInvoke).toHaveBeenCalledWith('auth_begin', { platform: 'console' });
+    expect(mockInvoke).toHaveBeenCalledWith('auth_begin', { platform: 'console', region: 'cn' });
 
     await fireEvent.click(screen.getByRole('button', { name: '取消授权' }));
     resolveBegin({ auth_url: 'https://example.com/auth', state: 'st-1' });
@@ -103,5 +103,53 @@ describe('OAuthDrawer', () => {
     // 关闭后不再继续轮询
     await vi.advanceTimersByTimeAsync(6000);
     expect(pollCalls).toBe(1);
+  });
+
+  test('切换至国际版 Global 会取消旧流程并使用 platform=workbuddy, region=intl', async () => {
+    let resolveCn!: (val: { auth_url: string; state: string }) => void;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'auth_begin' && args?.region === 'cn') {
+        return new Promise((r) => {
+          resolveCn = r;
+        });
+      }
+      if (cmd === 'auth_begin' && args?.region === 'intl') {
+        return { auth_url: 'https://www.workbuddy.ai/login?state=st-intl', state: 'st-intl' };
+      }
+      if (cmd === 'auth_poll') {
+        return { code: 11217, msg: 'login ing...', data: null };
+      }
+      return {};
+    });
+
+    app.setOAuthDrawerOpen(true);
+    render(OAuthDrawer);
+
+    await fireEvent.click(screen.getByRole('button', { name: '开始网页授权登录' }));
+    await fireEvent.click(screen.getByRole('button', { name: '国际版 Global' }));
+    resolveCn({ auth_url: 'https://copilot.tencent.com/login?state=st-cn', state: 'st-cn' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockOpenExternal).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: '开始网页授权登录' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith('auth_begin', {
+      platform: 'workbuddy',
+      region: 'intl',
+    });
+    expect(mockOpenExternal).toHaveBeenCalledWith(
+      'https://www.workbuddy.ai/login?state=st-intl',
+      expect.anything()
+    );
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mockInvoke).toHaveBeenCalledWith('auth_poll', {
+      state: 'st-intl',
+      region: 'intl',
+    });
   });
 });

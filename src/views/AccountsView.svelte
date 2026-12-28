@@ -40,6 +40,7 @@
 
   let refreshingTokenUid = $state<string | null>(null);
   let switchingUid = $state<string | null>(null);
+  let importingDesktop = $state(false);
 
   let draftRotateMode = $state<RotateMode>('off');
   let draftRotateCount = $state(1);
@@ -329,6 +330,26 @@
     }
   }
 
+  async function importDesktopAccounts() {
+    if (importingDesktop) return;
+    importingDesktop = true;
+    try {
+      const items = await invokeTauri<AccountItem[]>('accounts_import_desktop', {});
+      const list = Array.isArray(items) ? items : [];
+      if (list.length > 0) {
+        const labels = list.map((a) => `${a.nickname || a.uid}(${a.is_intl ? '国际' : '国内'})`).join('、');
+        toast.push(`已导入 ${list.length} 个桌面端账号：${labels}`, 'success');
+      } else {
+        toast.push('未发现更新的桌面端账号', 'info');
+      }
+      await loadAll();
+    } catch (err) {
+      toast.push(`导入桌面端账号失败: ${String(err)}`, 'error');
+    } finally {
+      importingDesktop = false;
+    }
+  }
+
   async function deleteAccount(acc: AccountItem) {
     const ok = await confirm.ask({
       title: '删除账号凭据',
@@ -452,6 +473,16 @@
         onclick={() => app.setOAuthDrawerOpen(true)}
       >
         + 网页授权登录
+      </button>
+      <button
+        id="btn-import-desktop-accounts"
+        type="button"
+        class="btn btn-secondary"
+        disabled={importingDesktop}
+        title="从本机 WorkBuddy / WorkBuddy AI 桌面端导入已登录账号（不覆盖当前活跃账号）"
+        onclick={() => void importDesktopAccounts()}
+      >
+        {importingDesktop ? '导入中...' : '导入桌面账号'}
       </button>
       <button
         id="btn-daily-checkin"
@@ -591,6 +622,9 @@
           <span class="muted">昵称 / UID</span>
           <span>
             <strong>{activeAccount.nickname || activeAccount.phone_number || '未命名'}</strong>
+            <span class={activeAccount.is_intl ? 'badge badge-accent' : 'badge'} style="margin-left: 6px; font-size: 10.5px;">
+              {activeAccount.is_intl ? '国际 Global' : '国内 CN'}
+            </span>
             <span class="mono muted"> · {activeAccount.uid}</span>
           </span>
         </div>
@@ -821,7 +855,12 @@
           {@const cooldowns = (rateLimit?.accountCooldowns ?? []).filter((c) => c.uid === acc.uid)}
           <div class="account-card" class:active={acc.is_active}>
             <div class="card-header">
-              <strong>{acc.nickname || acc.phone_number || acc.uid}</strong>
+              <span>
+                <strong>{acc.nickname || acc.phone_number || acc.uid}</strong>
+                <span class={acc.is_intl ? 'badge badge-accent' : 'badge'} style="margin-left: 6px; font-size: 10.5px;">
+                  {acc.is_intl ? '国际 Global' : '国内 CN'}
+                </span>
+              </span>
               <span class="badge" class:badge-ok={acc.is_active}>
                 {acc.is_active ? '● 活跃中' : '○ 待机就绪'}
               </span>

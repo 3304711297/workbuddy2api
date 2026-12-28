@@ -12,6 +12,9 @@
 
   let { onAuthorized }: Props = $props();
 
+  type LoginRegion = 'cn' | 'intl';
+
+  let region = $state<LoginRegion>('cn');
   let busy = $state(false);
   let activeAuthUrl = $state('');
   let statusText = $state('点击「开始网页授权登录」拉起浏览器完成腾讯 CodeBuddy / WorkBuddy 授权。');
@@ -27,7 +30,17 @@
     }
   }
 
-  function startPolling(oauthState: string, gen: number) {
+  function selectRegion(next: LoginRegion) {
+    if (region === next) return;
+    cancelOAuth();
+    region = next;
+    statusText =
+      next === 'intl'
+        ? '国际版（www.workbuddy.ai）：点击「开始网页授权登录」完成授权。'
+        : '国内版（copilot.tencent.com）：点击「开始网页授权登录」完成授权。';
+  }
+
+  function startPolling(oauthState: string, targetRegion: LoginRegion, gen: number) {
     clearPollingTimer();
     let attempts = 0;
 
@@ -50,7 +63,10 @@
 
       pollInFlight = true;
       try {
-        const res = await invokeTauri<TokenPollResult>('auth_poll', { state: oauthState });
+        const res = await invokeTauri<TokenPollResult>('auth_poll', {
+          state: oauthState,
+          region: targetRegion,
+        });
         if (gen !== pollGen) return;
 
         if (res?.code === 0 && res?.data) {
@@ -74,13 +90,21 @@
 
   async function startOAuth() {
     const gen = ++pollGen;
+    const targetRegion = region;
+    const platform = targetRegion === 'intl' ? 'workbuddy' : 'console';
     clearPollingTimer();
     busy = true;
     activeAuthUrl = '';
-    statusText = '正在向控制台请求授权链接...';
+    statusText =
+      targetRegion === 'intl'
+        ? '正在向国际版 WorkBuddy AI 请求授权链接...'
+        : '正在向控制台请求授权链接...';
 
     try {
-      const res = await invokeTauri<LoginState>('auth_begin', { platform: 'console' });
+      const res = await invokeTauri<LoginState>('auth_begin', {
+        platform,
+        region: targetRegion,
+      });
       if (gen !== pollGen) return;
 
       activeAuthUrl = res.auth_url;
@@ -91,7 +115,7 @@
       });
       if (gen !== pollGen) return;
 
-      startPolling(res.state, gen);
+      startPolling(res.state, targetRegion, gen);
     } catch (err) {
       if (gen !== pollGen) return;
       busy = false;
@@ -163,6 +187,27 @@
       </div>
 
       <p id="oauth-status-text" class="text-secondary">{statusText}</p>
+
+      <div class="toolbar-group" role="group" aria-label="登录区域">
+        <button
+          id="btn-oauth-region-cn"
+          type="button"
+          class={region === 'cn' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+          aria-pressed={region === 'cn'}
+          onclick={() => selectRegion('cn')}
+        >
+          国内版 CN
+        </button>
+        <button
+          id="btn-oauth-region-intl"
+          type="button"
+          class={region === 'intl' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+          aria-pressed={region === 'intl'}
+          onclick={() => selectRegion('intl')}
+        >
+          国际版 Global
+        </button>
+      </div>
 
       <div class="toolbar-group">
         <button

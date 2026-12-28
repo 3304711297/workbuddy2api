@@ -395,6 +395,7 @@ pub fn run_app() {
             commands::accounts_switch,
             commands::accounts_delete,
             commands::accounts_refresh_token,
+            commands::accounts_import_desktop,
             // 配额与积分
             commands::usage_query,
             // 模型全量获取与配置

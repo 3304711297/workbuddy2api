@@ -608,6 +608,52 @@ describe('AccountsView', () => {
     expect(activeCardAfter?.textContent).toContain('Bob');
     expect(activeCardAfter?.textContent).not.toContain('Alice');
   });
+
+  test('展示国内 CN / 国际 Global 区域徽标并支持一键导入桌面端账号', async () => {
+    let imported = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'accounts_list') {
+        return imported
+          ? [
+              { uid: 'u1', nickname: 'Alice', is_active: true, is_intl: false, domain: 'www.codebuddy.cn', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+              { uid: 'u-intl', nickname: 'GlobalUser', is_active: false, is_intl: true, domain: 'www.workbuddy.ai', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+            ]
+          : [
+              { uid: 'u1', nickname: 'Alice', is_active: true, is_intl: false, domain: 'www.codebuddy.cn', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+            ];
+      }
+      if (cmd === 'accounts_import_desktop') {
+        imported = true;
+        return [
+          { uid: 'u-intl', nickname: 'GlobalUser', is_active: false, is_intl: true, domain: 'www.workbuddy.ai', token_expired: false, token_expires_at: 9999999999, last_updated: 1 },
+        ];
+      }
+      if (cmd === 'usage_query') {
+        return { uid: 'u1', nickname: 'Alice', total: 100, remain: 80, used: 20, is_paid_user: false, packages: [] };
+      }
+      if (cmd === 'proxy_rate_limit') return null;
+      return {};
+    });
+
+    render(AccountsView);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(screen.getAllByText('国内 CN').length).toBeGreaterThanOrEqual(2);
+    const importBtn = document.getElementById('btn-import-desktop-accounts') as HTMLButtonElement;
+    expect(importBtn).not.toBeNull();
+    await fireEvent.click(importBtn);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith('accounts_import_desktop', {});
+    expect(screen.getAllByText('国际 Global').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('GlobalUser')).toBeInTheDocument();
+  });
 });
 
 

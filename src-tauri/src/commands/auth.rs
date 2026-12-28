@@ -35,6 +35,60 @@ pub struct AccountItem {
     pub token_invalid_reason: Option<String>,
     pub is_active: bool,
     pub last_updated: i64,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub is_intl: bool,
+}
+
+const CN_DOMAIN: &str = "www.codebuddy.cn";
+const INTL_DOMAIN: &str = "www.workbuddy.ai";
+
+fn oauth_origin_and_domain(region: Option<&str>) -> (&'static str, &'static str, bool) {
+    let is_intl = region.is_some_and(|r| {
+        let low = r.trim().to_ascii_lowercase();
+        low == "intl" || low == "global"
+    });
+    if is_intl {
+        (wb2a_types::UPSTREAM_BASE_INTL, INTL_DOMAIN, true)
+    } else {
+        (wb2a_types::UPSTREAM_BASE_CN, CN_DOMAIN, false)
+    }
+}
+
+fn ensure_auth_domain(auth: &mut serde_json::Value, default_domain: &str, is_intl: bool) {
+    if let Some(obj) = auth.as_object_mut() {
+        let missing_domain = obj
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty());
+        if missing_domain {
+            obj.insert("domain".into(), serde_json::json!(default_domain));
+        }
+        if is_intl
+            && obj
+                .get("realm")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert("realm".into(), serde_json::json!("global"));
+        }
+    }
+}
+
+fn resolve_account_domain(auth: Option<&serde_json::Value>) -> (String, bool) {
+    if let Some(a) = auth {
+        let is_intl = super::shared::upstream_base_for(a) == wb2a_types::UPSTREAM_BASE_INTL;
+        let dom = a
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_intl { INTL_DOMAIN } else { CN_DOMAIN });
+        (dom.to_string(), is_intl)
+    } else {
+        (CN_DOMAIN.to_string(), false)
+    }
 }
 
 /// 把上游下发的相对有效期（expiresIn / refreshExpiresIn）归一成绝对时间戳。
@@ -106,14 +160,15 @@ fn auth_token_expiry(auth: &serde_json::Value, now_ms: i64) -> (i64, bool) {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn auth_begin(platform: String) -> Result<LoginState, String> {
+pub async fn auth_begin(platform: String, region: Option<String>) -> Result<LoginState, String> {
+    let (origin, domain, _is_intl) = oauth_origin_and_domain(region.as_deref());
     let url = reqwest::Url::parse_with_params(
-        "https://copilot.tencent.com/v2/plugin/auth/state",
+        &format!("{origin}/v2/plugin/auth/state"),
         &[("platform", platform.as_str())],
     )
     .map_err(|e| e.to_string())?;
-    // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
-    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": "www.codebuddy.cn" })).await;
+    // 腾讯上游直连即可，绕过环境代理，避免受 Karing 节点故障影响
+    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": domain })).await;
     let client = super::shared::upstream_client(30);
     let req = client
         .post(url)
@@ -146,14 +201,15 @@ pub async fn auth_begin(platform: String) -> Result<LoginState, String> {
 }
 
 #[tauri::command]
-pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
+pub async fn auth_poll(state: String, region: Option<String>) -> Result<TokenPollResult, String> {
+    let (origin, domain, is_intl) = oauth_origin_and_domain(region.as_deref());
     let url = reqwest::Url::parse_with_params(
-        "https://copilot.tencent.com/v2/plugin/auth/token",
+        &format!("{origin}/v2/plugin/auth/token"),
         &[("state", state.as_str())],
     )
     .map_err(|e| e.to_string())?;
-    // 腾讯上游国内直连即可，绕过环境代理，避免受 Karing 节点故障影响
-    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": "www.codebuddy.cn" })).await;
+    // 腾讯上游直连即可，绕过环境代理，避免受 Karing 节点故障影响
+    let dev_tok = shared_turing_token_for_auth(&serde_json::json!({ "domain": domain })).await;
     let client = super::shared::upstream_client(30);
     let req = client
         .get(url)
@@ -178,22 +234,30 @@ pub async fn auth_poll(state: String) -> Result<TokenPollResult, String> {
             if !token.is_empty() {
                 let auth_received_at_ms = chrono::Utc::now().timestamp_millis();
                 // 请求 account 接口以获取详细资料 (nickname, uid 等)
-                let acct_url = "https://copilot.tencent.com/v2/plugin/account";
-                let acct_resp = client
+                let acct_url = format!("{origin}/v2/plugin/account");
+                let mut acct_req = client
                     .get(acct_url)
                     .header("Authorization", format!("Bearer {token}"))
-                    .header("User-Agent", "workbuddy2api/2.0")
-                    .send()
-                    .await;
+                    .header("X-Domain", domain)
+                    .header("User-Agent", "workbuddy2api/2.0");
+                if is_intl {
+                    acct_req = acct_req
+                        .header("X-No-Enterprise-Id", "1")
+                        .header("Origin", origin)
+                        .header("Referer", format!("{origin}/"));
+                }
+                let acct_resp = acct_req.send().await;
 
                 if let Ok(acct_r) = acct_resp {
                     if let Ok(acct_json) = acct_r.json::<serde_json::Value>().await {
                         if let Some(acct_data) = acct_json.get("data") {
                             let uid = acct_data.get("uid").and_then(|v| v.as_str()).unwrap_or_default().to_string();
                             if !uid.is_empty() {
+                                let mut normalized_auth = auth_val.clone();
+                                ensure_auth_domain(&mut normalized_auth, domain, is_intl);
                                 let full_session = auth_session_for_save(
                                     acct_data,
-                                    auth_val,
+                                    &normalized_auth,
                                     auth_received_at_ms,
                                 );
                                 let guard = super::shared::lock_accounts()?;
@@ -248,6 +312,7 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
             );
         }
         let is_active = uid == &st.active_uid;
+        let (domain, is_intl) = resolve_account_domain(val.get("auth"));
 
         list.push(AccountItem {
             uid: uid.clone(),
@@ -259,12 +324,215 @@ pub fn accounts_list() -> Result<Vec<AccountItem>, String> {
             token_invalid_reason,
             is_active,
             last_updated: now_ms,
+            domain,
+            is_intl,
         });
     }
 
     // 活跃账号排在最前面
     list.sort_by_key(|a| std::cmp::Reverse(a.is_active));
     Ok(list)
+}
+
+fn desktop_import_candidates() -> Vec<(std::path::PathBuf, &'static str, bool)> {
+    let home = wb2a_types::user_home();
+    let local = super::shared::local_appdata();
+    vec![
+        (home.join(".workbuddy-ai").join("auth").join("workbuddy-desktop-ai.info"), INTL_DOMAIN, true),
+        (home.join(".workbuddy").join("auth").join("workbuddy-desktop.info"), CN_DOMAIN, false),
+        (
+            local
+                .join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth")
+                .join("workbuddy-desktop.info"),
+            CN_DOMAIN,
+            false,
+        ),
+    ]
+}
+
+fn extract_clean_desktop_session(
+    raw_json: &str,
+    default_domain: &str,
+    default_intl: bool,
+) -> Result<(String, serde_json::Value), String> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("凭据 JSON 解析失败: {e}"))?;
+    if !doc.is_object() {
+        return Err("凭据根节点不是对象".into());
+    }
+    ensure_session_decrypted(&mut doc)?;
+    let acct = doc
+        .get("account")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "缺少 account 节点".to_string())?;
+    let uid = acct
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少有效 uid".to_string())?
+        .to_string();
+    let mut auth = doc
+        .get("auth")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "缺少 auth 节点".to_string())?;
+    let has_token = auth
+        .get("accessToken")
+        .or_else(|| auth.get("token"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_token {
+        return Err("缺少有效 accessToken".into());
+    }
+    ensure_auth_domain(&mut auth, default_domain, default_intl);
+    Ok((uid, serde_json::json!({ "account": acct, "auth": auth })))
+}
+
+fn auth_freshness_key(auth: Option<&serde_json::Value>) -> (i64, i64) {
+    let Some(a) = auth else {
+        return (0, 0);
+    };
+    let last_refresh = a
+        .get("lastRefreshTime")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let expires_at = a
+        .get("expiresAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    (last_refresh, expires_at)
+}
+
+fn should_replace_existing_session(
+    existing: Option<&serde_json::Value>,
+    candidate: &serde_json::Value,
+) -> bool {
+    let Some(cur) = existing else {
+        return true;
+    };
+    let cur_invalid = cur
+        .pointer("/auth/invalidReason")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if cur_invalid {
+        return true;
+    }
+    auth_freshness_key(candidate.get("auth")) > auth_freshness_key(cur.get("auth"))
+}
+
+fn pick_freshest_desktop_sessions(
+    candidates: Vec<(String, serde_json::Value)>,
+) -> Vec<(String, serde_json::Value)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_uid: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    for (uid, sess) in candidates {
+        match by_uid.get(&uid) {
+            None => {
+                order.push(uid.clone());
+                by_uid.insert(uid, sess);
+            }
+            Some(prev) => {
+                if auth_freshness_key(sess.get("auth")) > auth_freshness_key(prev.get("auth")) {
+                    by_uid.insert(uid, sess);
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|uid| by_uid.remove(&uid).map(|sess| (uid, sess)))
+        .collect()
+}
+
+#[tauri::command]
+pub fn accounts_import_desktop() -> Result<Vec<AccountItem>, String> {
+    let mut parsed_entries: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    for (path, default_domain, default_intl) in desktop_import_candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = match super::shared::read_text_strip_bom(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        match extract_clean_desktop_session(&raw, default_domain, default_intl) {
+            Ok(entry) => parsed_entries.push(entry),
+            Err(e) => {
+                last_err = Some(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+
+    let imported_entries = pick_freshest_desktop_sessions(parsed_entries);
+    if imported_entries.is_empty() {
+        return Err(match last_err {
+            Some(err) => format!("未找到可导入的本机桌面端账号（{err}）"),
+            None => "未在本机发现 WorkBuddy / WorkBuddy AI 桌面端登录凭据".into(),
+        });
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let guard = super::shared::lock_accounts()?;
+    let mut st = load_accounts_state_locked(&guard);
+    let mut items = Vec::new();
+    let mut changed = false;
+    for (uid, sess) in imported_entries {
+        if !should_replace_existing_session(st.accounts.get(&uid), &sess) {
+            continue;
+        }
+        if st.active_uid.trim().is_empty() {
+            st.active_uid = uid.clone();
+        }
+        let nickname = sess
+            .pointer("/account/nickname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("—")
+            .to_string();
+        let phone = sess
+            .pointer("/account/phoneNumber")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let enterprise = sess
+            .pointer("/account/enterpriseName")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (exp, expired) = sess
+            .get("auth")
+            .map(|a| auth_token_expiry(a, now_ms))
+            .unwrap_or((0, true));
+        let (domain, is_intl) = resolve_account_domain(sess.get("auth"));
+        let is_active = uid == st.active_uid;
+        st.accounts.insert(uid.clone(), sess);
+        changed = true;
+        items.push(AccountItem {
+            uid,
+            nickname,
+            phone_number: phone,
+            enterprise_name: enterprise,
+            token_expires_at: exp,
+            token_expired: expired,
+            token_invalid_reason: None,
+            is_active,
+            last_updated: now_ms,
+            domain,
+            is_intl,
+        });
+    }
+    if changed {
+        save_accounts_state_locked(&guard, &st)?;
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -765,6 +1033,75 @@ mod tests {
         assert!(production[poll_start..acct_marker].contains("apply_optional_device_token("));
         assert!(!production[acct_marker..acct_end].contains("x-device-token"));
         assert!(!production[acct_marker..acct_end].contains("apply_optional_device_token("));
+    }
+
+    #[test]
+    fn oauth_region_routes_cn_intl_and_imports_clean_desktop_session() {
+        assert_eq!(
+            oauth_origin_and_domain(None),
+            (wb2a_types::UPSTREAM_BASE_CN, CN_DOMAIN, false)
+        );
+        assert_eq!(
+            oauth_origin_and_domain(Some("cn")),
+            (wb2a_types::UPSTREAM_BASE_CN, CN_DOMAIN, false)
+        );
+        assert_eq!(
+            oauth_origin_and_domain(Some("intl")),
+            (wb2a_types::UPSTREAM_BASE_INTL, INTL_DOMAIN, true)
+        );
+        assert_eq!(
+            oauth_origin_and_domain(Some("GLOBAL")),
+            (wb2a_types::UPSTREAM_BASE_INTL, INTL_DOMAIN, true)
+        );
+
+        let mut intl_auth = json!({ "accessToken": "tok-1" });
+        ensure_auth_domain(&mut intl_auth, INTL_DOMAIN, true);
+        assert_eq!(intl_auth["domain"], INTL_DOMAIN);
+        assert_eq!(intl_auth["realm"], "global");
+        assert_eq!(resolve_account_domain(Some(&intl_auth)), (INTL_DOMAIN.to_string(), true));
+
+        let desktop_raw = json!({
+            "account": { "uid": "intl-u1", "nickname": "IntlUser" },
+            "auth": { "accessToken": "plain-tok" },
+            "accounts": [{ "stale": true }],
+            "allAccounts": [{ "stale": true }]
+        })
+        .to_string();
+        let (uid, cleaned) =
+            extract_clean_desktop_session(&desktop_raw, INTL_DOMAIN, true).unwrap();
+        assert_eq!(uid, "intl-u1");
+        assert!(cleaned.get("accounts").is_none());
+        assert!(cleaned.get("allAccounts").is_none());
+        assert_eq!(cleaned.pointer("/auth/domain").and_then(|v| v.as_str()), Some(INTL_DOMAIN));
+        assert_eq!(cleaned.pointer("/auth/realm").and_then(|v| v.as_str()), Some("global"));
+
+        let missing_tok = json!({ "account": { "uid": "u2" }, "auth": {} }).to_string();
+        assert!(extract_clean_desktop_session(&missing_tok, CN_DOMAIN, false).is_err());
+
+        // 同 uid 多份桌面端凭据须择新，且绝不以较旧/同代桌面凭据覆盖 accounts.json 中健康的新会话
+        let stale_cn = json!({
+            "account": { "uid": "cn-u1" },
+            "auth": { "accessToken": "old-tok", "lastRefreshTime": 1000, "expiresAt": 2000 }
+        });
+        let fresh_cn = json!({
+            "account": { "uid": "cn-u1" },
+            "auth": { "accessToken": "new-tok", "lastRefreshTime": 2000, "expiresAt": 3000 }
+        });
+        let revoked_cn = json!({
+            "account": { "uid": "cn-u1" },
+            "auth": { "accessToken": "dead-tok", "lastRefreshTime": 9000, "expiresAt": 9999, "invalidReason": "revoked" }
+        });
+        let picked = pick_freshest_desktop_sessions(vec![
+            ("cn-u1".into(), stale_cn.clone()),
+            ("cn-u1".into(), fresh_cn.clone()),
+        ]);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1.pointer("/auth/accessToken").and_then(|v| v.as_str()), Some("new-tok"));
+        assert!(!should_replace_existing_session(Some(&fresh_cn), &stale_cn));
+        assert!(!should_replace_existing_session(Some(&fresh_cn), &fresh_cn));
+        assert!(should_replace_existing_session(Some(&stale_cn), &fresh_cn));
+        assert!(should_replace_existing_session(Some(&revoked_cn), &stale_cn));
+        assert!(should_replace_existing_session(None, &fresh_cn));
     }
 
     #[test]

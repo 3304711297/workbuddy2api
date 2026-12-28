@@ -45,6 +45,8 @@ export interface AccountItem {
   token_invalid_reason?: string | null;
   is_active: boolean;
   last_updated: number;
+  domain?: string;
+  is_intl?: boolean;
 }
 
 export interface UsagePackage {
