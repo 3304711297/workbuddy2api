@@ -60,6 +60,9 @@ pub enum CloseAction {
 pub struct AppConfig {
     pub close_action: CloseAction,
     pub auto_start_proxy: bool,
+    /// 登录 Windows 后自动启动本程序（写入当前用户 Run 启动项，默认关闭）
+    #[serde(default)]
+    pub start_on_boot: bool,
     /// 客户端启动后自动执行一次全账号一键签到（默认开启）
     #[serde(default = "default_auto_checkin_on_start")]
     pub auto_checkin_on_start: bool,
@@ -147,6 +150,7 @@ impl Default for AppConfig {
         Self {
             close_action: CloseAction::HideToTray,
             auto_start_proxy: false,
+            start_on_boot: false,
             auto_checkin_on_start: default_auto_checkin_on_start(),
             show_debug_console: false, // 默认为静默不显示窗口
             port: default_proxy_port(),
@@ -228,11 +232,14 @@ fn save_app_settings(
     settings: AppConfig,
     state: State<'_, AppConfigState>,
 ) -> Result<String, String> {
+    // 先同步系统启动项：失败则整体拒绝保存，避免配置与注册表状态不一致
+    commands::apply_start_on_boot(settings.start_on_boot)?;
     save_app_settings_with_writer(settings, &state.0, save_app_config)
 }
 
 pub fn run_app() {
     let initial_config = load_app_config();
+    let start_on_boot = initial_config.start_on_boot;
 
     tauri::Builder::default()
         // 单实例锁必须最先注册：第二次启动进程会把参数转发给首个实例后自动退出，
@@ -247,8 +254,15 @@ pub fn run_app() {
         .manage(WindowSizeState::default())
         .manage(InitialStartupGate::new())
         .manage(ExitIntent::new())
-        .setup(|app| {
+        .setup(move |app| {
             setup_system_tray(app)?;
+
+            // 启动时按配置同步开机自启启动项（修复程序移动路径后的陈旧值），放后台不拖慢启动
+            std::thread::spawn(move || {
+                if let Err(err) = commands::apply_start_on_boot(start_on_boot) {
+                    eprintln!("[autostart] 同步开机自启状态失败: {err}");
+                }
+            });
 
             // 窗口在 setup 前已按 tauri.conf.json 创建，此处恢复上次记忆的逻辑尺寸
             // （≥ 400×300 才生效；读取失败/无记录时保持配置默认值，静默跳过）
@@ -347,6 +361,7 @@ pub fn run_app() {
             commands::proxy_stop,
             commands::proxy_restart,
             commands::proxy_health,
+            commands::proxy_kernel_identity,
             commands::proxy_rate_limit,
             commands::proxy_checkin_claim,
             commands::proxy_checkin_claim_all,

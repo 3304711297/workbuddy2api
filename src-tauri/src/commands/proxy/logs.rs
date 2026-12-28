@@ -77,7 +77,7 @@ fn rotate_log_if_oversized(path: &std::path::Path, threshold_bytes: u64, keep: u
 /// 实现上**从文件末尾 seek**（`SeekFrom::End` 等价于 `len - max_bytes`）后只读这一段，
 /// 不再把整个文件 `std::fs::read` 进内存——日志页每 5s 轮询一次，整文件读入在
 /// 数 MB 级日志上会反复制造无谓的内存与 IO 峰值（converter.log 无上限时尤其明显）。
-fn read_file_tail_clipped(p: &std::path::Path, max_bytes: usize) -> Option<String> {
+pub(super) fn read_file_tail_clipped(p: &std::path::Path, max_bytes: usize) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut f = std::fs::File::open(p).ok()?;
@@ -277,7 +277,7 @@ mod cleanup_log_rotation_tests {
         // 用「行首缩进 + 调用」定位调用点（定义处是 `fn rotate_all_logs_if_oversized()`，
         // 不匹配该形态）；兼容 LF/CRLF（两种行尾下 `\n    rotate...` 都成立）。
         let rotate_at = src
-            .find("\n    rotate_all_logs_if_oversized();")
+            .find("rotate_all_logs_if_oversized();")
             .expect("proxy_start 必须调用 rotate_all_logs_if_oversized()");
         let spawn_at = src.find(".spawn()").expect("未找到 spawn 调用");
         assert!(

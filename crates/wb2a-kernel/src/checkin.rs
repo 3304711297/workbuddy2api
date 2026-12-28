@@ -932,4 +932,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn claim_checkin_all_returns_503_when_no_accounts() {
+        let dir = std::env::temp_dir().join(format!("wb2a_chk_all_empty_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({"active_uid": "", "accounts": {}}).to_string(),
+        )
+        .unwrap();
+        let storage = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = CredentialManager::new(Arc::clone(&storage), turing, None);
+        let client = reqwest::Client::new();
+
+        let (code, body) = claim_checkin_all(&client, Some(&cred), &storage, None).await;
+        assert_eq!(code, 503);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["total"], 0);
+        assert!(body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("未找到登录凭据"));
+
+        let (code_none, body_none) = claim_checkin_all(&client, None, &storage, None).await;
+        assert_eq!(code_none, 503);
+        assert_eq!(body_none["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claim_checkin_all_retries_401_with_refresh_and_reports_event_ended() {
+        let dir = std::env::temp_dir().join(format!("wb2a_chk_all_retry_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_c = Arc::clone(&refresh_hits);
+        let claim_hits = Arc::new(AtomicUsize::new(0));
+        let claim_c = Arc::clone(&claim_hits);
+
+        let app = Router::new()
+            .route(
+                "/v2/plugin/auth/token/refresh",
+                post(move || {
+                    let hits = Arc::clone(&refresh_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "code": 0,
+                            "data": { "accessToken": "tok-new", "refreshToken": "rt-new", "expiresIn": 3600 }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                CHECKIN_STATUS_PATH,
+                post(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match auth {
+                        "Bearer tok-old" => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "code": 401 })),
+                        ),
+                        "Bearer tok-ended" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "code": 0,
+                                "data": { "active": false, "end_time": "2020-01-01", "today_checked_in": false }
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "code": 0,
+                                "data": { "active": true, "today_checked_in": false, "streak_days": 3 }
+                            })),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                CHECKIN_CLAIM_PATH,
+                post(move |headers: axum::http::HeaderMap| {
+                    let hits = Arc::clone(&claim_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer tok-new" {
+                            return Json(json!({ "code": 999, "msg": "unexpected token" }));
+                        }
+                        Json(json!({ "code": 0, "data": { "credit": 10, "streak_days": 5 } }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        // active_uid 设为 u-ended，u-old 是非活跃账号：覆盖「非活跃账号 401 按 UID 刷新重试」路径
+        let acc = json!({
+            "active_uid": "u-ended",
+            "accounts": {
+                "u-old": {
+                    "auth": { "accessToken": "tok-old", "refreshToken": "rt-old", "expiresAt": now_ms },
+                    "account": { "uid": "u-old", "nickname": "OldUser" }
+                },
+                "u-ended": {
+                    "auth": { "accessToken": "tok-ended", "refreshToken": "rt-ended", "expiresAt": now_ms },
+                    "account": { "uid": "u-ended", "nickname": "EndedUser" }
+                }
+            }
+        });
+        std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+        let storage = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let base = format!("http://{addr}");
+        let cred = CredentialManager::new(Arc::clone(&storage), turing, None)
+            .with_test_overrides(None, Some(base.clone()), None);
+        let client = reqwest::Client::new();
+
+        let (code, body) = claim_checkin_all(&client, Some(&cred), &storage, Some(&base)).await;
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["claimed"], 1);
+        assert_eq!(body["event_ended"], 1);
+        assert_eq!(body["failed"], 0);
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1, "401 后应按 UID 刷新并重试一次");
+        assert_eq!(claim_hits.load(Ordering::SeqCst), 1, "活动已结束账号不得发领取请求");
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        // 活跃账号 u-ended 排第一，非活跃账号 u-old 排第二
+        assert_eq!(results[0]["uid"], "u-ended");
+        assert_eq!(results[0]["status"], "event_ended");
+        assert_eq!(results[1]["uid"], "u-old");
+        assert_eq!(results[1]["status"], "claimed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

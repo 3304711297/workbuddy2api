@@ -260,15 +260,14 @@ impl CredentialManager {
     }
 
     /// 强制刷新指定账号的 token 并返回新的上游请求头（供一键签到等按 UID 操作使用）。
+    /// 目标 UID 缺失或未匹配时严格 fail-closed，绝不回退刷新 active_uid 账号
+    /// （避免静默刷新错误账号；与 save_refreshed_auth 的 target_uid 不变量一致）。
     pub async fn force_refresh_headers_for_uid(&self, uid: &str) -> Result<HeaderMap, String> {
         if uid.is_empty() {
-            return self.force_refresh_active().await;
+            return Err("强制刷新失败：缺少目标账号 UID".to_owned());
         }
         let (_, accounts) = self.read_all_accounts(true);
         let Some(session) = accounts.get(uid).cloned() else {
-            if accounts.is_empty() {
-                return self.force_refresh_active().await;
-            }
             return Err(format!("未找到账号 {uid}"));
         };
         let has_rt = session

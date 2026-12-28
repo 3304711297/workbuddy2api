@@ -7,6 +7,49 @@ pub(super) fn is_proxy_kernel_cmdline(cmdline: &str) -> bool {
     cmdline.contains("workbuddy2api-core")
 }
 
+/// 判定命令行是否属于已退役的旧版 Python 后端（python.exe 运行 converter.py）。
+///
+/// 升级覆盖安装后旧版 `runtime\python.exe converter.py` 可能仍占着端口，
+/// 必须与 Rust 内核区分：旧版后端可自动清理，无关进程（如 nginx）绝不误杀。
+pub(super) fn is_legacy_python_backend_cmdline(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    if !lower.contains("converter.py") {
+        return false;
+    }
+    let name = first_token_file_name(cmdline);
+    name.starts_with("python") && name.ends_with(".exe")
+}
+
+/// 取命令行首 token（可带引号）的文件名部分。
+fn first_token_file_name(cmdline: &str) -> String {
+    let trimmed = cmdline.trim_start();
+    let first = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    first
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase()
+}
+
+/// 端口占用者的可读标签（进程路径/名）：用于错误提示，取命令行首 token。
+fn process_label_from_cmdline(cmdline: &str) -> String {
+    let trimmed = cmdline.trim();
+    let first = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if first.is_empty() {
+        "未知进程".to_string()
+    } else {
+        first.to_string()
+    }
+}
+
 /// 按 PID 精确杀死进程树（Windows 下使用 taskkill /F /T /PID，连同子孙进程彻底拔起）。
 /// 彻底取缔 WMI/PowerShell 全机进程枚举与命令行模糊匹配。非零退出码明确视为失败返回 Err。
 pub(crate) fn kill_process_tree_by_pid(pid: u32) -> Result<(), String> {
@@ -96,7 +139,7 @@ pub(super) mod orphan_killer {
     /// powershell -NoProfile 冷启动 1035ms + 该 cmdlet 844ms ≈ **1.7s/次**；
     /// 本实现是进程内一次 syscall 级别的查询（<1ms）。这条路径同时挂在「停止」按钮
     /// 与孤儿清理上，原来那 1.7s 全部转嫁成了用户点击后的等待。
-    fn find_listener_pid(port: u16) -> Result<Option<u32>, String> {
+    pub(crate) fn find_listener_pid(port: u16) -> Result<Option<u32>, String> {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
@@ -172,29 +215,119 @@ pub(super) mod orphan_killer {
         }
     }
 
-    pub fn find_and_kill_orphan(port: u16) -> Result<Option<u32>, String> {
+    /// 端口占用者分类：用于启动前清理决策与「被无关进程占用」错误提示。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum PortOccupant {
+        /// 端口空闲
+        Free,
+        /// 孤儿 Rust 内核根（链路顶端父进程已死），可按进程树结束
+        KernelOrphan { pid: u32 },
+        /// 仍由存活 GUI 管理的 Rust 内核，不杀，按占用报错
+        KernelManaged { pid: u32, label: String },
+        /// 已退役的旧版 Python 后端（python.exe converter.py），可自动清理
+        LegacyPython { pid: u32 },
+        /// 其它无关进程，绝不误杀
+        Other { pid: u32, label: String },
+    }
+
+    /// 依据注入的进程查询闭包分类端口监听者（纯逻辑，便于单测）。
+    pub(crate) fn classify_listener_with<F>(
+        listener_pid: u32,
+        mut lookup: F,
+    ) -> Result<PortOccupant, String>
+    where
+        F: FnMut(u32) -> Result<ProcessLookup, String>,
+    {
+        let cmdline = match lookup(listener_pid)? {
+            ProcessLookup::Alive { cmdline, .. } => cmdline,
+            ProcessLookup::NotFound => return Ok(PortOccupant::Free),
+        };
+        if super::is_proxy_kernel_cmdline(&cmdline) {
+            match climb_to_orphan_root_with(listener_pid, &mut lookup)? {
+                Some(root) => Ok(PortOccupant::KernelOrphan { pid: root }),
+                None => Ok(PortOccupant::KernelManaged {
+                    pid: listener_pid,
+                    label: super::process_label_from_cmdline(&cmdline),
+                }),
+            }
+        } else if super::is_legacy_python_backend_cmdline(&cmdline) {
+            Ok(PortOccupant::LegacyPython { pid: listener_pid })
+        } else {
+            Ok(PortOccupant::Other {
+                pid: listener_pid,
+                label: super::process_label_from_cmdline(&cmdline),
+            })
+        }
+    }
+
+    fn classify_port_occupant(port: u16) -> Result<PortOccupant, String> {
         let Some(listener_pid) = find_listener_pid(port)? else {
-            return Ok(None);
+            return Ok(PortOccupant::Free);
         };
-        // ⚠️ 从监听者向上爬祖先链，找「父已死」的最顶层 workbuddy2api-core 进程——
-        // 那才是真正的孤儿根。实测链式孤儿：GUI 9284(死)→9180(workbuddy2api-core 根孤儿)
-        // →4344(子进程,父活着)。杀 4344 会被 taskkill 拦，且语义也不对——
-        // 4344 只是子进程，根在 9180。taskkill /T 杀 9180 会连带 4344。
-        let Some(orphan_root) = climb_to_orphan_root(listener_pid)? else {
-            // 链路顶端有活着的父进程 = 被某个仍存活的 GUI 正常管理，不是孤儿
-            return Ok(None);
-        };
-        kill_process_tree_by_pid(orphan_root)?;
-        // 有界等待确认端口释放（孤儿死后子进程/句柄释放可能有延迟）。
-        // 端口查询已换成原生 TCP 表读取（<1ms），轮询间隔缩到 100ms：
-        // 原来的 10×500ms 里绝大部分时间是 shell 冷启动，不是真正的等待。
+        #[cfg(target_os = "windows")]
+        {
+            let table = snapshot_process_table()?;
+            classify_listener_with(listener_pid, |pid| {
+                Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound))
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = listener_pid;
+            Ok(PortOccupant::Free)
+        }
+    }
+
+    /// 有界等待端口释放（最多 2 秒，20 × 100ms）。
+    fn wait_port_released(port: u16) -> Result<(), String> {
         for _ in 0..20 {
             if find_listener_pid(port)?.is_none() {
-                return Ok(Some(orphan_root));
+                return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        Err(format!("孤儿内核根（PID {orphan_root}）已终止但端口 {port} 仍未释放"))
+        Err(format!("端口 {port} 在等待后仍未释放"))
+    }
+
+    /// 启动前清理端口占用者：
+    /// - 空闲 → Ok(None)
+    /// - 孤儿内核 / 旧版 Python 后端 → 结束进程树并等端口释放，返回清理说明
+    /// - 其它进程（含仍被存活 GUI 管理的内核）→ 不杀，返回可操作错误
+    pub(crate) fn clear_port_for_start(port: u16) -> Result<Option<String>, String> {
+        match classify_port_occupant(port)? {
+            PortOccupant::Free => Ok(None),
+            PortOccupant::KernelOrphan { pid } => {
+                kill_process_tree_by_pid(pid)?;
+                wait_port_released(port)
+                    .map_err(|e| format!("已终止残留内核（PID {pid}），但{e}"))?;
+                Ok(Some(format!("已清理残留内核进程（PID {pid}）")))
+            }
+            PortOccupant::LegacyPython { pid } => {
+                kill_process_tree_by_pid(pid)?;
+                wait_port_released(port)
+                    .map_err(|e| format!("已终止旧版后端（PID {pid}），但{e}"))?;
+                Ok(Some(format!("已清理旧版后端（PID {pid}）")))
+            }
+            PortOccupant::KernelManaged { pid, label } | PortOccupant::Other { pid, label } => {
+                Err(format!(
+                    "端口 {port} 被 PID {pid}（{label}）占用，请更换端口或结束该进程"
+                ))
+            }
+        }
+    }
+
+    pub fn find_and_kill_orphan(port: u16) -> Result<Option<u32>, String> {
+        match classify_port_occupant(port)? {
+            PortOccupant::Free
+            | PortOccupant::KernelManaged { .. }
+            | PortOccupant::Other { .. } => Ok(None),
+            PortOccupant::KernelOrphan { pid } | PortOccupant::LegacyPython { pid } => {
+                kill_process_tree_by_pid(pid)?;
+                wait_port_released(port)
+                    .map_err(|e| format!("已终止进程（PID {pid}），但{e}"))?;
+                Ok(Some(pid))
+            }
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,21 +382,6 @@ pub(super) mod orphan_killer {
             }
         }
         Ok(None)
-    }
-
-    fn climb_to_orphan_root(start_pid: u32) -> Result<Option<u32>, String> {
-        #[cfg(target_os = "windows")]
-        {
-            let table = snapshot_process_table()?;
-            climb_to_orphan_root_with(start_pid, |pid| {
-                Ok(table.get(&pid).cloned().unwrap_or(ProcessLookup::NotFound))
-            })
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = start_pid;
-            Ok(None)
-        }
     }
 
     /// 一次进程表快照：PID → (命令行, 父 PID)。

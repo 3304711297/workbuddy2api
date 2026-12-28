@@ -101,6 +101,16 @@
     if (ok) toast.push(el.checked ? '已开启随应用自启反代' : '已关闭随应用自启', 'success');
   }
 
+  async function toggleStartOnBoot(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ start_on_boot: el.checked });
+    if (ok) {
+      toast.push(el.checked ? '已开启开机自启（登录 Windows 后自动启动本程序）' : '已关闭开机自启', 'success');
+    } else {
+      el.checked = settings.cfg.start_on_boot;
+    }
+  }
+
   async function toggleAutoCheckinOnStart(e: Event) {
     const el = e.currentTarget as HTMLInputElement;
     const ok = await settings.persist({ auto_checkin_on_start: el.checked });
@@ -373,6 +383,22 @@
             type="checkbox"
             checked={settings.cfg.auto_start_proxy}
             onchange={(e) => void toggleAutoStart(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-start-on-boot" class="form-info">
+          <div class="form-label">随 Windows 开机自启</div>
+          <div class="form-hint">登录 Windows 后自动启动 WorkBuddy2API（写入当前用户启动项，可随时在此关闭）</div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-start-on-boot"
+            type="checkbox"
+            checked={settings.cfg.start_on_boot}
+            onchange={(e) => void toggleStartOnBoot(e)}
           />
           <span class="switch-track"></span>
         </label>
