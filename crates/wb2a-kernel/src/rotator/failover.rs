@@ -10,6 +10,7 @@ use crate::classifier::{
     classify_11140, is_account_fault_signal, is_account_restriction, is_content_policy_violation,
     is_credit_exhausted_signal, is_rate_limit_signal,
 };
+use crate::models::ModelRegionScope;
 use crate::storage::LogLevel;
 
 use super::cooldown::{extract_err_code_str, prefix8};
@@ -23,6 +24,22 @@ impl AccountRotator {
         override_uid: Option<&str>,
         override_mode: Option<&str>,
     ) -> Result<SelectOutcome, RotatorError> {
+        self.select_account_with_scope(
+            model,
+            override_uid,
+            override_mode,
+            self.model_region_scope(model),
+        )
+        .await
+    }
+
+    pub async fn select_account_with_scope(
+        &self,
+        model: &str,
+        override_uid: Option<&str>,
+        override_mode: Option<&str>,
+        scope: ModelRegionScope,
+    ) -> Result<SelectOutcome, RotatorError> {
         let Some(cred) = self.cred.as_ref() else {
             return Err(RotatorError::NoCredentials(
                 "未找到登录凭据，请先在桌面端登录 CodeBuddy/WorkBuddy".into(),
@@ -31,10 +48,21 @@ impl AccountRotator {
 
         let all_accs = self.get_all_accounts();
         let active_uid = cred.get_active_uid();
-        let unpaused_accs: Vec<(&str, &Value)> = all_accs
+        let scoped_accs: Vec<(&str, &Value)> = all_accs
             .iter()
-            .filter(|(_, session)| !self.store.is_session_realm_paused(session))
+            .filter(|(_, session)| scope.allows_realm(account_realm(session)))
             .map(|(u, s)| (u.as_str(), s))
+            .collect();
+        if !all_accs.is_empty() && scoped_accs.is_empty() {
+            return Err(RotatorError::NoCredentials(format!(
+                "当前没有支持模型 {model} 所属区域（{}）的可用账号",
+                scope.label()
+            )));
+        }
+        let unpaused_accs: Vec<(&str, &Value)> = scoped_accs
+            .iter()
+            .copied()
+            .filter(|(_, session)| !self.store.is_session_realm_paused(session))
             .collect();
         let schedulable_accs: Vec<(&str, &Value)> = unpaused_accs
             .iter()
@@ -47,15 +75,17 @@ impl AccountRotator {
                     .into(),
             ));
         }
-        let active_realm_paused = all_accs
-            .iter()
-            .find(|(u, _)| u == &active_uid)
+        let active_entry = all_accs.iter().find(|(u, _)| u == &active_uid);
+        let active_region_allowed = active_entry
+            .is_some_and(|(_, s)| scope.allows_realm(account_realm(s)));
+        let active_realm_paused = active_entry
             .is_some_and(|(_, s)| self.store.is_session_realm_paused(s));
-        let active_decrypt_failed = all_accs
-            .iter()
-            .find(|(u, _)| u == &active_uid)
+        let active_decrypt_failed = active_entry
             .is_some_and(|(u, s)| self.is_account_decrypt_failed(u, s));
-        let candidates = self.get_candidate_uids_tiered(model);
+        let active_unusable = active_realm_paused
+            || active_decrypt_failed
+            || (!active_uid.is_empty() && !active_region_allowed);
+        let candidates = self.get_candidate_uids_tiered_for_scope(model, scope);
         let top_tier = if candidates.is_empty() {
             Vec::new()
         } else {
@@ -67,8 +97,8 @@ impl AccountRotator {
             let mut plan = SelectPlan::Active;
             let mut switch_to: Option<String> = None;
 
-            if !all_accs.is_empty() && unpaused_accs.is_empty() {
-                let min_remain = all_accs
+            if !scoped_accs.is_empty() && unpaused_accs.is_empty() {
+                let min_remain = scoped_accs
                     .iter()
                     .map(|(_, s)| self.store.restriction_pause_remaining(account_realm(s)))
                     .filter(|&r| r > 0.0)
@@ -96,14 +126,14 @@ impl AccountRotator {
                 let rotate_count = inner.rotate_count.max(1);
 
                 if effective_mode == "off" || schedulable_accs.len() <= 1 {
-                    if active_realm_paused || active_decrypt_failed {
+                    if active_unusable {
                         if let Some(first) = candidates.first() {
                             plan = SelectPlan::Target(first.clone());
                         } else {
                             plan = self.probe_or_busy_plan(
                                 &schedulable_accs,
                                 &active_uid,
-                                active_realm_paused || active_decrypt_failed,
+                                active_unusable,
                                 model,
                             );
                         }
@@ -114,7 +144,7 @@ impl AccountRotator {
                     plan = self.probe_or_busy_plan(
                         &schedulable_accs,
                         &active_uid,
-                        active_realm_paused || active_decrypt_failed,
+                        active_unusable,
                         model,
                     );
                 } else if effective_mode == "roundrobin" {
@@ -152,7 +182,7 @@ impl AccountRotator {
                         .collect();
 
                     let mut chosen = active_uid.clone();
-                    if active_realm_paused
+                    if active_unusable
                         || self.store.is_account_cooldown(&active_uid, model)
                         || (active_unready && !healthy_cands.is_empty())
                         || effective_mode == "expire_priority"

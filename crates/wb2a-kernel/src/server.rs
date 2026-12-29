@@ -118,6 +118,7 @@ impl AppState {
             cfg: upstream_cfg,
         });
         let allowed_origins = parse_allowed_origins(&config.allowed_origins_raw);
+        rotator.attach_model_registry(Arc::clone(&models));
         Arc::new(Self {
             config,
             storage,
@@ -216,20 +217,28 @@ async fn select_for_request(
     state: &AppState,
     headers: &HeaderMap,
     model_name: &str,
+    region_model: &str,
     protocol: &str,
 ) -> Result<(String, reqwest::header::HeaderMap, bool), Box<Response>> {
     state
         .rotator
         .sync_config(&state.config.rotate_mode, state.config.rotate_count);
+    if state.config.upstream_override.is_none()
+        && !state.models.has_cached_regions()
+        && state.rotator.has_mixed_regions()
+    {
+        state.models.warm_regions_if_needed().await;
+    }
+    let scope = state.models.model_region_scope(region_model);
     let req_acc = headers.get("x-workbuddy-account").and_then(|v| v.to_str().ok());
     let req_strat = headers.get("x-workbuddy-strategy").and_then(|v| v.to_str().ok());
     let (ov_uid, ov_strat) = state
         .rotator
-        .resolve_header_overrides(model_name, req_acc, req_strat);
+        .resolve_header_overrides_with_scope(model_name, req_acc, req_strat, scope);
 
     match state
         .rotator
-        .select_account(model_name, ov_uid.as_deref(), ov_strat.as_deref())
+        .select_account_with_scope(model_name, ov_uid.as_deref(), ov_strat.as_deref(), scope)
         .await
     {
         Ok(SelectOutcome::Selected {
@@ -343,10 +352,13 @@ pub async fn chat_completions(
         .storage
         .write_payload_log(&format!("[{rid}] ── REQUEST BODY (发往后端) ──\n{}", prep.body));
 
-    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "openai").await {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
+    let (uid, up_hdrs, probe_acquired) =
+        match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "openai")
+            .await
+        {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
 
     let t0 = now_epoch_secs_f64();
     let need_tool_repair = client_wants_stream && prep.has_tools && state.ctx.cfg.repair_stream_tools;
@@ -481,10 +493,13 @@ pub async fn anthropic_messages(
         ),
     );
 
-    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "anthropic").await {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
+    let (uid, up_hdrs, probe_acquired) =
+        match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "anthropic")
+            .await
+        {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
 
     let t0 = now_epoch_secs_f64();
     if client_wants_stream {
@@ -657,10 +672,13 @@ pub async fn openai_responses(
         ),
     );
 
-    let (uid, up_hdrs, probe_acquired) = match select_for_request(&state, &headers, &prep.model_name, "openai").await {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
+    let (uid, up_hdrs, probe_acquired) =
+        match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "openai")
+            .await
+        {
+            Ok(v) => v,
+            Err(r) => return *r,
+        };
 
     let t0 = now_epoch_secs_f64();
     let prompt_messages = prep
@@ -768,4 +786,77 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .layer(from_fn_with_state(Arc::clone(&state), restriction_hold_middleware))
         .layer(from_fn_with_state(Arc::clone(&state), origin_guard_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rotator::RateLimitStore;
+    use crate::storage::KernelPaths;
+    use crate::turing::TuringTokenProvider;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn select_for_request_uses_mapped_model_region_scope_across_modes() {
+        let dir = std::env::temp_dir().join(format!("wb2a_srv_reg_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exp = chrono::Utc::now().timestamp_millis() + 86_400_000;
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({
+                "active_uid": "u_intl",
+                "accounts": {
+                    "u_cn": {
+                        "auth": {"accessToken": "tok-cn", "domain": "www.codebuddy.cn", "expiresAt": exp},
+                        "account": {"uid": "u_cn", "nickname": "CN"}
+                    },
+                    "u_intl": {
+                        "auth": {"accessToken": "tok-intl", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp},
+                        "account": {"uid": "u_intl", "nickname": "INTL"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let rotator = Arc::new(AccountRotator::new(
+            Some(Arc::clone(&cred)),
+            Some(Arc::clone(&stor)),
+            Arc::new(RateLimitStore::new()),
+            "off",
+            1,
+        ));
+        let models = Arc::new(ModelRegistry::new(Arc::clone(&stor), Arc::clone(&cred)));
+        models.set_regions_for_test(vec!["fast-model"], vec!["intl-only"], vec![]);
+        let cfg = KernelConfig {
+            upstream_override: Some("http://127.0.0.1:9".to_owned()),
+            rotate_mode: "off".to_owned(),
+            ..Default::default()
+        };
+        let state = AppState::new(
+            cfg,
+            reqwest::Client::new(),
+            stor,
+            cred,
+            rotator,
+            models,
+            Arc::new(RequestPacer::new(4, 0.0, true)),
+        );
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-workbuddy-account", HeaderValue::from_static("u_intl"));
+        // Simulate fast_mode remapping "auto" -> "fast-model" (CN-only).
+        let (uid, _, _) = select_for_request(&state, &hdrs, "auto", "fast-model", "openai")
+            .await
+            .expect("mapped CN-only model must route to CN even when header asks for Intl");
+        assert_eq!(uid, "u_cn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

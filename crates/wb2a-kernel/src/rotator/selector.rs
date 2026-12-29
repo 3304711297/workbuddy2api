@@ -1,7 +1,7 @@
 //! Account selection policy, header overrides, candidate tiering, and config synchronization.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use http::HeaderMap;
 use parking_lot::Mutex;
@@ -9,9 +9,11 @@ use serde_json::Value;
 
 use crate::auth::{credential_readiness, session_has_encrypted_envelope, CredentialManager};
 use crate::classifier::REQUEST_RATE_CODES;
+use crate::models::{ModelRegionScope, ModelRegistry};
 use crate::storage::{LogLevel, StorageService};
 
 use super::cooldown::{format_local_day, parse_expiry_timestamp, prefix8, RateLimitStore};
+use super::restriction::account_realm;
 
 #[derive(Debug)]
 pub enum SelectOutcome {
@@ -54,6 +56,7 @@ pub struct AccountRotator {
     pub(super) cred: Option<Arc<CredentialManager>>,
     pub(super) storage: Option<Arc<StorageService>>,
     pub(super) store: Arc<RateLimitStore>,
+    pub(super) models: OnceLock<Arc<ModelRegistry>>,
     pub(super) inner: Mutex<RotatorInner>,
 }
 
@@ -69,6 +72,7 @@ impl AccountRotator {
             cred,
             storage,
             store,
+            models: OnceLock::new(),
             inner: Mutex::new(RotatorInner {
                 mode: normalize_rotator_mode(mode),
                 rotate_count: rotate_count.max(1),
@@ -76,6 +80,38 @@ impl AccountRotator {
                 failover_counter: 0,
             }),
         }
+    }
+
+    pub fn with_model_registry(self, models: Arc<ModelRegistry>) -> Self {
+        let _ = self.models.set(models);
+        self
+    }
+
+    pub fn attach_model_registry(&self, models: Arc<ModelRegistry>) {
+        let _ = self.models.set(models);
+    }
+
+    pub(super) fn model_region_scope(&self, model: &str) -> ModelRegionScope {
+        self.models
+            .get()
+            .map(|m| m.model_region_scope(model))
+            .unwrap_or(ModelRegionScope::Any)
+    }
+
+    pub fn has_mixed_regions(&self) -> bool {
+        let mut has_cn = false;
+        let mut has_intl = false;
+        for (_, sess) in self.get_all_accounts() {
+            if account_realm(&sess) == "global" {
+                has_intl = true;
+            } else {
+                has_cn = true;
+            }
+            if has_cn && has_intl {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn store(&self) -> &Arc<RateLimitStore> {
@@ -164,16 +200,27 @@ impl AccountRotator {
                 .is_some_and(|c| c.is_account_decrypt_failed(uid))
     }
 
-    pub(super) fn is_account_available(&self, uid: &str, session: &Value, model: &str) -> bool {
-        !self.is_account_decrypt_failed(uid, session)
+    pub(super) fn is_account_available_for_scope(
+        &self,
+        uid: &str,
+        session: &Value,
+        model: &str,
+        scope: ModelRegionScope,
+    ) -> bool {
+        scope.allows_realm(account_realm(session))
+            && !self.is_account_decrypt_failed(uid, session)
             && !self.store.is_account_cooldown(uid, model)
             && !self.store.is_session_realm_paused(session)
     }
 
     pub fn get_candidate_uids(&self, model: &str) -> Vec<String> {
+        self.get_candidate_uids_for_scope(model, self.model_region_scope(model))
+    }
+
+    pub fn get_candidate_uids_for_scope(&self, model: &str, scope: ModelRegionScope) -> Vec<String> {
         self.get_all_accounts()
             .into_iter()
-            .filter(|(uid, session)| self.is_account_available(uid, session, model))
+            .filter(|(uid, session)| self.is_account_available_for_scope(uid, session, model, scope))
             .map(|(uid, _)| uid)
             .collect()
     }
@@ -188,13 +235,21 @@ impl AccountRotator {
     }
 
     pub fn get_candidate_uids_tiered(&self, model: &str) -> Vec<String> {
+        self.get_candidate_uids_tiered_for_scope(model, self.model_region_scope(model))
+    }
+
+    pub fn get_candidate_uids_tiered_for_scope(
+        &self,
+        model: &str,
+        scope: ModelRegionScope,
+    ) -> Vec<String> {
         let all_accs = self.get_all_accounts();
         if all_accs.is_empty() {
             return Vec::new();
         }
         let ready: Vec<String> = all_accs
             .iter()
-            .filter(|(uid, session)| self.is_account_available(uid, session, model))
+            .filter(|(uid, session)| self.is_account_available_for_scope(uid, session, model, scope))
             .map(|(uid, _)| uid.clone())
             .collect();
         if ready.len() <= 1 {
@@ -274,20 +329,36 @@ impl AccountRotator {
         req_account: Option<&str>,
         req_strategy: Option<&str>,
     ) -> (Option<String>, Option<String>) {
+        self.resolve_header_overrides_with_scope(
+            model,
+            req_account,
+            req_strategy,
+            self.model_region_scope(model),
+        )
+    }
+
+    pub fn resolve_header_overrides_with_scope(
+        &self,
+        model: &str,
+        req_account: Option<&str>,
+        req_strategy: Option<&str>,
+        scope: ModelRegionScope,
+    ) -> (Option<String>, Option<String>) {
         let mut target_uid = None;
         if let Some(raw_acc) = req_account {
             let cleaned = raw_acc.trim();
             if !cleaned.is_empty() {
                 let all_accs = self.get_all_accounts();
                 if let Some((uid, session)) = all_accs.iter().find(|(u, _)| u == cleaned) {
-                    if self.is_account_available(uid, session, model) {
+                    if self.is_account_available_for_scope(uid, session, model, scope) {
                         target_uid = Some(uid.clone());
                     } else {
                         self.log(
                             LogLevel::Debug,
                             &format!(
-                                "⚠️ [Header 门禁] X-WorkBuddy-Account 指定账号 {}... 处于冷却或域暂停中，放弃指定并回退策略",
-                                prefix8(uid)
+                                "⚠️ [Header 门禁] X-WorkBuddy-Account 指定账号 {}... 不可用或与模型区域（{}）不匹配，放弃指定并回退策略",
+                                prefix8(uid),
+                                scope.label()
                             ),
                         );
                     }
@@ -305,14 +376,15 @@ impl AccountRotator {
                         .collect();
                     if matched.len() == 1 {
                         let (cand, session) = matched[0];
-                        if self.is_account_available(cand, session, model) {
+                        if self.is_account_available_for_scope(cand, session, model, scope) {
                             target_uid = Some(cand.to_owned());
                         } else {
                             self.log(
                                 LogLevel::Debug,
                                 &format!(
-                                    "⚠️ [Header 门禁] X-WorkBuddy-Account 指定别名账号 {}... 处于冷却或域暂停中，放弃指定并回退策略",
-                                    prefix8(cand)
+                                    "⚠️ [Header 门禁] X-WorkBuddy-Account 指定别名账号 {}... 不可用或与模型区域（{}）不匹配，放弃指定并回退策略",
+                                    prefix8(cand),
+                                    scope.label()
                                 ),
                             );
                         }

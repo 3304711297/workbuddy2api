@@ -747,6 +747,25 @@ fn build_model_meta_items(
     list
 }
 
+type SelectedAccount = (String, serde_json::Value);
+
+fn select_dual_region_accounts(
+    st: &super::shared::AccountsState,
+    now_ms: i64,
+) -> Result<(Option<SelectedAccount>, Option<SelectedAccount>), String> {
+    let cn_acct =
+        super::shared::select_account_for_region(st, super::shared::AccountRegion::Cn, now_ms);
+    let intl_acct =
+        super::shared::select_account_for_region(st, super::shared::AccountRegion::Intl, now_ms);
+    if cn_acct.is_none() && intl_acct.is_none() {
+        if st.accounts.is_empty() {
+            return Err("当前未登录任何账号".to_string());
+        }
+        return Err("当前没有可用的账号（所有账号均已禁用、授权失效或凭据无法解密）".to_string());
+    }
+    Ok((cn_acct, intl_acct))
+}
+
 #[tauri::command]
 pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaItem>, String> {
     use super::shared::AccountRegion;
@@ -786,20 +805,7 @@ pub async fn models_fetch_all(region: Option<String>) -> Result<Vec<ModelMetaIte
         return Ok(build_model_meta_items(cn, intl, r, &custom_settings, &unavail));
     }
 
-    let mut cn_acct = super::shared::select_account_for_region(&st, AccountRegion::Cn, now_ms);
-    let mut intl_acct = super::shared::select_account_for_region(&st, AccountRegion::Intl, now_ms);
-    if cn_acct.is_none() && intl_acct.is_none() {
-        let mut s = st
-            .accounts
-            .get(&st.active_uid)
-            .cloned()
-            .ok_or_else(|| "当前未登录任何账号".to_string())?;
-        super::shared::ensure_session_decrypted(&mut s)?;
-        match super::shared::account_region_of(s.get("auth")) {
-            AccountRegion::Cn => cn_acct = Some((st.active_uid.clone(), s)),
-            AccountRegion::Intl => intl_acct = Some((st.active_uid.clone(), s)),
-        }
-    }
+    let (cn_acct, intl_acct) = select_dual_region_accounts(&st, now_ms)?;
 
     let active_region = super::shared::account_region_of(
         st.accounts.get(&st.active_uid).and_then(|s| s.get("auth")),
@@ -1515,5 +1521,92 @@ mod reasoning_matrix_tests {
 
         let dropped_in_cn = by_id["intl-only-dropped-cn"];
         assert_eq!(dropped_in_cn.tags, vec!["国际版"], "一端 disabled 的条目不应被计入双端");
+    }
+
+    #[test]
+    fn select_dual_region_accounts_never_bypasses_eligibility_for_active_uid() {
+        let now_ms = 1_700_000_000_000i64;
+        let valid_exp = now_ms + 3_600_000;
+
+        let empty_st = super::super::shared::AccountsState {
+            active_uid: String::new(),
+            accounts: HashMap::new(),
+        };
+        assert!(select_dual_region_accounts(&empty_st, now_ms)
+            .unwrap_err()
+            .contains("未登录"));
+
+        let mut ineligible = HashMap::new();
+        ineligible.insert(
+            "active-disabled".to_string(),
+            serde_json::json!({
+                "disabled": true,
+                "auth": {"accessToken": "tok-d", "domain": "www.codebuddy.cn", "expiresAt": valid_exp}
+            }),
+        );
+        ineligible.insert(
+            "other-invalid".to_string(),
+            serde_json::json!({
+                "auth": {
+                    "accessToken": "tok-i",
+                    "realm": "global",
+                    "domain": "www.workbuddy.ai",
+                    "invalidReason": "  revoked  ",
+                    "expiresAt": valid_exp
+                }
+            }),
+        );
+        let ineligible_st = super::super::shared::AccountsState {
+            active_uid: "active-disabled".to_string(),
+            accounts: ineligible,
+        };
+        let err = select_dual_region_accounts(&ineligible_st, now_ms).unwrap_err();
+        assert!(
+            err.contains("没有可用的账号"),
+            "无合格账号时不得回退使用被禁用的 active_uid: {err}"
+        );
+
+        let mut active_invalid_map = HashMap::new();
+        active_invalid_map.insert(
+            "active-invalid".to_string(),
+            serde_json::json!({
+                "auth": {
+                    "accessToken": "tok-bad",
+                    "domain": "www.codebuddy.cn",
+                    "invalidReason": "revoked",
+                    "expiresAt": valid_exp
+                }
+            }),
+        );
+        let active_invalid_st = super::super::shared::AccountsState {
+            active_uid: "active-invalid".to_string(),
+            accounts: active_invalid_map,
+        };
+        assert!(
+            select_dual_region_accounts(&active_invalid_st, now_ms).is_err(),
+            "无合格账号时不得回退使用 invalidReason 的 active_uid"
+        );
+
+        let mut mixed = HashMap::new();
+        mixed.insert(
+            "active-disabled".to_string(),
+            serde_json::json!({
+                "disabled": true,
+                "auth": {"accessToken": "tok-d", "domain": "www.codebuddy.cn", "expiresAt": valid_exp}
+            }),
+        );
+        mixed.insert(
+            "cn-ok".to_string(),
+            serde_json::json!({
+                "auth": {"accessToken": "tok-ok", "domain": "www.codebuddy.cn", "expiresAt": valid_exp}
+            }),
+        );
+        let mixed_st = super::super::shared::AccountsState {
+            active_uid: "active-disabled".to_string(),
+            accounts: mixed,
+        };
+        let (cn, intl) = select_dual_region_accounts(&mixed_st, now_ms).unwrap();
+        assert_eq!(cn.map(|(u, _)| u), Some("cn-ok".to_string()));
+        assert!(intl.is_none());
     }
 }

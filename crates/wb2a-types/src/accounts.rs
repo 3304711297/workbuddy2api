@@ -50,9 +50,54 @@ pub fn upstream_base_for(auth: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Return `true` when an account session is marked disabled (`disabled === true`).
+pub fn is_session_disabled(session: &serde_json::Value) -> bool {
+    session.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Return `true` when an account session carries a non-blank `auth.invalidReason`.
+pub fn has_invalid_reason(session: &serde_json::Value) -> bool {
+    session
+        .get("auth")
+        .and_then(|a| a.get("invalidReason"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Shared base eligibility check for model catalog probing across kernel and desktop:
+/// rejects disabled accounts and accounts stamped with a non-blank `auth.invalidReason`.
+pub fn is_account_session_eligible(session: &serde_json::Value) -> bool {
+    !is_session_disabled(session) && !has_invalid_reason(session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_session_eligibility_rejects_disabled_and_non_blank_invalid_reason() {
+        assert!(is_account_session_eligible(&serde_json::json!({
+            "auth": {"accessToken": "tok"}
+        })));
+        assert!(is_account_session_eligible(&serde_json::json!({
+            "disabled": false,
+            "auth": {"accessToken": "tok", "invalidReason": "   "}
+        })));
+        assert!(is_account_session_eligible(&serde_json::json!({
+            "disabled": "true",
+            "auth": {"accessToken": "tok"}
+        })));
+        assert!(!is_account_session_eligible(&serde_json::json!({
+            "disabled": true,
+            "auth": {"accessToken": "tok"}
+        })));
+        assert!(!is_account_session_eligible(&serde_json::json!({
+            "auth": {"accessToken": "tok", "invalidReason": "revoked"}
+        })));
+        assert!(!is_account_session_eligible(&serde_json::json!({
+            "auth": {"accessToken": "tok", "invalidReason": "  token expired  "}
+        })));
+    }
 
     #[test]
     fn upstream_base_follows_realm_then_domain_and_defaults_cn() {

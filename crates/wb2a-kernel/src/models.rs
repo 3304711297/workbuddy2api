@@ -1,22 +1,45 @@
 //! Remote model discovery, context window merging, and `/v1/models` list rendering.
 
-use crate::auth::{user_agent_for, CredentialManager};
+use crate::auth::{session_has_encrypted_envelope, user_agent_for, CredentialManager};
 use crate::storage::StorageService;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wb2a_types::accounts::{upstream_base_for, UPSTREAM_BASE_INTL};
+use wb2a_types::accounts::{
+    is_account_session_eligible, upstream_base_for, UPSTREAM_BASE_INTL,
+};
 use wb2a_types::models::{DEFAULT_MODELS, MODEL_MAP};
 
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+const EMPTY_REGION_WARM_BACKOFF: Duration = Duration::from_secs(30);
 const CATALOG_PROBE_MAX_ACCOUNTS: usize = 5;
 
-#[derive(Debug, Default)]
-struct CachedModelsEntry {
-    models: Vec<String>,
-    expires_at: Option<Instant>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelRegionScope {
+    #[default]
+    Any,
+    CnOnly,
+    IntlOnly,
+}
+
+impl ModelRegionScope {
+    pub fn allows_realm(self, realm: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::CnOnly => realm != "global",
+            Self::IntlOnly => realm == "global",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "双端/未限制",
+            Self::CnOnly => "国内版",
+            Self::IntlOnly => "国际版",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,14 +57,54 @@ impl ModelRegionFlags {
             (false, false) => "codebuddy",
         }
     }
+
+    fn scope(self) -> ModelRegionScope {
+        match (self.in_cn, self.in_intl) {
+            (true, false) => ModelRegionScope::CnOnly,
+            (false, true) => ModelRegionScope::IntlOnly,
+            _ => ModelRegionScope::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CatalogSnapshot {
+    models: Vec<String>,
+    windows: HashMap<String, u64>,
+    regions: HashMap<String, ModelRegionFlags>,
+    region_uids: (Option<String>, Option<String>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedModelsEntry {
+    snapshot: CatalogSnapshot,
+    expires_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct RegistryState {
     by_uid: HashMap<String, CachedModelsEntry>,
-    windows: HashMap<String, u64>,
-    regions: HashMap<String, ModelRegionFlags>,
-    region_uids: (Option<String>, Option<String>),
+    active: CatalogSnapshot,
+    last_empty_fetch_at: Option<Instant>,
+}
+
+fn merge_region_windows(
+    cn_windows: HashMap<String, u64>,
+    intl_windows: HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    let mut merged = HashMap::new();
+    for (mid, w) in cn_windows.into_iter().chain(intl_windows) {
+        if w == 0 {
+            continue;
+        }
+        // Dual-region models advertise the conservative minimum positive window so clients
+        // are not misled into exceeding the tighter region when requests route across realms.
+        merged
+            .entry(mid)
+            .and_modify(|cur: &mut u64| *cur = (*cur).min(w))
+            .or_insert(w);
+    }
+    merged
 }
 
 pub struct ModelRegistry {
@@ -50,6 +113,8 @@ pub struct ModelRegistry {
     client: reqwest::Client,
     state: Mutex<RegistryState>,
     endpoint_overrides: Option<(String, String)>,
+    #[cfg(test)]
+    region_base_overrides: Option<(String, String)>,
 }
 
 impl ModelRegistry {
@@ -61,11 +126,19 @@ impl ModelRegistry {
             client,
             state: Mutex::new(RegistryState::default()),
             endpoint_overrides: None,
+            #[cfg(test)]
+            region_base_overrides: None,
         }
     }
 
     pub fn with_endpoint_overrides(mut self, primary_url: String, secondary_url: String) -> Self {
         self.endpoint_overrides = Some((primary_url, secondary_url));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_region_base_overrides(mut self, cn_base: String, intl_base: String) -> Self {
+        self.region_base_overrides = Some((cn_base, intl_base));
         self
     }
 
@@ -185,6 +258,25 @@ impl ModelRegistry {
         }
     }
 
+    fn effective_region_models_url(&self, auth: &Value, is_intl: bool) -> String {
+        #[cfg(test)]
+        if let Some((ref cn_base, ref intl_base)) = self.region_base_overrides {
+            let base = if is_intl { intl_base } else { cn_base };
+            return if is_intl {
+                format!("{base}/v3/config")
+            } else {
+                format!("{base}/v2/enterprises/personal/models")
+            };
+        }
+        Self::region_models_url(auth, is_intl)
+    }
+
+    fn is_catalog_candidate_eligible(&self, uid: &str, sess: &Value) -> bool {
+        is_account_session_eligible(sess)
+            && !session_has_encrypted_envelope(sess)
+            && (uid.is_empty() || !self.cred.is_account_decrypt_failed(uid))
+    }
+
     async fn probe_region_candidates(
         &self,
         label: &str,
@@ -193,7 +285,7 @@ impl ModelRegistry {
     ) -> (Option<String>, Vec<String>, HashMap<String, u64>) {
         for (uid, auth, token) in candidates {
             let ua = user_agent_for(auth.get("domain").and_then(Value::as_str), None);
-            let url = Self::region_models_url(&auth, is_intl);
+            let url = self.effective_region_models_url(&auth, is_intl);
             let (models, windows) = self.fetch_source(label, &url, &token, &uid, &ua).await;
             if !models.is_empty() {
                 return (Some(uid), models, windows);
@@ -202,50 +294,140 @@ impl ModelRegistry {
         (None, Vec::new(), HashMap::new())
     }
 
+    pub fn model_region_scope(&self, model_id: &str) -> ModelRegionScope {
+        let guard = self.state.lock();
+        if let Some(flags) = guard.active.regions.get(model_id) {
+            return flags.scope();
+        }
+        let mapped = crate::upstream_prep::map_model(model_id);
+        if mapped != model_id {
+            if let Some(flags) = guard.active.regions.get(&mapped) {
+                return flags.scope();
+            }
+        }
+        ModelRegionScope::Any
+    }
+
+    pub fn has_cached_regions(&self) -> bool {
+        !self.state.lock().active.regions.is_empty()
+    }
+
+    pub async fn warm_regions_if_needed(&self) {
+        if self.endpoint_overrides.is_some() {
+            return;
+        }
+        let should_fetch = {
+            let guard = self.state.lock();
+            if !guard.active.regions.is_empty() {
+                false
+            } else {
+                guard
+                    .last_empty_fetch_at
+                    .is_none_or(|t| t.elapsed() >= EMPTY_REGION_WARM_BACKOFF)
+            }
+        };
+        if should_fetch {
+            let _ = self.fetch_remote_models_snapshot().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_regions_for_test(
+        &self,
+        cn_only: Vec<&str>,
+        intl_only: Vec<&str>,
+        dual: Vec<&str>,
+    ) {
+        let mut guard = self.state.lock();
+        for m in cn_only {
+            guard
+                .active
+                .regions
+                .insert(m.to_owned(), ModelRegionFlags { in_cn: true, in_intl: false });
+        }
+        for m in intl_only {
+            guard
+                .active
+                .regions
+                .insert(m.to_owned(), ModelRegionFlags { in_cn: false, in_intl: true });
+        }
+        for m in dual {
+            guard
+                .active
+                .regions
+                .insert(m.to_owned(), ModelRegionFlags { in_cn: true, in_intl: true });
+        }
+    }
+
     pub async fn fetch_remote_models(&self) -> Vec<String> {
-        let mut active_uid = String::new();
-        let mut active_auth = Value::Null;
-        let mut active_token = String::new();
-        if let Ok(sess) = self.cred.get_active_session().await {
-            active_auth = sess.get("auth").cloned().unwrap_or(Value::Null);
-            active_token = active_auth
-                .get("accessToken")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            active_uid = sess
+        self.fetch_remote_models_snapshot().await.models
+    }
+
+    async fn fetch_remote_models_snapshot(&self) -> CatalogSnapshot {
+        let mut active_map_uid = String::new();
+        let mut active_is_intl = false;
+        let mut active_pushed_uid: Option<String> = None;
+        let mut pool_key_parts = Vec::new();
+        let mut enabled_candidates: Vec<(String, Value, String, bool)> = Vec::new();
+
+        // Check eligibility on peeked session BEFORE get_active_session() so disabled or
+        // invalidReason active accounts are never refreshed or probed.
+        if let Ok(peek) = self.cred.peek_active_session() {
+            active_map_uid = self.cred.read_all_accounts(false).0;
+            let peek_uid = peek
                 .get("account")
                 .and_then(|a| a.get("uid"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&active_map_uid)
                 .to_owned();
+            let active_auth_peek = peek.get("auth").unwrap_or(&Value::Null);
+            active_is_intl = upstream_base_for(active_auth_peek) == UPSTREAM_BASE_INTL;
+            let elig_key = if !active_map_uid.is_empty() {
+                active_map_uid.as_str()
+            } else {
+                peek_uid.as_str()
+            };
+            if self.is_catalog_candidate_eligible(elig_key, &peek) {
+                if let Ok(sess) = self.cred.get_active_session().await {
+                    let eff_uid = sess
+                        .get("account")
+                        .and_then(|a| a.get("uid"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(elig_key)
+                        .to_owned();
+                    let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+                    let token = auth
+                        .get("accessToken")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    active_is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
+                    if self.is_catalog_candidate_eligible(elig_key, &sess)
+                        && (!token.is_empty() || self.endpoint_overrides.is_some())
+                    {
+                        let key_uid = if eff_uid.trim().is_empty() {
+                            "default"
+                        } else {
+                            eff_uid.trim()
+                        };
+                        pool_key_parts.push(format!("{key_uid}:{}", if active_is_intl { "i" } else { "c" }));
+                        active_pushed_uid = Some(eff_uid.clone());
+                        enabled_candidates.push((eff_uid, auth, token, active_is_intl));
+                    }
+                }
+            }
         }
-        let active_is_intl = upstream_base_for(&active_auth) == UPSTREAM_BASE_INTL;
 
         let mut others: Vec<(String, Value)> = self.cred.list_all_accounts();
         others.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut pool_key_parts = Vec::new();
-        let mut enabled_candidates: Vec<(String, Value, String, bool)> = Vec::new();
-        if !active_token.is_empty() || self.endpoint_overrides.is_some() {
-            let key_uid = if active_uid.trim().is_empty() {
-                "default"
-            } else {
-                active_uid.trim()
-            };
-            pool_key_parts.push(format!("{key_uid}:{}", if active_is_intl { "i" } else { "c" }));
-            enabled_candidates.push((
-                active_uid.clone(),
-                active_auth.clone(),
-                active_token,
-                active_is_intl,
-            ));
-        }
         for (uid, sess) in others {
-            if uid == active_uid {
+            if !active_map_uid.is_empty() && uid == active_map_uid && active_pushed_uid.is_some() {
                 continue;
             }
-            if sess.get("disabled").and_then(Value::as_bool) == Some(true) {
+            if !self.is_catalog_candidate_eligible(&uid, &sess) {
                 continue;
             }
             let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
@@ -264,6 +446,9 @@ impl ModelRegistry {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&uid)
                 .to_owned();
+            if active_pushed_uid.as_deref() == Some(eff_uid.as_str()) {
+                continue;
+            }
             let is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
             pool_key_parts.push(format!("{eff_uid}:{}", if is_intl { "i" } else { "c" }));
             enabled_candidates.push((eff_uid, auth, token, is_intl));
@@ -274,22 +459,27 @@ impl ModelRegistry {
         } else {
             pool_key_parts.join("|")
         };
-        let cached_models = {
-            let guard = self.state.lock();
+        let cached_snapshot = {
+            let mut guard = self.state.lock();
             if let Some(entry) = guard.by_uid.get(&cache_key) {
-                if !entry.models.is_empty()
+                let snap = entry.snapshot.clone();
+                if !snap.models.is_empty()
                     && entry.expires_at.is_some_and(|exp| Instant::now() < exp)
                 {
-                    return entry.models.clone();
+                    guard.active = snap.clone();
+                    return snap;
                 }
-                entry.models.clone()
+                snap
             } else {
-                Vec::new()
+                CatalogSnapshot::default()
             }
         };
 
         if enabled_candidates.is_empty() {
-            return cached_models;
+            let mut guard = self.state.lock();
+            guard.active = cached_snapshot.clone();
+            guard.last_empty_fetch_at = Some(Instant::now());
+            return cached_snapshot;
         }
 
         if let Some((ep1, ep2)) = &self.endpoint_overrides {
@@ -307,22 +497,29 @@ impl ModelRegistry {
                     }
                 }
                 if !combined.is_empty() {
+                    let snapshot = CatalogSnapshot {
+                        models: combined,
+                        windows: merge_region_windows(r1.1, r2.1),
+                        regions: HashMap::new(),
+                        region_uids: (None, None),
+                    };
                     let mut guard = self.state.lock();
-                    for (mid, w) in r1.1.into_iter().chain(r2.1) {
-                        let entry = guard.windows.entry(mid).or_insert(0);
-                        *entry = (*entry).max(w);
-                    }
+                    guard.active = snapshot.clone();
+                    guard.last_empty_fetch_at = None;
                     guard.by_uid.insert(
                         cache_key,
                         CachedModelsEntry {
-                            models: combined.clone(),
+                            snapshot: snapshot.clone(),
                             expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                         },
                     );
-                    return combined;
+                    return snapshot;
                 }
             }
-            return cached_models;
+            let mut guard = self.state.lock();
+            guard.active = cached_snapshot.clone();
+            guard.last_empty_fetch_at = Some(Instant::now());
+            return cached_snapshot;
         }
 
         let mut cn_candidates = Vec::new();
@@ -364,28 +561,34 @@ impl ModelRegistry {
         }
 
         if !combined.is_empty() {
+            let snapshot = CatalogSnapshot {
+                models: combined,
+                windows: merge_region_windows(cn_windows, intl_windows),
+                regions,
+                region_uids: (cn_uid, intl_uid),
+            };
             let mut guard = self.state.lock();
-            for (mid, w) in cn_windows.into_iter().chain(intl_windows) {
-                let entry = guard.windows.entry(mid).or_insert(0);
-                *entry = (*entry).max(w);
-            }
-            guard.regions = regions;
-            guard.region_uids = (cn_uid, intl_uid);
+            guard.active = snapshot.clone();
+            guard.last_empty_fetch_at = None;
             guard.by_uid.insert(
                 cache_key,
                 CachedModelsEntry {
-                    models: combined.clone(),
+                    snapshot: snapshot.clone(),
                     expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                 },
             );
-            return combined;
+            return snapshot;
         }
-        cached_models
+        let mut guard = self.state.lock();
+        guard.active = cached_snapshot.clone();
+        guard.last_empty_fetch_at = Some(Instant::now());
+        cached_snapshot
     }
 
     pub fn reported_context_length(&self, model_id: &str) -> Option<u64> {
         self.state
             .lock()
+            .active
             .windows
             .get(model_id)
             .copied()
@@ -393,10 +596,10 @@ impl ModelRegistry {
     }
 
     pub async fn build_list_response(&self, default_list_mode: &str, anthropic_mode: bool) -> Value {
-        let dynamic = self.fetch_remote_models().await;
+        let snapshot = self.fetch_remote_models_snapshot().await;
         let model_settings = self.storage.load_model_settings(false);
         let custom: Vec<String> = model_settings.keys().cloned().collect();
-        let all_models: Vec<String> = Self::merge_model_ids(DEFAULT_MODELS, &dynamic, &custom)
+        let all_models: Vec<String> = Self::merge_model_ids(DEFAULT_MODELS, &snapshot.models, &custom)
             .into_iter()
             .filter(|m| {
                 let mapped = MODEL_MAP
@@ -416,14 +619,12 @@ impl ModelRegistry {
         let list_mode = Self::normalize_list_mode(Some(mode_raw));
         let active_uid = self.cred.get_active_uid();
         let active_unavailable = self.storage.effective_unavailable(&active_uid);
-        let (region_map, cn_uid, intl_uid) = {
-            let guard = self.state.lock();
-            (
-                guard.regions.clone(),
-                guard.region_uids.0.clone(),
-                guard.region_uids.1.clone(),
-            )
-        };
+        let (region_map, cn_uid, intl_uid, windows) = (
+            snapshot.regions,
+            snapshot.region_uids.0,
+            snapshot.region_uids.1,
+            snapshot.windows,
+        );
         let cn_unavailable = cn_uid.as_deref().map(|u| self.storage.effective_unavailable(u));
         let intl_unavailable = intl_uid.as_deref().map(|u| self.storage.effective_unavailable(u));
 
@@ -448,7 +649,7 @@ impl ModelRegistry {
                 "owned_by": flags.owned_by(),
                 "availability": if is_unavail { "unavailable" } else { "available" },
             });
-            if let Some(ctx) = self.reported_context_length(&m) {
+            if let Some(ctx) = windows.get(&m).copied().filter(|&w| w > 0) {
                 if let Some(map) = item.as_object_mut() {
                     map.insert("context_length".into(), Value::from(ctx));
                 }
@@ -717,15 +918,22 @@ mod tests {
         let reg = ModelRegistry::new(stor, cred);
 
         {
+            let mut regions = HashMap::new();
+            regions.insert("cn-only-m".into(), ModelRegionFlags { in_cn: true, in_intl: false });
+            regions.insert("intl-only-m".into(), ModelRegionFlags { in_cn: false, in_intl: true });
+            regions.insert("shared-m".into(), ModelRegionFlags { in_cn: true, in_intl: true });
+            let snapshot = CatalogSnapshot {
+                models: vec!["intl-only-m".into(), "shared-m".into(), "cn-only-m".into()],
+                windows: HashMap::new(),
+                regions,
+                region_uids: (Some("cn-u1".into()), Some("intl-u1".into())),
+            };
             let mut guard = reg.state.lock();
-            guard.regions.insert("cn-only-m".into(), ModelRegionFlags { in_cn: true, in_intl: false });
-            guard.regions.insert("intl-only-m".into(), ModelRegionFlags { in_cn: false, in_intl: true });
-            guard.regions.insert("shared-m".into(), ModelRegionFlags { in_cn: true, in_intl: true });
-            guard.region_uids = (Some("cn-u1".into()), Some("intl-u1".into()));
+            guard.active = snapshot.clone();
             guard.by_uid.insert(
                 "intl-u1:i|cn-u1:c".into(),
                 CachedModelsEntry {
-                    models: vec!["intl-only-m".into(), "shared-m".into(), "cn-only-m".into()],
+                    snapshot,
                     expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                 },
             );
@@ -740,6 +948,366 @@ mod tests {
         assert_eq!(find("intl-only-m")["availability"], "available");
         assert_eq!(find("shared-m")["owned_by"], "workbuddy");
         assert_eq!(find("shared-m")["availability"], "unavailable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_and_stale_fallback_restore_atomic_snapshot_on_a_b_a_switch() {
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_aba_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_pool = |active: &str, cn_uid: &str, intl_uid: &str| {
+            std::fs::write(
+                dir.join("accounts.json"),
+                json!({
+                    "active_uid": active,
+                    "accounts": {
+                        cn_uid: {
+                            "auth": {"accessToken": format!("tok-{cn_uid}"), "domain": "www.codebuddy.cn", "expiresAt": 9_999_999_999_999i64},
+                            "account": {"uid": cn_uid}
+                        },
+                        intl_uid: {
+                            "auth": {"accessToken": format!("tok-{intl_uid}"), "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": 9_999_999_999_999i64},
+                            "account": {"uid": intl_uid}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        std::fs::write(
+            dir.join("model_availability.json"),
+            json!({
+                "accounts": {
+                    "cn-a": { "cn-only-m": {"source": "runtime-11102", "firstSeenMs": 1, "lastSeenMs": 1} },
+                    "intl-b": { "shared-m": {"source": "runtime-11102", "firstSeenMs": 1, "lastSeenMs": 1} }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_cn = Arc::clone(&fail_next);
+        let fail_intl = Arc::clone(&fail_next);
+        let app = Router::new()
+            .route(
+                "/v2/enterprises/personal/models",
+                get(move |headers: axum::http::HeaderMap| {
+                    let fail_cn = Arc::clone(&fail_cn);
+                    async move {
+                        if fail_cn.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                axum::http::StatusCode::BAD_GATEWAY,
+                                Json(json!({"code": 502, "msg": "down"})),
+                            );
+                        }
+                        let uid = headers.get("x-user-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if uid == "cn-a" {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "code": 0,
+                                    "data": {
+                                        "models": [
+                                            {"id": "cn-only-m", "maxInputTokens": 1_000_000},
+                                            {"id": "shared-m", "maxInputTokens": 1_000_000}
+                                        ]
+                                    }
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "code": 0,
+                                    "data": {
+                                        "models": [
+                                            {"id": "cn-only-m", "maxInputTokens": 512_000},
+                                            {"id": "shared-m", "maxInputTokens": 512_000},
+                                            {"id": "b-only-m", "maxInputTokens": 64_000}
+                                        ]
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v3/config",
+                get(move |headers: axum::http::HeaderMap| {
+                    let fail_intl = Arc::clone(&fail_intl);
+                    async move {
+                        if fail_intl.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                axum::http::StatusCode::BAD_GATEWAY,
+                                Json(json!({"code": 502, "msg": "down"})),
+                            );
+                        }
+                        let uid = headers.get("x-user-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if uid == "intl-a" {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "code": 0,
+                                    "data": {
+                                        "models": [
+                                            {"id": "intl-only-m", "maxInputTokens": 128_000},
+                                            {"id": "shared-m", "maxInputTokens": 200_000}
+                                        ]
+                                    }
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "code": 0,
+                                    "data": {
+                                        "models": [
+                                            {"id": "cn-only-m", "maxInputTokens": 512_000},
+                                            {"id": "shared-m", "maxInputTokens": 512_000}
+                                        ]
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let base = format!("http://{addr}");
+        let reg = ModelRegistry::new(stor, Arc::clone(&cred))
+            .with_region_base_overrides(base.clone(), base);
+
+        // Pool A
+        write_pool("cn-a", "cn-a", "intl-a");
+        let resp_a1 = reg.build_list_response("all", false).await;
+        assert_eq!(reg.model_region_scope("cn-only-m"), ModelRegionScope::CnOnly);
+        let data_a1 = resp_a1["data"].as_array().unwrap();
+        fn find_in<'a>(data: &'a [Value], id: &str) -> &'a Value {
+            data.iter().find(|m| m["id"] == id).unwrap()
+        }
+        assert_eq!(find_in(data_a1, "cn-only-m")["owned_by"], "workbuddy-cn");
+        assert_eq!(find_in(data_a1, "cn-only-m")["availability"], "unavailable");
+        assert_eq!(find_in(data_a1, "shared-m")["context_length"], 200_000);
+
+        // Pool B (overwrites active metadata with different region flags, UIDs, and windows)
+        write_pool("cn-b", "cn-b", "intl-b");
+        let resp_b = reg.build_list_response("all", false).await;
+        let data_b = resp_b["data"].as_array().unwrap();
+        assert_eq!(reg.model_region_scope("cn-only-m"), ModelRegionScope::Any);
+        assert_eq!(find_in(data_b, "cn-only-m")["owned_by"], "workbuddy");
+        assert_eq!(find_in(data_b, "shared-m")["context_length"], 512_000);
+        assert_eq!(reg.reported_context_length("b-only-m"), Some(64_000));
+
+        // Switch back to Pool A (cache hit) -> must restore Pool A snapshot atomically
+        write_pool("cn-a", "cn-a", "intl-a");
+        let resp_a2 = reg.build_list_response("all", false).await;
+        let data_a2 = resp_a2["data"].as_array().unwrap();
+        assert_eq!(reg.model_region_scope("cn-only-m"), ModelRegionScope::CnOnly);
+        assert_eq!(find_in(data_a2, "cn-only-m")["owned_by"], "workbuddy-cn");
+        assert_eq!(find_in(data_a2, "cn-only-m")["availability"], "unavailable");
+        assert_eq!(find_in(data_a2, "intl-only-m")["owned_by"], "workbuddy-intl");
+        assert_eq!(find_in(data_a2, "intl-only-m")["availability"], "available");
+        assert_eq!(find_in(data_a2, "shared-m")["owned_by"], "workbuddy");
+        assert_eq!(find_in(data_a2, "shared-m")["availability"], "available");
+        assert_eq!(find_in(data_a2, "shared-m")["context_length"], 200_000);
+        assert_eq!(reg.reported_context_length("b-only-m"), None);
+
+        // Expire Pool A, switch back from Pool B while upstream fails -> stale fallback still restores A
+        write_pool("cn-b", "cn-b", "intl-b");
+        let _ = reg.build_list_response("all", false).await;
+        {
+            let mut guard = reg.state.lock();
+            guard.by_uid.get_mut("cn-a:c|intl-a:i").unwrap().expires_at =
+                Some(Instant::now() - Duration::from_secs(1));
+        }
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        write_pool("cn-a", "cn-a", "intl-a");
+        let resp_a3 = reg.build_list_response("all", false).await;
+        let data_a3 = resp_a3["data"].as_array().unwrap();
+        assert_eq!(find_in(data_a3, "cn-only-m")["owned_by"], "workbuddy-cn");
+        assert_eq!(find_in(data_a3, "cn-only-m")["availability"], "unavailable");
+        assert_eq!(find_in(data_a3, "shared-m")["context_length"], 200_000);
+        assert_eq!(reg.reported_context_length("b-only-m"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_region_context_window_uses_safe_min_for_shared_models() {
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_win_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({
+                "active_uid": "cn-u1",
+                "accounts": {
+                    "cn-u1": {
+                        "auth": {"accessToken": "tok-c", "domain": "www.codebuddy.cn", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "cn-u1"}
+                    },
+                    "intl-u1": {
+                        "auth": {"accessToken": "tok-i", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "intl-u1"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/v2/enterprises/personal/models",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "models": [
+                                {"id": "cn-big-shared", "maxInputTokens": 1_000_000},
+                                {"id": "intl-big-shared", "maxInputTokens": 200_000},
+                                {"id": "one-sided-win", "maxInputTokens": 512_000},
+                                {"id": "cn-only-win", "maxInputTokens": 1_000_000}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v3/config",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "models": [
+                                {"id": "cn-big-shared", "maxInputTokens": 200_000},
+                                {"id": "intl-big-shared", "maxInputTokens": 1_000_000},
+                                {"id": "one-sided-win"},
+                                {"id": "intl-only-win", "maxInputTokens": 128_000}
+                            ]
+                        }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let base = format!("http://{addr}");
+        let reg = ModelRegistry::new(stor, cred).with_region_base_overrides(base.clone(), base);
+
+        let resp = reg.build_list_response("all", false).await;
+        let data = resp["data"].as_array().unwrap();
+        let find = |id: &str| data.iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!(find("cn-big-shared")["context_length"], 200_000);
+        assert_eq!(find("intl-big-shared")["context_length"], 200_000);
+        assert_eq!(find("one-sided-win")["context_length"], 512_000);
+        assert_eq!(find("cn-only-win")["context_length"], 1_000_000);
+        assert_eq!(find("intl-only-win")["context_length"], 128_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_probe_skips_disabled_and_invalid_active_and_other_accounts() {
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_elig_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("accounts.json"),
+            json!({
+                "active_uid": "u_active_invalid",
+                "accounts": {
+                    "u_active_invalid": {
+                        "auth": {
+                            "accessToken": "active-invalid-tok",
+                            "invalidReason": "revoked",
+                            "expiresAt": 9_999_999_999_999i64
+                        },
+                        "account": {"uid": "u_active_invalid"}
+                    },
+                    "u_active_disabled": {
+                        "disabled": true,
+                        "auth": {"accessToken": "disabled-tok", "expiresAt": 9_999_999_999_999i64},
+                        "account": {"uid": "u_active_disabled"}
+                    },
+                    "u_other_invalid": {
+                        "auth": {
+                            "accessToken": "other-invalid-tok",
+                            "invalidReason": "  token expired  ",
+                            "expiresAt": 9_999_999_999_999i64
+                        },
+                        "account": {"uid": "u_other_invalid"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hit_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hit_tokens_srv = Arc::clone(&hit_tokens);
+        let app = Router::new().route(
+            "/models",
+            get(move |headers: axum::http::HeaderMap| {
+                let hit_tokens_srv = Arc::clone(&hit_tokens_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    hit_tokens_srv.lock().push(auth);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"code": 0, "data": {"models": [{"id": "should-not-probe"}]}})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let reg = ModelRegistry::new(stor, cred).with_endpoint_overrides(
+            format!("http://{addr}/models"),
+            format!("http://{addr}/models"),
+        );
+
+        let models = reg.fetch_remote_models().await;
+        assert!(models.is_empty(), "no eligible accounts should yield empty catalog, got {models:?}");
+        assert!(
+            hit_tokens.lock().is_empty(),
+            "ineligible active/other accounts must never be probed, got {:?}",
+            *hit_tokens.lock()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

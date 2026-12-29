@@ -145,19 +145,11 @@ pub(super) fn select_account_for_region(
 ) -> Option<(String, serde_json::Value)> {
     let mut candidates: Vec<(bool, bool, String, serde_json::Value)> = Vec::new();
     for (uid, sess) in &state.accounts {
-        if sess.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+        if !wb2a_types::accounts::is_account_session_eligible(sess) {
             continue;
         }
         let auth = sess.get("auth");
         if account_region_of(auth) != region {
-            continue;
-        }
-        let invalid = auth
-            .and_then(|a| a.get("invalidReason"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if invalid {
             continue;
         }
         if auth

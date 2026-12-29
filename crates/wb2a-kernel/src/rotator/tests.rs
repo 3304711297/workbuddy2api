@@ -482,3 +482,175 @@ async fn select_account_and_failover_reject_deleted_uid_without_header_mismatch(
         }
     }
 }
+
+#[tokio::test]
+async fn region_binding_enforces_cn_intl_and_dual_across_off_roundrobin_failover() {
+    use crate::models::ModelRegistry;
+
+    let (_dir, cred, storage) = make_accounts_env(json!({
+        "active_uid": "u_intl1",
+        "accounts": {
+            "u_cn1": future_session("u_cn1", "CN1", "www.codebuddy.cn", 5),
+            "u_cn2": future_session("u_cn2", "CN2", "www.codebuddy.cn", 6),
+            "u_intl1": future_session("u_intl1", "INTL1", "www.workbuddy.ai", 3),
+            "u_intl2": future_session("u_intl2", "INTL2", "www.workbuddy.ai", 4),
+        }
+    }));
+    let models = Arc::new(ModelRegistry::new(Arc::clone(&storage), Arc::clone(&cred)));
+    models.set_regions_for_test(
+        vec!["cn-only", "hy4-preview"],
+        vec!["intl-only"],
+        vec!["dual-m"],
+    );
+    let store = Arc::new(RateLimitStore::new());
+    let rotator = AccountRotator::new(Some(Arc::clone(&cred)), Some(Arc::clone(&storage)), Arc::clone(&store), "off", 1)
+        .with_model_registry(Arc::clone(&models));
+
+    // 1. off 模式：active 是国际版时，国内独有模型仍只路由国内版，且不篡改全局 active_uid
+    let out = rotator.select_account("cn-only", None, None).await.unwrap();
+    match out {
+        SelectOutcome::Selected { uid, .. } => assert!(uid == "u_cn1" || uid == "u_cn2", "got {uid}"),
+        other => panic!("expected CN account in off mode, got {other:?}"),
+    }
+    assert_eq!(cred.get_active_uid(), "u_intl1", "off mode must preserve global active_uid");
+
+    // 别名 hy4 -> hy4-preview（国内独有）同样只能路由国内账号
+    let alias_out = rotator.select_account("hy4", None, None).await.unwrap();
+    match alias_out {
+        SelectOutcome::Selected { uid, .. } => assert!(uid == "u_cn1" || uid == "u_cn2", "got {uid}"),
+        other => panic!("expected CN account for aliased model, got {other:?}"),
+    }
+
+    // off 模式：双端模型保持 active（u_intl1）；显式 Header 指定跨区账号被拒绝并回退正确区域
+    assert_eq!(
+        rotator.resolve_header_overrides("cn-only", Some("u_intl1"), None).0,
+        None,
+        "override targeting wrong region must be rejected"
+    );
+    match rotator.select_account("cn-only", Some("u_intl1"), None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert!(uid == "u_cn1" || uid == "u_cn2", "got {uid}"),
+        other => panic!("direct cross-region override must not route CN-only to Intl: {other:?}"),
+    }
+    match rotator.select_account("dual-m", None, None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert_eq!(uid, "u_intl1"),
+        other => panic!("expected active intl account for dual-m in off mode, got {other:?}"),
+    }
+
+    // 2. roundrobin 模式：国内独有只在 CN 账号间轮换；国际独有只在 Intl 账号间轮换；双端允许双边
+    rotator.set_mode_and_count("roundrobin", 1);
+    let mut cn_seen = std::collections::HashSet::new();
+    for _ in 0..4 {
+        match rotator.select_account("cn-only", None, None).await.unwrap() {
+            SelectOutcome::Selected { uid, .. } => {
+                assert!(uid == "u_cn1" || uid == "u_cn2", "roundrobin leaked cn-only to {uid}");
+                cn_seen.insert(uid);
+            }
+            other => panic!("expected CN account in roundrobin, got {other:?}"),
+        }
+    }
+    assert_eq!(cn_seen.len(), 2, "roundrobin should rotate across both CN accounts");
+
+    let mut intl_seen = std::collections::HashSet::new();
+    for _ in 0..4 {
+        match rotator.select_account("intl-only", None, None).await.unwrap() {
+            SelectOutcome::Selected { uid, .. } => {
+                assert!(uid == "u_intl1" || uid == "u_intl2", "roundrobin leaked intl-only to {uid}");
+                intl_seen.insert(uid);
+            }
+            other => panic!("expected Intl account in roundrobin, got {other:?}"),
+        }
+    }
+    assert_eq!(intl_seen.len(), 2, "roundrobin should rotate across both Intl accounts");
+
+    let mut dual_seen = std::collections::HashSet::new();
+    for _ in 0..6 {
+        match rotator.select_account("dual-m", None, None).await.unwrap() {
+            SelectOutcome::Selected { uid, .. } => {
+                dual_seen.insert(uid);
+            }
+            other => panic!("expected dual-m account, got {other:?}"),
+        }
+    }
+    assert!(
+        dual_seen.iter().any(|u| u.starts_with("u_cn"))
+            && dual_seen.iter().any(|u| u.starts_with("u_intl")),
+        "dual model should rotate across both CN and Intl accounts, saw {dual_seen:?}"
+    );
+
+    // 3. failover 模式：active 在国际版但请求国内独有模型时必须切国内版；故障转移不得跨区泄漏
+    rotator.set_mode_and_count("failover", 1);
+    assert!(cred.switch_active_account("u_intl1"));
+    match rotator.select_account("cn-only", None, None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert!(uid == "u_cn1" || uid == "u_cn2", "failover leaked cn-only to {uid}"),
+        other => panic!("expected CN account in failover, got {other:?}"),
+    }
+    let fo1 = rotator
+        .record_failure_and_failover("u_cn1", "cn-only", 429, r#"{"code":14003,"msg":"busy"}"#, Some(0))
+        .await
+        .expect("should failover from u_cn1 to u_cn2");
+    assert_eq!(fo1.0, "u_cn2", "CN-only failover must stay in CN region");
+    assert!(
+        rotator
+            .record_failure_and_failover("u_cn2", "cn-only", 429, r#"{"code":14003,"msg":"busy"}"#, Some(1))
+            .await
+            .is_none(),
+        "CN-only failover must never fall over to Intl when both CN accounts are down"
+    );
+
+    // 4. 全 CN 冷却时，Half-Open 探针只放行 CN 账号，不会探测健康的国际账号
+    for mode in ["off", "roundrobin", "failover"] {
+        rotator.set_mode_and_count(mode, 1);
+        store.release_probe("u_cn1", "cn-only");
+        store.release_probe("u_cn2", "cn-only");
+        assert!(cred.switch_active_account("u_intl1"));
+        let probe_uid = match rotator.select_account("cn-only", None, None).await.unwrap() {
+            SelectOutcome::Selected { uid, probe_acquired, .. } => {
+                assert!(probe_acquired, "mode {mode} should acquire CN half-open probe");
+                assert!(uid == "u_cn1" || uid == "u_cn2", "mode {mode} probed wrong region {uid}");
+                uid
+            }
+            other => panic!("mode {mode} expected CN probe, got {other:?}"),
+        };
+        let busy = rotator.select_account("cn-only", None, None).await.unwrap();
+        assert!(
+            matches!(busy, SelectOutcome::AllCooldownBusy),
+            "mode {mode} concurrent caller must wait instead of leaking to Intl, got {busy:?}"
+        );
+        store.release_probe(&probe_uid, "cn-only");
+    }
+
+    // 5. CN 域触发 11140 暂停而国际域健康时：cn-only 必须 RestrictionHold，dual-m 仍可走国际版
+    let known = vec!["cn".to_owned(), "global".to_owned()];
+    store.note_account_restriction("u_cn1", "cn", Some(2), Some(&known));
+    assert!(store.note_account_restriction("u_cn2", "cn", Some(2), Some(&known)) > 0.0);
+    assert!(matches!(
+        rotator.select_account("cn-only", None, None).await.unwrap(),
+        SelectOutcome::RestrictionHold { .. }
+    ));
+    match rotator.select_account("dual-m", None, None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert!(uid.starts_with("u_intl")),
+        other => panic!("dual-m should still use healthy Intl realm, got {other:?}"),
+    }
+
+    // 6. 账号池完全没有对应区域账号时 fail-closed 返回 NoCredentials
+    let (_d2, cred_only_intl, stor_only_intl) = make_accounts_env(json!({
+        "active_uid": "u_intl1",
+        "accounts": {
+            "u_intl1": future_session("u_intl1", "INTL1", "www.workbuddy.ai", 3),
+        }
+    }));
+    let models_only_intl = Arc::new(ModelRegistry::new(Arc::clone(&stor_only_intl), Arc::clone(&cred_only_intl)));
+    models_only_intl.set_regions_for_test(vec!["cn-only"], vec![], vec![]);
+    let rot_only_intl = AccountRotator::new(
+        Some(cred_only_intl),
+        Some(stor_only_intl),
+        Arc::new(RateLimitStore::new()),
+        "off",
+        1,
+    )
+    .with_model_registry(models_only_intl);
+    assert!(matches!(
+        rot_only_intl.select_account("cn-only", None, None).await,
+        Err(RotatorError::NoCredentials(_))
+    ));
+}

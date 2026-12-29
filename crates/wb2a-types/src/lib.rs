@@ -9,7 +9,10 @@ pub mod fs_util;
 pub mod models;
 pub mod usage;
 
-pub use accounts::{is_intl_domain, upstream_base_for, AccountsState, UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL};
+pub use accounts::{
+    has_invalid_reason, is_account_session_eligible, is_intl_domain, is_session_disabled,
+    upstream_base_for, AccountsState, UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL,
+};
 pub use config::{AppConfig, CloseAction};
 pub use fs_util::{
     acquire_cross_process_file_lock, atomic_write_file, atomic_write_secret_file,

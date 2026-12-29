@@ -807,6 +807,12 @@ workbuddy2api.exe (GUI)
   3. **模型标签与双端倍率口径**：
      `filterModelTags`（`src/lib/domain/models.ts`）与 `billing.rs::parse_model_tags_and_badges` 仅剔除内部技术标签 `craft`，保留区域来源标签（`国内版` / `国际版` / `双端`）与上游动态 `badge:*` 标签。
      双端模型同时保留 `credits_cn`/`credits_intl` 与 `tags_cn`/`tags_intl`；当双端倍率数值或夜间优惠不同时，`ModelsView` 经 `describeRegionalMultipliers` 并列展示「国内」「国际」两行并隔离各自夜间优惠标签。
+  4. **区域模型调度绑定、原子缓存快照与目录资格统一（2026-12-29 审查修复）**：
+     - `ModelRegistry` 将 `models`、`windows`、`regions`、`region_uids` 打包为原子 `CatalogSnapshot` 写入/命中缓存与过期兜底，杜绝 `A → B → A` 切池时 `owned_by` / `availability` / `context_length` 串用。
+     - 双端同 ID 模型跨区域上下文窗口合并取正数最小值（`merge_region_windows`），防止将较大端窗口误报给较小端；单端模型保留各自窗口，单侧缺失保留已知正值。
+     - `AccountRotator` 经 `AppState::new` 绑定 `ModelRegistry`，`server::select_for_request`、`resolve_header_overrides_with_scope`、`select_account_with_scope`（`off`/`roundrobin`/`failover`/`expire_priority`/Header 覆盖/Half-Open 探针/`RestrictionHold`）及 `record_failure_and_failover` 按 `prep.mapped_model` 的区域归属筛选账号（国内独有仅国内、国际独有仅国际、双端/未知双边允许；无匹配区域账号 fail-closed 返回 503；`off` 模式跨区路由不篡改全局 `active_uid`；混合区域且无 `upstream_override` 冷启动时做带 30s 退避的预热探测）。
+     - 内核 `ModelRegistry` 与桌面端 `shared::select_account_for_region` 共享 `wb2a_types::accounts::is_account_session_eligible`（拦截 `disabled === true` 与非空白 `auth.invalidReason`）；内核在 `get_active_session()` 刷新前先以 `peek_active_session()` 预检资格，桌面端 `models_fetch_all()` 移除无过滤回退 `st.active_uid` 分支。
+     - 设计口径：当前目录探测为每区域按顺序选择首个返回非空列表的账号（`CATALOG_PROBE_MAX_ACCOUNTS = 5`，故障转移而非同区域多账号并集）；若后续同区域账号存在权限差异，需同步设计按 UID 的目录与路由绑定。
 
 - **请求级控制头与全冷却 Half-Open 单飞探针（2026-09-19 借鉴 9router 吸收交付，改动必读）**：
   1. **请求级旁路控制头（`X-WorkBuddy-Account` / `X-WorkBuddy-Strategy`）**：
