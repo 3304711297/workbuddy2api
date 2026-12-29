@@ -807,11 +807,11 @@ workbuddy2api.exe (GUI)
   3. **模型标签与双端倍率口径**：
      `filterModelTags`（`src/lib/domain/models.ts`）与 `billing.rs::parse_model_tags_and_badges` 仅剔除内部技术标签 `craft`，保留区域来源标签（`国内版` / `国际版` / `双端`）与上游动态 `badge:*` 标签。
      双端模型同时保留 `credits_cn`/`credits_intl` 与 `tags_cn`/`tags_intl`；当双端倍率数值或夜间优惠不同时，`ModelsView` 经 `describeRegionalMultipliers` 并列展示「国内」「国际」两行并隔离各自夜间优惠标签。
-  4. **区域模型调度绑定、原子缓存快照与目录资格统一（2026-12-29 审查修复）**：
-     - `ModelRegistry` 将 `models`、`windows`、`regions`、`region_uids` 打包为原子 `CatalogSnapshot` 写入/命中缓存与过期兜底，杜绝 `A → B → A` 切池时 `owned_by` / `availability` / `context_length` 串用。
+  4. **区域模型调度绑定、原子缓存快照与账号资格统一（2026-12-29 审查修复）**：
+     - `ModelRegistry` 将 `models`、`windows`、`regions`、`region_uids` 打包为原子 `CatalogSnapshot` 写入/命中缓存与过期兜底，并绑定 `PoolSignature`（`key` + 合格账号 `accessToken` 摘要）至 `active_pool_key`/`active_pool_fp` 与 `CachedModelsEntry.token_fp`；切换账号池、增删、禁用或重新授权后，`sync_active_snapshot_for_pool` 自动切换至对应有效缓存快照或清空失效活动快照（30s 空结果退避亦按 `last_empty_pool_fp` 隔离），杜绝 `A → B → A` 串用与切池后沿用旧区域快照。
      - 双端同 ID 模型跨区域上下文窗口合并取正数最小值（`merge_region_windows`），防止将较大端窗口误报给较小端；单端模型保留各自窗口，单侧缺失保留已知正值。
-     - `AccountRotator` 经 `AppState::new` 绑定 `ModelRegistry`，`server::select_for_request`、`resolve_header_overrides_with_scope`、`select_account_with_scope`（`off`/`roundrobin`/`failover`/`expire_priority`/Header 覆盖/Half-Open 探针/`RestrictionHold`）及 `record_failure_and_failover` 按 `prep.mapped_model` 的区域归属筛选账号（国内独有仅国内、国际独有仅国际、双端/未知双边允许；无匹配区域账号 fail-closed 返回 503；`off` 模式跨区路由不篡改全局 `active_uid`；混合区域且无 `upstream_override` 冷启动时做带 30s 退避的预热探测）。
-     - 内核 `ModelRegistry` 与桌面端 `shared::select_account_for_region` 共享 `wb2a_types::accounts::is_account_session_eligible`（拦截 `disabled === true` 与非空白 `auth.invalidReason`）；内核在 `get_active_session()` 刷新前先以 `peek_active_session()` 预检资格，桌面端 `models_fetch_all()` 移除无过滤回退 `st.active_uid` 分支。
+     - `AccountRotator` 经 `AppState::new` 绑定 `ModelRegistry`；`server::select_for_request` 一次性解析 `prep.mapped_model` 的 `ModelRegionScope` 并传入 `AttemptState`（覆盖 `execute_collected_completion` / `spawn_stream_upstream` / `spawn_safe_stream_upstream` 与空流故障切换），全部重试与 `record_failure_and_failover_with_scope` 严格沿用初始作用域，禁止失败时按原始 `model_name`（如 `auto`）重推。无匹配区域账号 fail-closed 返回 503；`off` 模式跨区路由不篡改全局 `active_uid`；混合区域且无 `upstream_override` 冷启动或切池失效时触发预热探测。
+     - 目录探测（内核 `ModelRegistry` 与桌面端 `shared::select_account_for_region`）与实际调度（`is_account_available_for_scope`、`select_account_with_scope`、`has_mixed_regions`、Header 覆盖、Half-Open 探针、`record_failure_and_failover_with_scope` 及 `get_headers_for_uid_strict`）统一共享 `wb2a_types::accounts::is_account_session_eligible`（拦截 `disabled === true` 与非空白 `auth.invalidReason`）；内核在 `get_active_session()` 刷新前先以 `peek_active_session()` 预检资格，桌面端 `models_fetch_all()` 移除无过滤回退 `st.active_uid` 分支，全员不合格时 fail-closed 返回 `NoCredentials`（503）。
      - 设计口径：当前目录探测为每区域按顺序选择首个返回非空列表的账号（`CATALOG_PROBE_MAX_ACCOUNTS = 5`，故障转移而非同区域多账号并集）；若后续同区域账号存在权限差异，需同步设计按 UID 的目录与路由绑定。
 
 - **请求级控制头与全冷却 Half-Open 单飞探针（2026-09-19 借鉴 9router 吸收交付，改动必读）**：

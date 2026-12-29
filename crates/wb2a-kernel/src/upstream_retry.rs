@@ -2,6 +2,7 @@
 
 use crate::auth::CredentialManager;
 use crate::classifier::{is_content_policy_violation, is_unauthorized_model_error};
+use crate::models::ModelRegionScope;
 use crate::pacer::RequestPacer;
 use crate::rotator::{failover_jitter, record_inband_penalty, AccountRotator};
 use crate::storage::{truncate_text, LogLevel, StorageService};
@@ -27,13 +28,20 @@ pub struct AttemptState {
     pub body: Value,
     pub model_name: String,
     pub actual_model: String,
+    pub region_scope: ModelRegionScope,
     pub fallback_tried: bool,
     pub fallback_reason: Option<String>,
     pub auth_refresh_tried: bool,
 }
 
 impl AttemptState {
-    pub fn new(uid: String, headers: HeaderMap, body: Value, model_name: String) -> Self {
+    pub fn new(
+        uid: String,
+        headers: HeaderMap,
+        body: Value,
+        model_name: String,
+        region_scope: ModelRegionScope,
+    ) -> Self {
         let actual_model = body
             .get("model")
             .and_then(Value::as_str)
@@ -45,6 +53,7 @@ impl AttemptState {
             body,
             model_name,
             actual_model,
+            region_scope,
             fallback_tried: false,
             fallback_reason: None,
             auth_refresh_tried: false,
@@ -158,7 +167,14 @@ pub async fn handle_http_failure(
     if attempt + 1 < max_attempts {
         if let Some((nu, nh)) = ctx
             .rotator
-            .record_failure_and_failover(&st.uid, &st.model_name, status, &err_str, Some(attempt))
+            .record_failure_and_failover_with_scope(
+                &st.uid,
+                &st.model_name,
+                st.region_scope,
+                status,
+                &err_str,
+                Some(attempt),
+            )
             .await
         {
             st.uid = nu.clone();
@@ -206,9 +222,10 @@ pub async fn handle_stream_failure(
     if failover_attempted {
         if let Some((nu, nh)) = ctx
             .rotator
-            .record_failure_and_failover(
+            .record_failure_and_failover_with_scope(
                 &st.uid,
                 &st.model_name,
+                st.region_scope,
                 err_status,
                 err_payload,
                 Some(attempt),

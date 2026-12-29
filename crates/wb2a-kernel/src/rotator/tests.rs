@@ -654,3 +654,112 @@ async fn region_binding_enforces_cn_intl_and_dual_across_off_roundrobin_failover
         Err(RotatorError::NoCredentials(_))
     ));
 }
+
+#[tokio::test]
+async fn runtime_scheduling_excludes_disabled_and_invalid_reason_accounts() {
+    let (_dir, cred, storage) = make_accounts_env(json!({
+        "active_uid": "u_disabled",
+        "accounts": {
+            "u_disabled": {
+                "disabled": true,
+                "auth": {
+                    "accessToken": "tok-disabled",
+                    "expiresAt": chrono::Utc::now().timestamp_millis() + 86_400_000,
+                    "domain": "www.codebuddy.cn"
+                },
+                "account": {"uid": "u_disabled", "nickname": "Disabled"}
+            },
+            "u_invalid": {
+                "auth": {
+                    "accessToken": "tok-invalid",
+                    "invalidReason": "  revoked  ",
+                    "expiresAt": chrono::Utc::now().timestamp_millis() + 86_400_000,
+                    "domain": "www.codebuddy.cn"
+                },
+                "account": {"uid": "u_invalid", "nickname": "Invalid"}
+            },
+            "u_good": future_session("u_good", "Good", "www.codebuddy.cn", 5),
+        }
+    }));
+    let store = Arc::new(RateLimitStore::new());
+    let rotator = AccountRotator::new(Some(Arc::clone(&cred)), Some(Arc::clone(&storage)), Arc::clone(&store), "off", 1);
+
+    // 1. off 模式：active 为 disabled 时必须切到合格账号 u_good，不得选 disabled 或 invalidReason
+    assert_eq!(rotator.get_candidate_uids("glm-5"), vec!["u_good"]);
+    assert_eq!(rotator.get_candidate_uids_tiered("glm-5"), vec!["u_good"]);
+    assert_eq!(rotator.resolve_header_overrides("glm-5", Some("u_disabled"), None).0, None);
+    assert_eq!(rotator.resolve_header_overrides("glm-5", Some("u_invalid"), None).0, None);
+    match rotator.select_account("glm-5", None, None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert_eq!(uid, "u_good"),
+        other => panic!("off mode must skip disabled active account, got {other:?}"),
+    }
+
+    // 2. active 为 invalidReason 时同样跳过；直接传跨区/不合格 override_uid 也不得命中
+    assert!(cred.switch_active_account("u_invalid"));
+    match rotator.select_account("glm-5", Some("u_invalid"), None).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert_eq!(uid, "u_good"),
+        other => panic!("off mode must skip invalidReason active account and override, got {other:?}"),
+    }
+
+    // 3. 严格取头边界同样拒绝 disabled 与 invalidReason
+    assert!(cred.get_headers_for_uid_strict("u_disabled").await.is_err());
+    assert!(cred.get_headers_for_uid_strict("u_invalid").await.is_err());
+
+    // 4. u_good 冷却后，Half-Open 探针只允许选 u_good，不得选 disabled/invalidReason
+    let msg = format!(
+        r#"{{"code":6004,"msg":"将在 {} UTC+8 重置"}}"#,
+        chrono::FixedOffset::east_opt(8 * 3600)
+            .unwrap()
+            .timestamp_millis_opt(now_epoch_ms() + 600_000)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d %H:%M:%S")
+    );
+    store.record_rate_limit("glm-5", &msg, Some("u_good"), Some(429), "Good");
+    store.record_rate_limit("glm-5", &msg, Some("u_disabled"), Some(429), "Disabled");
+    for mode in ["off", "roundrobin", "failover"] {
+        rotator.set_mode_and_count(mode, 1);
+        store.release_probe("u_good", "glm-5");
+        match rotator.select_account("glm-5", None, None).await.unwrap() {
+            SelectOutcome::Selected { uid, probe_acquired, .. } => {
+                assert!(probe_acquired);
+                assert_eq!(uid, "u_good", "mode {mode} probed ineligible account {uid}");
+            }
+            other => panic!("mode {mode} expected probe on u_good, got {other:?}"),
+        }
+        assert!(
+            rotator.record_failure_and_failover("u_good", "glm-5", 429, r#"{"code":14003,"msg":"busy"}"#, Some(0)).await.is_none(),
+            "mode {mode} must not failover to disabled/invalidReason accounts"
+        );
+    }
+
+    // 5. 账号池仅剩 disabled / invalidReason 账号时必须 fail-closed 返回 NoCredentials
+    let (_d2, bad_cred, bad_stor) = make_accounts_env(json!({
+        "active_uid": "u_invalid",
+        "accounts": {
+            "u_disabled": {
+                "disabled": true,
+                "auth": {
+                    "accessToken": "tok-disabled",
+                    "expiresAt": chrono::Utc::now().timestamp_millis() + 86_400_000,
+                    "domain": "www.codebuddy.cn"
+                },
+                "account": {"uid": "u_disabled"}
+            },
+            "u_invalid": {
+                "auth": {
+                    "accessToken": "tok-invalid",
+                    "invalidReason": "revoked",
+                    "expiresAt": chrono::Utc::now().timestamp_millis() + 86_400_000,
+                    "domain": "www.codebuddy.cn"
+                },
+                "account": {"uid": "u_invalid"}
+            }
+        }
+    }));
+    let bad_rot = AccountRotator::new(Some(bad_cred), Some(bad_stor), Arc::new(RateLimitStore::new()), "off", 1);
+    assert!(matches!(
+        bad_rot.select_account("glm-5", None, None).await,
+        Err(RotatorError::NoCredentials(_))
+    ));
+}

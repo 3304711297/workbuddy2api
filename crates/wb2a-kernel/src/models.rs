@@ -78,14 +78,70 @@ struct CatalogSnapshot {
 #[derive(Debug, Clone, Default)]
 struct CachedModelsEntry {
     snapshot: CatalogSnapshot,
+    token_fp: String,
     expires_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PoolSignature {
+    key: String,
+    fp: String,
 }
 
 #[derive(Debug, Default)]
 struct RegistryState {
     by_uid: HashMap<String, CachedModelsEntry>,
     active: CatalogSnapshot,
+    active_pool_key: Option<String>,
+    active_pool_fp: Option<String>,
     last_empty_fetch_at: Option<Instant>,
+    last_empty_pool_fp: Option<String>,
+}
+
+fn token_digest(token: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in token.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ u64::from(b);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn pool_signature_from_candidates(candidates: &[(String, Value, String, bool)]) -> PoolSignature {
+    if candidates.is_empty() {
+        return PoolSignature {
+            key: "default".to_owned(),
+            fp: "default".to_owned(),
+        };
+    }
+    let mut entries: Vec<(String, &'static str, String)> = candidates
+        .iter()
+        .map(|(uid, _, token, is_intl)| {
+            let key_uid = if uid.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                uid.trim().to_owned()
+            };
+            let r = if *is_intl { "i" } else { "c" };
+            (key_uid, r, token_digest(token))
+        })
+        .collect();
+    // Canonical sorted order keeps PoolSignature invariant across roundrobin/failover
+    // active_uid rotations inside the same account pool, while still invalidating on
+    // add/remove, region change, eligibility change, or token re-authorization.
+    entries.sort();
+    let mut key_parts = Vec::with_capacity(entries.len());
+    let mut fp_parts = Vec::with_capacity(entries.len());
+    for (uid, r, digest) in entries {
+        key_parts.push(format!("{uid}:{r}"));
+        fp_parts.push(format!("{uid}:{r}:{digest}"));
+    }
+    PoolSignature {
+        key: key_parts.join("|"),
+        fp: fp_parts.join("|"),
+    }
 }
 
 fn merge_region_windows(
@@ -294,7 +350,101 @@ impl ModelRegistry {
         (None, Vec::new(), HashMap::new())
     }
 
+    fn current_pool_signature(&self) -> PoolSignature {
+        let mut active_map_uid = String::new();
+        let mut active_pushed_uid: Option<String> = None;
+        let mut candidates: Vec<(String, Value, String, bool)> = Vec::new();
+
+        if let Ok(peek) = self.cred.peek_active_session() {
+            active_map_uid = self.cred.read_all_accounts(false).0;
+            let peek_uid = peek
+                .get("account")
+                .and_then(|a| a.get("uid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&active_map_uid)
+                .to_owned();
+            let elig_key = if !active_map_uid.is_empty() {
+                active_map_uid.as_str()
+            } else {
+                peek_uid.as_str()
+            };
+            let auth = peek.get("auth").cloned().unwrap_or(Value::Null);
+            let token = auth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if self.is_catalog_candidate_eligible(elig_key, &peek)
+                && (!token.is_empty() || self.endpoint_overrides.is_some())
+            {
+                let is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
+                active_pushed_uid = Some(peek_uid.clone());
+                candidates.push((peek_uid, auth, token, is_intl));
+            }
+        }
+
+        let mut others: Vec<(String, Value)> = self.cred.list_all_accounts();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (uid, sess) in others {
+            if !active_map_uid.is_empty() && uid == active_map_uid && active_pushed_uid.is_some() {
+                continue;
+            }
+            if !self.is_catalog_candidate_eligible(&uid, &sess) {
+                continue;
+            }
+            let auth = sess.get("auth").cloned().unwrap_or(Value::Null);
+            let token = auth
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if token.is_empty() && self.endpoint_overrides.is_none() {
+                continue;
+            }
+            let eff_uid = sess
+                .get("account")
+                .and_then(|a| a.get("uid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&uid)
+                .to_owned();
+            if active_pushed_uid.as_deref() == Some(eff_uid.as_str()) {
+                continue;
+            }
+            let is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
+            candidates.push((eff_uid, auth, token, is_intl));
+        }
+        pool_signature_from_candidates(&candidates)
+    }
+
+    fn sync_active_snapshot_for_pool(&self) -> (PoolSignature, bool) {
+        let sig = self.current_pool_signature();
+        let mut guard = self.state.lock();
+        if guard.active_pool_fp.as_deref() == Some(sig.fp.as_str()) {
+            return (sig, !guard.active.regions.is_empty());
+        }
+        if let Some(entry) = guard.by_uid.get(&sig.key) {
+            if entry.token_fp == sig.fp
+                && !entry.snapshot.models.is_empty()
+                && entry.expires_at.is_some_and(|exp| Instant::now() < exp)
+            {
+                let snap = entry.snapshot.clone();
+                let has_regions = !snap.regions.is_empty();
+                guard.active = snap;
+                guard.active_pool_key = Some(sig.key.clone());
+                guard.active_pool_fp = Some(sig.fp.clone());
+                return (sig, has_regions);
+            }
+        }
+        guard.active = CatalogSnapshot::default();
+        guard.active_pool_key = None;
+        guard.active_pool_fp = None;
+        (sig, false)
+    }
+
     pub fn model_region_scope(&self, model_id: &str) -> ModelRegionScope {
+        let _ = self.sync_active_snapshot_for_pool();
         let guard = self.state.lock();
         if let Some(flags) = guard.active.regions.get(model_id) {
             return flags.scope();
@@ -309,21 +459,25 @@ impl ModelRegistry {
     }
 
     pub fn has_cached_regions(&self) -> bool {
-        !self.state.lock().active.regions.is_empty()
+        self.sync_active_snapshot_for_pool().1
     }
 
     pub async fn warm_regions_if_needed(&self) {
         if self.endpoint_overrides.is_some() {
             return;
         }
+        let (sig, has_regions) = self.sync_active_snapshot_for_pool();
+        if has_regions {
+            return;
+        }
         let should_fetch = {
             let guard = self.state.lock();
-            if !guard.active.regions.is_empty() {
-                false
-            } else {
+            if guard.last_empty_pool_fp.as_deref() == Some(sig.fp.as_str()) {
                 guard
                     .last_empty_fetch_at
                     .is_none_or(|t| t.elapsed() >= EMPTY_REGION_WARM_BACKOFF)
+            } else {
+                true
             }
         };
         if should_fetch {
@@ -338,6 +492,7 @@ impl ModelRegistry {
         intl_only: Vec<&str>,
         dual: Vec<&str>,
     ) {
+        let sig = self.current_pool_signature();
         let mut guard = self.state.lock();
         for m in cn_only {
             guard
@@ -357,6 +512,8 @@ impl ModelRegistry {
                 .regions
                 .insert(m.to_owned(), ModelRegionFlags { in_cn: true, in_intl: true });
         }
+        guard.active_pool_key = Some(sig.key);
+        guard.active_pool_fp = Some(sig.fp);
     }
 
     pub async fn fetch_remote_models(&self) -> Vec<String> {
@@ -367,7 +524,6 @@ impl ModelRegistry {
         let mut active_map_uid = String::new();
         let mut active_is_intl = false;
         let mut active_pushed_uid: Option<String> = None;
-        let mut pool_key_parts = Vec::new();
         let mut enabled_candidates: Vec<(String, Value, String, bool)> = Vec::new();
 
         // Check eligibility on peeked session BEFORE get_active_session() so disabled or
@@ -407,12 +563,6 @@ impl ModelRegistry {
                     if self.is_catalog_candidate_eligible(elig_key, &sess)
                         && (!token.is_empty() || self.endpoint_overrides.is_some())
                     {
-                        let key_uid = if eff_uid.trim().is_empty() {
-                            "default"
-                        } else {
-                            eff_uid.trim()
-                        };
-                        pool_key_parts.push(format!("{key_uid}:{}", if active_is_intl { "i" } else { "c" }));
                         active_pushed_uid = Some(eff_uid.clone());
                         enabled_candidates.push((eff_uid, auth, token, active_is_intl));
                     }
@@ -450,26 +600,28 @@ impl ModelRegistry {
                 continue;
             }
             let is_intl = upstream_base_for(&auth) == UPSTREAM_BASE_INTL;
-            pool_key_parts.push(format!("{eff_uid}:{}", if is_intl { "i" } else { "c" }));
             enabled_candidates.push((eff_uid, auth, token, is_intl));
         }
 
-        let cache_key = if pool_key_parts.is_empty() {
-            "default".to_owned()
-        } else {
-            pool_key_parts.join("|")
-        };
+        let sig = pool_signature_from_candidates(&enabled_candidates);
         let cached_snapshot = {
             let mut guard = self.state.lock();
-            if let Some(entry) = guard.by_uid.get(&cache_key) {
+            if let Some(entry) = guard.by_uid.get(&sig.key) {
                 let snap = entry.snapshot.clone();
-                if !snap.models.is_empty()
+                if entry.token_fp == sig.fp
+                    && !snap.models.is_empty()
                     && entry.expires_at.is_some_and(|exp| Instant::now() < exp)
                 {
                     guard.active = snap.clone();
+                    guard.active_pool_key = Some(sig.key.clone());
+                    guard.active_pool_fp = Some(sig.fp.clone());
                     return snap;
                 }
-                snap
+                if entry.token_fp == sig.fp {
+                    snap
+                } else {
+                    CatalogSnapshot::default()
+                }
             } else {
                 CatalogSnapshot::default()
             }
@@ -478,7 +630,10 @@ impl ModelRegistry {
         if enabled_candidates.is_empty() {
             let mut guard = self.state.lock();
             guard.active = cached_snapshot.clone();
+            guard.active_pool_key = Some(sig.key);
+            guard.active_pool_fp = Some(sig.fp.clone());
             guard.last_empty_fetch_at = Some(Instant::now());
+            guard.last_empty_pool_fp = Some(sig.fp);
             return cached_snapshot;
         }
 
@@ -505,11 +660,15 @@ impl ModelRegistry {
                     };
                     let mut guard = self.state.lock();
                     guard.active = snapshot.clone();
+                    guard.active_pool_key = Some(sig.key.clone());
+                    guard.active_pool_fp = Some(sig.fp.clone());
                     guard.last_empty_fetch_at = None;
+                    guard.last_empty_pool_fp = None;
                     guard.by_uid.insert(
-                        cache_key,
+                        sig.key,
                         CachedModelsEntry {
                             snapshot: snapshot.clone(),
+                            token_fp: sig.fp,
                             expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                         },
                     );
@@ -518,7 +677,10 @@ impl ModelRegistry {
             }
             let mut guard = self.state.lock();
             guard.active = cached_snapshot.clone();
+            guard.active_pool_key = Some(sig.key);
+            guard.active_pool_fp = Some(sig.fp.clone());
             guard.last_empty_fetch_at = Some(Instant::now());
+            guard.last_empty_pool_fp = Some(sig.fp);
             return cached_snapshot;
         }
 
@@ -569,11 +731,15 @@ impl ModelRegistry {
             };
             let mut guard = self.state.lock();
             guard.active = snapshot.clone();
+            guard.active_pool_key = Some(sig.key.clone());
+            guard.active_pool_fp = Some(sig.fp.clone());
             guard.last_empty_fetch_at = None;
+            guard.last_empty_pool_fp = None;
             guard.by_uid.insert(
-                cache_key,
+                sig.key,
                 CachedModelsEntry {
                     snapshot: snapshot.clone(),
+                    token_fp: sig.fp,
                     expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                 },
             );
@@ -581,11 +747,15 @@ impl ModelRegistry {
         }
         let mut guard = self.state.lock();
         guard.active = cached_snapshot.clone();
+        guard.active_pool_key = Some(sig.key);
+        guard.active_pool_fp = Some(sig.fp.clone());
         guard.last_empty_fetch_at = Some(Instant::now());
+        guard.last_empty_pool_fp = Some(sig.fp);
         cached_snapshot
     }
 
     pub fn reported_context_length(&self, model_id: &str) -> Option<u64> {
+        let _ = self.sync_active_snapshot_for_pool();
         self.state
             .lock()
             .active
@@ -918,6 +1088,7 @@ mod tests {
         let reg = ModelRegistry::new(stor, cred);
 
         {
+            let sig = reg.current_pool_signature();
             let mut regions = HashMap::new();
             regions.insert("cn-only-m".into(), ModelRegionFlags { in_cn: true, in_intl: false });
             regions.insert("intl-only-m".into(), ModelRegionFlags { in_cn: false, in_intl: true });
@@ -930,10 +1101,13 @@ mod tests {
             };
             let mut guard = reg.state.lock();
             guard.active = snapshot.clone();
+            guard.active_pool_key = Some(sig.key.clone());
+            guard.active_pool_fp = Some(sig.fp.clone());
             guard.by_uid.insert(
-                "intl-u1:i|cn-u1:c".into(),
+                sig.key,
                 CachedModelsEntry {
                     snapshot,
+                    token_fp: sig.fp,
                     expires_at: Some(Instant::now() + MODELS_CACHE_TTL),
                 },
             );
@@ -1307,6 +1481,141 @@ mod tests {
             hit_tokens.lock().is_empty(),
             "ineligible active/other accounts must never be probed, got {:?}",
             *hit_tokens.lock()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_snapshot_invalidates_or_switches_when_account_pool_changes() {
+        let dir = std::env::temp_dir().join(format!("wb2a_mod_pool_inv_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_pool = |active: &str, accounts: Value| {
+            std::fs::write(
+                dir.join("accounts.json"),
+                json!({ "active_uid": active, "accounts": accounts }).to_string(),
+            )
+            .unwrap();
+        };
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cn = Arc::clone(&hits);
+        let app = Router::new()
+            .route(
+                "/v2/enterprises/personal/models",
+                get(move |headers: axum::http::HeaderMap| {
+                    let hits_cn = Arc::clone(&hits_cn);
+                    async move {
+                        hits_cn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let uid = headers.get("x-user-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if uid == "cn-a" {
+                            Json(json!({"code": 0, "data": {"models": [{"id": "cn-only-a"}]}}))
+                        } else {
+                            Json(json!({"code": 0, "data": {"models": [{"id": "shared-b"}]}}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v3/config",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let uid = headers.get("x-user-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if uid == "intl-a" {
+                        Json(json!({"code": 0, "data": {"models": [{"id": "intl-only-a"}]}}))
+                    } else {
+                        Json(json!({"code": 0, "data": {"models": [{"id": "shared-b"}]}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let base = format!("http://{addr}");
+        let reg = ModelRegistry::new(stor, cred).with_region_base_overrides(base.clone(), base);
+
+        let exp = 9_999_999_999_999i64;
+        // Pool A loads catalog.
+        write_pool(
+            "cn-a",
+            json!({
+                "cn-a": {"auth": {"accessToken": "tok-ca", "domain": "www.codebuddy.cn", "expiresAt": exp}, "account": {"uid": "cn-a"}},
+                "intl-a": {"auth": {"accessToken": "tok-ia", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp}, "account": {"uid": "intl-a"}}
+            }),
+        );
+        let _ = reg.fetch_remote_models().await;
+        assert!(reg.has_cached_regions());
+        assert_eq!(reg.model_region_scope("cn-only-a"), ModelRegionScope::CnOnly);
+
+        // Rotating active_uid within the same pool (e.g. roundrobin/failover) must keep snapshot valid.
+        write_pool(
+            "intl-a",
+            json!({
+                "cn-a": {"auth": {"accessToken": "tok-ca", "domain": "www.codebuddy.cn", "expiresAt": exp}, "account": {"uid": "cn-a"}},
+                "intl-a": {"auth": {"accessToken": "tok-ia", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp}, "account": {"uid": "intl-a"}}
+            }),
+        );
+        assert!(reg.has_cached_regions(), "active_uid rotation inside same pool must not invalidate active snapshot");
+        assert_eq!(reg.model_region_scope("cn-only-a"), ModelRegionScope::CnOnly);
+
+        // Switch to Pool B without calling /v1/models: stale Pool A active snapshot must invalidate.
+        write_pool(
+            "cn-b",
+            json!({
+                "cn-b": {"auth": {"accessToken": "tok-cb", "domain": "www.codebuddy.cn", "expiresAt": exp}, "account": {"uid": "cn-b"}},
+                "intl-b": {"auth": {"accessToken": "tok-ib", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp}, "account": {"uid": "intl-b"}}
+            }),
+        );
+        assert!(
+            !reg.has_cached_regions(),
+            "active snapshot from Pool A must not report cached regions for unseen Pool B"
+        );
+        assert_eq!(
+            reg.model_region_scope("cn-only-a"),
+            ModelRegionScope::Any,
+            "stale Pool A CnOnly scope must not leak into unseen Pool B"
+        );
+        reg.warm_regions_if_needed().await;
+        assert!(reg.has_cached_regions());
+        assert_eq!(reg.model_region_scope("shared-b"), ModelRegionScope::Any);
+        let hits_after_b = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hits_after_b, 2, "Pool B warm must fetch once");
+
+        // Switch back to Pool A: must reuse Pool A's cached snapshot without hitting upstream.
+        write_pool(
+            "cn-a",
+            json!({
+                "cn-a": {"auth": {"accessToken": "tok-ca", "domain": "www.codebuddy.cn", "expiresAt": exp}, "account": {"uid": "cn-a"}},
+                "intl-a": {"auth": {"accessToken": "tok-ia", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp}, "account": {"uid": "intl-a"}}
+            }),
+        );
+        assert!(reg.has_cached_regions());
+        assert_eq!(reg.model_region_scope("cn-only-a"), ModelRegionScope::CnOnly);
+        reg.warm_regions_if_needed().await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_after_b,
+            "switching back to cached Pool A must not re-fetch upstream"
+        );
+
+        // Re-auth on Pool A (same UID, new accessToken): must invalidate active snapshot.
+        write_pool(
+            "cn-a",
+            json!({
+                "cn-a": {"auth": {"accessToken": "tok-ca-reauth", "domain": "www.codebuddy.cn", "expiresAt": exp}, "account": {"uid": "cn-a"}},
+                "intl-a": {"auth": {"accessToken": "tok-ia", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp}, "account": {"uid": "intl-a"}}
+            }),
+        );
+        assert!(
+            !reg.has_cached_regions(),
+            "re-authorized token on same UID must invalidate stale active snapshot"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

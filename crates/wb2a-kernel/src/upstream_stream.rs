@@ -1,5 +1,6 @@
 //! Upstream SSE pass-through streaming, observation window, and usage accounting.
 
+use crate::models::ModelRegionScope;
 use crate::rotator::failover_jitter;
 use crate::storage::{
     now_epoch_secs_f64, truncate_text, LogLevel, SnapshotContext, StorageService, UsageWriteParams,
@@ -552,6 +553,7 @@ pub async fn spawn_stream_upstream(
     initial_uid: String,
     initial_headers: HeaderMap,
     probe_acquired: bool,
+    region_scope: ModelRegionScope,
     snap_ctx: SnapshotContext,
     rid: String,
     t0: f64,
@@ -590,6 +592,7 @@ pub async fn spawn_stream_upstream(
             prep,
             initial_uid,
             initial_headers,
+            region_scope,
             snap_ctx,
             rid,
             t0,
@@ -621,13 +624,20 @@ async fn drive_passthrough_stream(
     prep: PreparedRequest,
     initial_uid: String,
     initial_headers: HeaderMap,
+    region_scope: ModelRegionScope,
     snap_ctx: SnapshotContext,
     rid: String,
     t0: f64,
     sink: &mut StreamSink,
 ) -> bool {
     let model_name = prep.model_name;
-    let mut st = AttemptState::new(initial_uid, initial_headers, prep.body, model_name.clone());
+    let mut st = AttemptState::new(
+        initial_uid,
+        initial_headers,
+        prep.body,
+        model_name.clone(),
+        region_scope,
+    );
     let mut usage_guard = UsageRecordGuard::new(
         Arc::clone(&ctx.storage),
         snap_ctx,
@@ -874,9 +884,10 @@ async fn drive_passthrough_stream(
             if attempt + 1 < max_attempts {
                 if let Some((nu, nh)) = ctx
                     .rotator
-                    .record_failure_and_failover(
+                    .record_failure_and_failover_with_scope(
                         &st.uid,
                         &model_name,
+                        st.region_scope,
                         502,
                         "upstream returned an empty stream",
                         Some(attempt),

@@ -1,5 +1,6 @@
 //! Upstream SSE stream aggregator (`collect_stream`) and non-streaming retry engine.
 
+use crate::models::ModelRegionScope;
 use crate::rotator::failover_jitter;
 use crate::storage::{
     now_epoch_secs_f64, LogLevel, SnapshotContext, StorageService, UsageWriteParams,
@@ -518,6 +519,7 @@ pub async fn execute_collected_completion(
     initial_uid: String,
     initial_headers: HeaderMap,
     probe_acquired: bool,
+    region_scope: ModelRegionScope,
     snap_ctx: &SnapshotContext,
     rid: &str,
     t0: f64,
@@ -529,7 +531,13 @@ pub async fn execute_collected_completion(
         &initial_uid,
         probe_acquired,
     );
-    let mut st = AttemptState::new(initial_uid, initial_headers, prep.body, model_name.clone());
+    let mut st = AttemptState::new(
+        initial_uid,
+        initial_headers,
+        prep.body,
+        model_name.clone(),
+        region_scope,
+    );
     let max_attempts = ctx.rotator.get_retry_budget(&model_name, None) + 1;
     let mut blank_retries = 0usize;
     let read_timeout = Duration::from_secs_f64(ctx.cfg.read_timeout_secs.max(1.0));

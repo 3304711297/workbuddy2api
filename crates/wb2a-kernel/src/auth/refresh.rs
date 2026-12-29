@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use wb2a_types::accounts::upstream_base_for;
+use wb2a_types::accounts::{is_account_session_eligible, upstream_base_for};
 
 use crate::storage::{now_epoch_ms, LogLevel};
 
@@ -216,6 +216,9 @@ impl CredentialManager {
         if session_has_encrypted_envelope(&sess) {
             return Err(format!("账号 {uid} 凭据解密失败：仍存在未解密的 $wbEncrypted 信封"));
         }
+        if !is_account_session_eligible(&sess) {
+            return Err(format!("账号 {uid} 已禁用或授权已失效"));
+        }
         let mut auth = sess.get("auth").cloned().unwrap_or(Value::Null);
         let expires_at = auth.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0);
         if expires_at > 0.0 && auth_is_expired(&auth) {
@@ -233,6 +236,9 @@ impl CredentialManager {
                 }
                 if session_has_encrypted_envelope(fresh) {
                     return Err(format!("账号 {uid} 凭据解密失败：仍存在未解密的 $wbEncrypted 信封"));
+                }
+                if !is_account_session_eligible(fresh) {
+                    return Err(format!("账号 {uid} 已禁用或授权已失效"));
                 }
                 sess = fresh.clone();
                 auth = sess.get("auth").cloned().unwrap_or(Value::Null);

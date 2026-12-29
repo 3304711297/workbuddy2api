@@ -6,7 +6,7 @@ use crate::middleware::{
     origin_guard_middleware, parse_allowed_origins, request_body_limit_middleware,
     restriction_hold_middleware,
 };
-use crate::models::ModelRegistry;
+use crate::models::{ModelRegionScope, ModelRegistry};
 use crate::pacer::RequestPacer;
 use crate::rotator::{all_cooldown_response_parts, AccountRotator, RotatorError, SelectOutcome};
 use crate::routes_api::{
@@ -219,7 +219,7 @@ async fn select_for_request(
     model_name: &str,
     region_model: &str,
     protocol: &str,
-) -> Result<(String, reqwest::header::HeaderMap, bool), Box<Response>> {
+) -> Result<(String, reqwest::header::HeaderMap, bool, ModelRegionScope), Box<Response>> {
     state
         .rotator
         .sync_config(&state.config.rotate_mode, state.config.rotate_count);
@@ -245,7 +245,7 @@ async fn select_for_request(
             uid,
             headers,
             probe_acquired,
-        }) => Ok((uid, headers, probe_acquired)),
+        }) => Ok((uid, headers, probe_acquired, scope)),
         Ok(SelectOutcome::AllCooldownBusy) => Err(Box::new(all_cooldown_response(protocol, model_name))),
         Ok(SelectOutcome::RestrictionHold { remain_secs }) => {
             let path = if protocol == "anthropic" {
@@ -352,7 +352,7 @@ pub async fn chat_completions(
         .storage
         .write_payload_log(&format!("[{rid}] ── REQUEST BODY (发往后端) ──\n{}", prep.body));
 
-    let (uid, up_hdrs, probe_acquired) =
+    let (uid, up_hdrs, probe_acquired, region_scope) =
         match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "openai")
             .await
         {
@@ -370,6 +370,7 @@ pub async fn chat_completions(
             uid,
             up_hdrs,
             probe_acquired,
+            region_scope,
             snap_ctx,
             rid,
             t0,
@@ -385,6 +386,7 @@ pub async fn chat_completions(
             uid,
             up_hdrs,
             probe_acquired,
+            region_scope,
             snap_ctx,
             rid,
             t0,
@@ -402,6 +404,7 @@ pub async fn chat_completions(
         uid,
         up_hdrs,
         probe_acquired,
+        region_scope,
         &snap_ctx,
         &rid,
         t0,
@@ -493,7 +496,7 @@ pub async fn anthropic_messages(
         ),
     );
 
-    let (uid, up_hdrs, probe_acquired) =
+    let (uid, up_hdrs, probe_acquired, region_scope) =
         match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "anthropic")
             .await
         {
@@ -514,6 +517,7 @@ pub async fn anthropic_messages(
             uid,
             up_hdrs,
             probe_acquired,
+            region_scope,
             snap_ctx,
             rid,
             t0,
@@ -534,6 +538,7 @@ pub async fn anthropic_messages(
         uid,
         up_hdrs,
         probe_acquired,
+        region_scope,
         &snap_ctx,
         &rid,
         t0,
@@ -672,7 +677,7 @@ pub async fn openai_responses(
         ),
     );
 
-    let (uid, up_hdrs, probe_acquired) =
+    let (uid, up_hdrs, probe_acquired, region_scope) =
         match select_for_request(&state, &headers, &prep.model_name, &prep.mapped_model, "openai")
             .await
         {
@@ -696,6 +701,7 @@ pub async fn openai_responses(
             uid,
             up_hdrs,
             probe_acquired,
+            region_scope,
             snap_ctx,
             rid,
             t0,
@@ -718,6 +724,7 @@ pub async fn openai_responses(
         uid,
         up_hdrs,
         probe_acquired,
+        region_scope,
         &snap_ctx,
         &rid,
         t0,
@@ -853,10 +860,305 @@ mod tests {
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-workbuddy-account", HeaderValue::from_static("u_intl"));
         // Simulate fast_mode remapping "auto" -> "fast-model" (CN-only).
-        let (uid, _, _) = select_for_request(&state, &hdrs, "auto", "fast-model", "openai")
+        let (uid, _, _, scope) = select_for_request(&state, &hdrs, "auto", "fast-model", "openai")
             .await
             .expect("mapped CN-only model must route to CN even when header asks for Intl");
         assert_eq!(uid, "u_cn");
+        assert_eq!(scope, ModelRegionScope::CnOnly);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_fast_mode_failover_preserves_region_scope_across_all_three_paths() {
+        use axum::body::to_bytes;
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("wb2a_srv_fo_reg_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exp = chrono::Utc::now().timestamp_millis() + 86_400_000;
+        let write_accounts = |active: &str| {
+            std::fs::write(
+                dir.join("accounts.json"),
+                json!({
+                    "active_uid": active,
+                    "accounts": {
+                        "u_cn1": {
+                            "auth": {"accessToken": "tok-cn1", "domain": "www.codebuddy.cn", "expiresAt": exp},
+                            "account": {"uid": "u_cn1", "nickname": "CN1"}
+                        },
+                        "u_cn2": {
+                            "auth": {"accessToken": "tok-cn2", "domain": "www.codebuddy.cn", "expiresAt": exp},
+                            "account": {"uid": "u_cn2", "nickname": "CN2"}
+                        },
+                        "u_intl1": {
+                            "auth": {"accessToken": "tok-intl1", "realm": "global", "domain": "www.workbuddy.ai", "expiresAt": exp},
+                            "account": {"uid": "u_intl1", "nickname": "INTL1"}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_accounts("u_cn1");
+
+        // Mode 0: 429 then 401 (collected completion)
+        // Mode 1: 429 then empty 200 stream (normal SSE passthrough)
+        // Mode 2: 401 on IntlOnly safe stream
+        let scenario = Arc::new(AtomicUsize::new(0));
+        let seen_auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_auths);
+        let scen_srv = Arc::clone(&scenario);
+        let mock_app = Router::new().route(
+            "/v2/chat/completions",
+            post(move |headers: axum::http::HeaderMap| {
+                let seen_srv = Arc::clone(&seen_srv);
+                let scen_srv = Arc::clone(&scen_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let mode = scen_srv.load(Ordering::SeqCst);
+                    seen_srv.lock().push(auth.clone());
+                    match mode {
+                        0 => {
+                            if auth == "Bearer tok-cn1" {
+                                (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({"code": 14003, "msg": "busy"})),
+                                )
+                                    .into_response()
+                            } else {
+                                (
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(json!({"code": 401, "msg": "unauthorized"})),
+                                )
+                                    .into_response()
+                            }
+                        }
+                        1 => {
+                            if auth == "Bearer tok-cn1" {
+                                (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({"code": 14003, "msg": "busy"})),
+                                )
+                                    .into_response()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                                    "",
+                                )
+                                    .into_response()
+                            }
+                        }
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": 401, "msg": "unauthorized"})),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let stor = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&stor), turing, None));
+        let rotator = Arc::new(AccountRotator::new(
+            Some(Arc::clone(&cred)),
+            Some(Arc::clone(&stor)),
+            Arc::new(RateLimitStore::new()),
+            "failover",
+            1,
+        ));
+        let models = Arc::new(ModelRegistry::new(Arc::clone(&stor), Arc::clone(&cred)));
+        let cfg = KernelConfig {
+            upstream_override: Some(format!("http://{addr}")),
+            rotate_mode: "failover".to_owned(),
+            upstream: KernelUpstreamConfig {
+                upstream_override: Some(format!("http://{addr}")),
+                failover_jitter: false,
+                repair_stream_tools: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = AppState::new(
+            cfg,
+            crate::upstream_prep::build_streaming_http_client(10.0),
+            stor,
+            Arc::clone(&cred),
+            Arc::clone(&rotator),
+            Arc::clone(&models),
+            Arc::new(RequestPacer::new(4, 0.0, true)),
+        );
+
+        let fast_payload = json!({
+            "model": "auto",
+            "fast_mode": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        async fn make_prep(
+            state: &AppState,
+            fast_payload: &Value,
+            stream: bool,
+            with_tools: bool,
+        ) -> crate::upstream_prep::PreparedRequest {
+            let mut body = fast_payload.clone();
+            if stream {
+                body["stream"] = json!(true);
+            }
+            if with_tools {
+                body["tools"] = json!([{
+                    "type": "function",
+                    "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}
+                }]);
+            }
+            let prep = prepare_outbound_body(
+                &body,
+                None,
+                Some("auto"),
+                None,
+                false,
+                &state.ctx.cfg,
+                &state.storage,
+            )
+            .await;
+            assert_eq!(prep.model_name, "auto");
+            assert_eq!(prep.mapped_model, "fast-model");
+            prep
+        }
+
+        // Path 1: non-stream execute_collected_completion (fast-model = CnOnly)
+        models.set_regions_for_test(vec!["fast-model"], vec![], vec![]);
+        scenario.store(0, Ordering::SeqCst);
+        seen_auths.lock().clear();
+        let prep1 = make_prep(&state, &fast_payload, false, false).await;
+        let (uid1, hdr1, pr1, sc1) =
+            select_for_request(&state, &HeaderMap::new(), &prep1.model_name, &prep1.mapped_model, "openai")
+                .await
+                .unwrap();
+        assert_eq!(sc1, ModelRegionScope::CnOnly);
+        let snap = SnapshotContext {
+            endpoint: "/v1/chat/completions".to_owned(),
+            request_body: fast_payload.clone(),
+        };
+        let _ = execute_collected_completion(
+            &state.ctx,
+            ProtocolKind::OpenAi,
+            prep1,
+            uid1,
+            hdr1,
+            pr1,
+            sc1,
+            &snap,
+            "r1",
+            now_epoch_secs_f64(),
+        )
+        .await;
+        let hits1 = seen_auths.lock().clone();
+        assert!(hits1.contains(&"Bearer tok-cn1".to_owned()) && hits1.contains(&"Bearer tok-cn2".to_owned()), "expected CN failover, got {hits1:?}");
+        assert!(!hits1.contains(&"Bearer tok-intl1".to_owned()), "collected completion leaked auto+fast_mode to Intl: {hits1:?}");
+
+        // Path 2: normal SSE stream spawn_stream_upstream (429 -> u_cn2 -> empty stream; fast-model = CnOnly)
+        rotator.store().clear_account_cooldown("u_cn1", "auto", None);
+        rotator.store().clear_account_cooldown("u_cn2", "auto", None);
+        write_accounts("u_cn1");
+        scenario.store(1, Ordering::SeqCst);
+        seen_auths.lock().clear();
+        let prep2 = make_prep(&state, &fast_payload, true, false).await;
+        let (uid2, hdr2, pr2, sc2) =
+            select_for_request(&state, &HeaderMap::new(), &prep2.model_name, &prep2.mapped_model, "openai")
+                .await
+                .unwrap();
+        assert_eq!(sc2, ModelRegionScope::CnOnly);
+        let start2 = spawn_stream_upstream(
+            Arc::clone(&state.ctx),
+            prep2,
+            uid2,
+            hdr2,
+            pr2,
+            sc2,
+            snap.clone(),
+            "r2".to_owned(),
+            now_epoch_secs_f64(),
+            true,
+            StreamTransform::OpenAiPassthrough,
+        )
+        .await;
+        let _ = to_bytes(start2.body, 64 * 1024).await.unwrap();
+        let hits2 = seen_auths.lock().clone();
+        assert!(hits2.contains(&"Bearer tok-cn1".to_owned()) && hits2.contains(&"Bearer tok-cn2".to_owned()), "expected CN SSE failover, got {hits2:?}");
+        assert!(!hits2.contains(&"Bearer tok-intl1".to_owned()), "SSE stream leaked auto+fast_mode to Intl: {hits2:?}");
+
+        // Path 3: safe tool-repair stream spawn_safe_stream_upstream (fast-model = IntlOnly; 401 must not leak to CN)
+        rotator.store().clear_account_cooldown("u_cn1", "auto", None);
+        rotator.store().clear_account_cooldown("u_cn2", "auto", None);
+        rotator.store().clear_account_cooldown("u_intl1", "auto", None);
+        write_accounts("u_intl1");
+        let models_intl = Arc::new(ModelRegistry::new(Arc::clone(&state.storage), Arc::clone(&cred)));
+        models_intl.set_regions_for_test(vec![], vec!["fast-model"], vec![]);
+        let rotator_intl = Arc::new(
+            AccountRotator::new(
+                Some(Arc::clone(&cred)),
+                Some(Arc::clone(&state.storage)),
+                Arc::new(RateLimitStore::new()),
+                "failover",
+                1,
+            )
+            .with_model_registry(Arc::clone(&models_intl)),
+        );
+        let state_intl = AppState::new(
+            state.config.clone(),
+            crate::upstream_prep::build_streaming_http_client(10.0),
+            Arc::clone(&state.storage),
+            Arc::clone(&cred),
+            rotator_intl,
+            models_intl,
+            Arc::new(RequestPacer::new(4, 0.0, true)),
+        );
+        scenario.store(2, Ordering::SeqCst);
+        seen_auths.lock().clear();
+        let prep3 = make_prep(&state, &fast_payload, true, true).await;
+        let (uid3, hdr3, pr3, sc3) = select_for_request(
+            &state_intl,
+            &HeaderMap::new(),
+            &prep3.model_name,
+            &prep3.mapped_model,
+            "openai",
+        )
+        .await
+        .unwrap();
+        assert_eq!(uid3, "u_intl1");
+        assert_eq!(sc3, ModelRegionScope::IntlOnly);
+        let start3 = spawn_safe_stream_upstream(
+            Arc::clone(&state_intl.ctx),
+            prep3,
+            uid3,
+            hdr3,
+            pr3,
+            sc3,
+            snap,
+            "r3".to_owned(),
+            now_epoch_secs_f64(),
+        )
+        .await;
+        let _ = to_bytes(start3.body, 64 * 1024).await.unwrap();
+        let hits3 = seen_auths.lock().clone();
+        assert_eq!(hits3, vec!["Bearer tok-intl1".to_owned()], "safe stream leaked IntlOnly auto+fast_mode to CN: {hits3:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

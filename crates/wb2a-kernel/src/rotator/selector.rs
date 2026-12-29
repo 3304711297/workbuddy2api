@@ -11,6 +11,7 @@ use crate::auth::{credential_readiness, session_has_encrypted_envelope, Credenti
 use crate::classifier::REQUEST_RATE_CODES;
 use crate::models::{ModelRegionScope, ModelRegistry};
 use crate::storage::{LogLevel, StorageService};
+use wb2a_types::accounts::is_account_session_eligible;
 
 use super::cooldown::{format_local_day, parse_expiry_timestamp, prefix8, RateLimitStore};
 use super::restriction::account_realm;
@@ -101,7 +102,10 @@ impl AccountRotator {
     pub fn has_mixed_regions(&self) -> bool {
         let mut has_cn = false;
         let mut has_intl = false;
-        for (_, sess) in self.get_all_accounts() {
+        for (uid, sess) in self.get_all_accounts() {
+            if !is_account_session_eligible(&sess) || self.is_account_decrypt_failed(&uid, &sess) {
+                continue;
+            }
             if account_realm(&sess) == "global" {
                 has_intl = true;
             } else {
@@ -207,7 +211,8 @@ impl AccountRotator {
         model: &str,
         scope: ModelRegionScope,
     ) -> bool {
-        scope.allows_realm(account_realm(session))
+        is_account_session_eligible(session)
+            && scope.allows_realm(account_realm(session))
             && !self.is_account_decrypt_failed(uid, session)
             && !self.store.is_account_cooldown(uid, model)
             && !self.store.is_session_realm_paused(session)

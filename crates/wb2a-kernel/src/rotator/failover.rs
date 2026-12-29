@@ -12,6 +12,7 @@ use crate::classifier::{
 };
 use crate::models::ModelRegionScope;
 use crate::storage::LogLevel;
+use wb2a_types::accounts::is_account_session_eligible;
 
 use super::cooldown::{extract_err_code_str, prefix8};
 use super::restriction::{account_realm, restriction_scope_for_accounts};
@@ -59,7 +60,18 @@ impl AccountRotator {
                 scope.label()
             )));
         }
-        let unpaused_accs: Vec<(&str, &Value)> = scoped_accs
+        let eligible_accs: Vec<(&str, &Value)> = scoped_accs
+            .iter()
+            .copied()
+            .filter(|(_, session)| is_account_session_eligible(session))
+            .collect();
+        if !scoped_accs.is_empty() && eligible_accs.is_empty() {
+            return Err(RotatorError::NoCredentials(format!(
+                "当前没有可用的合格账号（模型 {model} 所属区域 {} 的账号均已禁用或授权失效）",
+                scope.label()
+            )));
+        }
+        let unpaused_accs: Vec<(&str, &Value)> = eligible_accs
             .iter()
             .copied()
             .filter(|(_, session)| !self.store.is_session_realm_paused(session))
@@ -76,6 +88,8 @@ impl AccountRotator {
             ));
         }
         let active_entry = all_accs.iter().find(|(u, _)| u == &active_uid);
+        let active_eligible =
+            active_entry.is_some_and(|(_, s)| is_account_session_eligible(s));
         let active_region_allowed = active_entry
             .is_some_and(|(_, s)| scope.allows_realm(account_realm(s)));
         let active_realm_paused = active_entry
@@ -84,7 +98,7 @@ impl AccountRotator {
             .is_some_and(|(u, s)| self.is_account_decrypt_failed(u, s));
         let active_unusable = active_realm_paused
             || active_decrypt_failed
-            || (!active_uid.is_empty() && !active_region_allowed);
+            || (!active_uid.is_empty() && (!active_eligible || !active_region_allowed));
         let candidates = self.get_candidate_uids_tiered_for_scope(model, scope);
         let top_tier = if candidates.is_empty() {
             Vec::new()
@@ -97,8 +111,8 @@ impl AccountRotator {
             let mut plan = SelectPlan::Active;
             let mut switch_to: Option<String> = None;
 
-            if !scoped_accs.is_empty() && unpaused_accs.is_empty() {
-                let min_remain = scoped_accs
+            if !eligible_accs.is_empty() && unpaused_accs.is_empty() {
+                let min_remain = eligible_accs
                     .iter()
                     .map(|(_, s)| self.store.restriction_pause_remaining(account_realm(s)))
                     .filter(|&r| r > 0.0)
@@ -321,6 +335,26 @@ impl AccountRotator {
         err_text: &str,
         attempt: Option<usize>,
     ) -> Option<(String, HeaderMap)> {
+        self.record_failure_and_failover_with_scope(
+            current_uid,
+            model,
+            self.model_region_scope(model),
+            status_code,
+            err_text,
+            attempt,
+        )
+        .await
+    }
+
+    pub async fn record_failure_and_failover_with_scope(
+        &self,
+        current_uid: &str,
+        model: &str,
+        scope: ModelRegionScope,
+        status_code: u16,
+        err_text: &str,
+        attempt: Option<usize>,
+    ) -> Option<(String, HeaderMap)> {
         if is_account_restriction(status_code, err_text) {
             let nick = self.nickname_for(current_uid);
             self.store
@@ -394,7 +428,7 @@ impl AccountRotator {
             }
 
             let mut candidates: Vec<String> = self
-                .get_candidate_uids_tiered(model)
+                .get_candidate_uids_tiered_for_scope(model, scope)
                 .into_iter()
                 .filter(|u| u != current_uid)
                 .collect();

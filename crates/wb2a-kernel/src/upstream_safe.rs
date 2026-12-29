@@ -1,5 +1,6 @@
 //! Tool-call repair streaming (`_safe_stream_upstream`): collect, validate `tool_calls`, pseudo-stream.
 
+use crate::models::ModelRegionScope;
 use crate::rotator::failover_jitter;
 use crate::storage::{LogLevel, SnapshotContext};
 use crate::stream_sink::{build_sse_response_headers, StreamSink, StreamTransform};
@@ -27,6 +28,7 @@ pub async fn spawn_safe_stream_upstream(
     initial_uid: String,
     initial_headers: HeaderMap,
     probe_acquired: bool,
+    region_scope: ModelRegionScope,
     snap_ctx: SnapshotContext,
     rid: String,
     t0: f64,
@@ -60,7 +62,13 @@ pub async fn spawn_safe_stream_upstream(
             return;
         };
 
-        let mut st = AttemptState::new(initial_uid, initial_headers, prep.body, model_name.clone());
+        let mut st = AttemptState::new(
+            initial_uid,
+            initial_headers,
+            prep.body,
+            model_name.clone(),
+            region_scope,
+        );
         let mut usage_guard = UsageRecordGuard::new(
             Arc::clone(&ctx.storage),
             snap_ctx,
