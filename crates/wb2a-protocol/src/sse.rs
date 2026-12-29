@@ -89,6 +89,24 @@ pub fn sanitize_delta_obj(obj: &Value) -> (bool, Value) {
                     }
                 }
 
+                // Upstream PR #276 (niyouqianma/workbuddy2api-hub): omit empty `function.name: ""`
+                // placeholders in streaming `tool_calls` deltas so clients do not overwrite an
+                // already received tool name while keeping index/id/arguments intact.
+                if !drop_delta {
+                    if let Some(Value::Array(tool_calls)) = new_delta.get_mut("tool_calls") {
+                        for tc in tool_calls.iter_mut() {
+                            if let Some(fn_obj) =
+                                tc.get_mut("function").and_then(Value::as_object_mut)
+                            {
+                                if fn_obj.get("name").and_then(Value::as_str) == Some("") {
+                                    fn_obj.remove("name");
+                                    delta_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if drop_delta {
                     let has_finish = ch_obj
                         .get("finish_reason")
@@ -368,6 +386,43 @@ mod tests {
         let (changed_u, fixed_u) = sanitize_delta_obj(&usage_tail);
         assert!(changed_u);
         assert_eq!(fixed_u["choices"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sanitize_delta_omits_only_empty_tool_call_function_names() {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        { "index": 0, "id": "call_1", "function": { "name": "", "arguments": "{\"a\":" } },
+                        { "index": 1, "id": "call_2", "function": { "name": "read_file", "arguments": "{}" } }
+                    ]
+                }
+            }]
+        });
+        let (changed, cleaned) = sanitize_delta_obj(&chunk);
+        assert!(changed);
+        let tcs = cleaned["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["index"], 0);
+        assert_eq!(tcs[0]["id"], "call_1");
+        assert!(tcs[0]["function"].get("name").is_none());
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"a\":");
+        assert_eq!(tcs[1]["function"]["name"], "read_file");
+        assert_eq!(tcs[1]["function"]["arguments"], "{}");
+
+        let clean_only_non_empty = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        { "index": 0, "function": { "name": "bash", "arguments": "{}" } }
+                    ]
+                }
+            }]
+        });
+        assert!(!sanitize_delta_obj(&clean_only_non_empty).0);
     }
 
     #[test]
