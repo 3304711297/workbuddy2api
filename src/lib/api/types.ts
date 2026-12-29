@@ -24,6 +24,7 @@ export interface AppConfig {
   snapshots_keep: number;
   device_token_intl: boolean;
   session_heartbeat: boolean;
+  deepseek_pad_system: boolean;
 }
 
 export interface LoginState {

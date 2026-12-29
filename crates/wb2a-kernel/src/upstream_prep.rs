@@ -12,7 +12,8 @@ use std::time::Duration;
 use uuid::Uuid;
 use wb2a_protocol::anthropic::req::strip_anthropic_sidecar;
 use wb2a_protocol::chat::{
-    ensure_intl_system, harden_tools_schema, normalize_message_content, repack_tool_result_blocks,
+    ensure_deepseek_system_padding, ensure_intl_system, harden_tools_schema,
+    normalize_message_content, repack_tool_result_blocks,
 };
 use wb2a_protocol::desensitize::desensitize_body;
 use wb2a_protocol::thinking::{backfill_reasoning_content, inject_thinking};
@@ -253,6 +254,14 @@ pub async fn prepare_outbound_body(
     inject_thinking(&mut body);
     backfill_reasoning_content(&mut body);
     apply_custom_model_settings(&mut body, storage, &model_name, &mapped_model);
+    let pad_deepseek = storage
+        .load_app_settings(false)
+        .get("deepseek_pad_system")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if pad_deepseek {
+        ensure_deepseek_system_padding(&mut body, &mapped_model);
+    }
 
     PreparedRequest {
         body,
@@ -456,6 +465,76 @@ mod tests {
         assert_eq!(msgs[1]["content"], json!(""));
         assert_eq!(msgs[2]["content"], json!(""));
         assert_eq!(msgs[3]["content"], json!([{ "type": "text", "text": "keep" }]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_outbound_body_pads_deepseek_only_when_toggle_enabled_and_skips_intl_fallback() {
+        let dir = std::env::temp_dir().join(format!("wb2a_dspad_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        });
+        let payload = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "Hi" }]
+        });
+
+        // Default (settings.json missing -> disabled)
+        let off = prepare_outbound_body(
+            &payload,
+            Some(&payload),
+            Some("deepseek-v4.1-flash"),
+            None,
+            false,
+            &KernelUpstreamConfig::default(),
+            &storage,
+        )
+        .await;
+        assert_eq!(off.body["messages"].as_array().unwrap().len(), 1);
+
+        // Hot-reload enabled
+        std::fs::write(dir.join("settings.json"), r#"{"deepseek_pad_system":true}"#).unwrap();
+        let mut on = prepare_outbound_body(
+            &payload,
+            Some(&payload),
+            Some("deepseek-v4.1-flash"),
+            None,
+            false,
+            &KernelUpstreamConfig::default(),
+            &storage,
+        )
+        .await;
+        let mut intl_headers = HeaderMap::new();
+        intl_headers.insert("x-domain", "www.workbuddy.ai".parse().unwrap());
+        ensure_intl_system_for_headers(&mut on.body, &intl_headers);
+        let msgs = on.body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], json!("system"));
+        assert_eq!(
+            msgs[0]["content"],
+            json!(wb2a_protocol::chat::DEEPSEEK_SYSTEM_PAD)
+        );
+        assert_eq!(msgs[1]["content"], json!("Hi"));
+
+        // Unaffected model stays untouched even when toggle is enabled
+        let pro_payload = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{ "role": "user", "content": "Hi" }]
+        });
+        let pro = prepare_outbound_body(
+            &pro_payload,
+            Some(&pro_payload),
+            Some("deepseek-v4-pro"),
+            None,
+            false,
+            &KernelUpstreamConfig::default(),
+            &storage,
+        )
+        .await;
+        assert_eq!(pro.body["messages"].as_array().unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

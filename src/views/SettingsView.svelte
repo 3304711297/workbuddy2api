@@ -245,6 +245,21 @@
     }
   }
 
+  async function toggleDeepseekPadSystem(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ok = await settings.persist({ deepseek_pad_system: el.checked });
+    if (ok) {
+      toast.push(
+        el.checked
+          ? '已开启 DeepSeek 短 system 自动补长（即时生效）'
+          : '已关闭 DeepSeek 短 system 自动补长（即时生效）',
+        'success'
+      );
+    } else {
+      el.checked = settings.cfg.deepseek_pad_system;
+    }
+  }
+
   async function changeModelListMode(e: Event) {
     const el = e.currentTarget as HTMLSelectElement;
     const mode = el.value as ModelListMode;
@@ -575,6 +590,24 @@
             type="checkbox"
             checked={settings.cfg.session_heartbeat}
             onchange={(e) => void toggleSessionHeartbeat(e)}
+          />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
+      <div class="form-row">
+        <label for="chk-deepseek-pad-system" class="form-info">
+          <div class="form-label">DeepSeek 短 system 自动补长（即时生效）</div>
+          <div class="form-hint">
+            默认关闭：开启后仅对受 1214 短 system 乱码影响的模型（<code>deepseek-v4.1-flash</code> / <code>deepseek-v4.1-flash-sg</code> / <code>deepseek-v4-flash</code>）在开头 <code>system</code>/<code>developer</code> 块不足约 270 token 时追加一段中性指令（不改原有消息；会额外增加约 270 input tokens 且回复可能略微变短）。
+          </div>
+        </label>
+        <label class="switch">
+          <input
+            id="chk-deepseek-pad-system"
+            type="checkbox"
+            checked={settings.cfg.deepseek_pad_system}
+            onchange={(e) => void toggleDeepseekPadSystem(e)}
           />
           <span class="switch-track"></span>
         </label>

@@ -329,6 +329,38 @@ describe('SettingsView', () => {
     );
     expect(settings.cfg.session_heartbeat).toBe(true);
   });
+
+  test('安全页切换 deepseek_pad_system 会持久化且默认关闭', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_app_settings') return { ...settings.DEFAULT_CONFIG };
+      if (cmd === 'save_app_settings') return 'ok';
+      return null;
+    });
+
+    render(SettingsView);
+    await tick();
+
+    const tabSecurity = document.getElementById('settings-tab-security') as HTMLButtonElement;
+    await fireEvent.click(tabSecurity);
+    await tick();
+
+    const toggle = document.getElementById('chk-deepseek-pad-system') as HTMLInputElement;
+    expect(toggle).not.toBeNull();
+    expect(toggle.checked).toBe(false);
+
+    await fireEvent.change(toggle, { target: { checked: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await tick();
+
+    expect(mockInvoke).toHaveBeenCalledWith(
+      'save_app_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({ deepseek_pad_system: true }),
+      })
+    );
+    expect(settings.cfg.deepseek_pad_system).toBe(true);
+  });
 });
 
 

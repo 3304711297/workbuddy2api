@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub device_token_intl: bool,
     #[serde(default)]
     pub session_heartbeat: bool,
+    #[serde(default)]
+    pub deepseek_pad_system: bool,
 }
 
 fn default_proxy_port() -> u16 {
@@ -96,6 +98,7 @@ impl Default for AppConfig {
             snapshots_keep: default_snapshots_keep(),
             device_token_intl: false,
             session_heartbeat: false,
+            deepseek_pad_system: false,
         }
     }
 }
@@ -119,6 +122,7 @@ mod tests {
         assert_eq!(cfg.listen_host, "127.0.0.1");
         assert!(cfg.snapshots);
         assert_eq!(cfg.snapshots_keep, 200);
+        assert!(!cfg.deepseek_pad_system);
     }
 
     #[test]

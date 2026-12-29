@@ -15,6 +15,11 @@ use wb2a_types::accounts::is_intl_domain;
 pub const MAX_CHAT_OUTPUT_LIMIT: i64 = (1 << 53) - 1;
 pub const INTL_FALLBACK_SYSTEM: &str =
     "Follow the user's instructions and respond in the language they use.";
+/// Neutral ~270-token behavioral prompt (MIT, karminski/deepseek-v4.1-flash-1214-issue-pov)
+/// used when opting into short-system padding for affected DeepSeek Flash models.
+pub const DEEPSEEK_SYSTEM_PAD: &str = "You are a helpful assistant. Reply in a clear and friendly way. Stay on the topic the user raised. Use plain language and complete sentences. Give accurate information when it is known. Ask a short follow-up when a needed detail is missing. Keep a calm and practical tone. Organize longer answers into short paragraphs. Prefer concrete examples over vague advice. State assumptions when the request is underspecified. Correct mistakes plainly if the user points them out. Keep the reply focused on one request at a time. Use everyday words instead of jargon. Offer a brief summary at the end of a long answer. Number steps when the user asks for a procedure. Leave out unrelated background. Be polite without adding filler. Match the user's language. Keep punctuation ordinary. Do not invent citations or quotations. Say so when a fact is uncertain. Keep code examples small when the user asks for code. Explain a technical term the first time it appears. Use a neutral and respectful tone. Answer the question that was asked before adding extras. Break a long list into groups. Preserve names and numbers the user supplied. Avoid repeating the question back at length. Start with the result, then add detail. Keep each paragraph on a single idea. Stay consistent with earlier replies in the same chat. Prefer the simplest solution that meets the request. Be direct.";
+/// Minimum estimated token count for leading `system`/`developer` block before padding triggers.
+pub const DEEPSEEK_MIN_SYSTEM_TOKENS: usize = 270;
 
 /// Validate `max_tokens` and `max_completion_tokens`, collapsing them to upstream `max_tokens`.
 pub fn resolve_chat_output_limit(payload: &Map<String, Value>) -> Result<Option<i64>, ProtocolError> {
@@ -253,6 +258,137 @@ pub fn ensure_intl_system(body: &mut Value, domain: &str) {
         0,
         json!({ "role": "system", "content": INTL_FALLBACK_SYSTEM }),
     );
+}
+
+/// Affected DeepSeek Flash models verified to exhibit the 1214 short-system collapse.
+pub fn needs_deepseek_system_padding(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-sg" | "deepseek-v4-flash"
+    )
+}
+
+fn estimate_prompt_tokens(text: &str) -> usize {
+    // Conservative lower-bound estimate calibrated against DeepSeek's tokenizer:
+    // plain English prose averages ~5.3 chars/token (1430 chars ~= 270 tokens),
+    // and CJK averages ~1.5-2 chars/token.
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ascii / 5 + non_ascii / 2
+}
+
+fn collect_message_text(content: Option<&Value>, out: &mut String) {
+    let Some(val) = content else {
+        return;
+    };
+    match val {
+        Value::String(s) => {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(s);
+        }
+        Value::Array(arr) => {
+            for blk in arr {
+                match blk {
+                    Value::String(s) => {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(s);
+                    }
+                    Value::Object(obj) => {
+                        let btype = obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if matches!(btype.as_str(), "text" | "input_text" | "output_text" | "") {
+                            if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                out.push_str(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Append a neutral ~270-token `system` message after the leading contiguous
+/// `system`/`developer` block when targeting affected DeepSeek Flash models with
+/// a missing or short system prompt.
+///
+/// Design borrows the non-destructive `Append` insertion point from
+/// `misakano7545/workbuddy2api-panel` (MIT) and idempotency/fail-open semantics
+/// from `decolua/9router` (MIT): existing messages and multimodal parts stay
+/// untouched, retries never duplicate the padding message, and malformed bodies
+/// pass through unchanged.
+pub fn ensure_deepseek_system_padding(body: &mut Value, model: &str) -> bool {
+    if !needs_deepseek_system_padding(model) {
+        return false;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if messages.is_empty() {
+        return false;
+    }
+
+    let mut insert_at = 0usize;
+    let mut leading_text = String::new();
+    for msg in messages.iter() {
+        let Some(obj) = msg.as_object() else {
+            break;
+        };
+        let is_sys = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| {
+                let role = r.trim();
+                role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+            });
+        if !is_sys {
+            break;
+        }
+        let mut msg_text = String::new();
+        collect_message_text(obj.get("content"), &mut msg_text);
+        if msg_text.trim() == DEEPSEEK_SYSTEM_PAD
+            || msg_text.split("\n\n").any(|seg| seg.trim() == DEEPSEEK_SYSTEM_PAD)
+        {
+            return false;
+        }
+        if !msg_text.is_empty() {
+            if !leading_text.is_empty() {
+                leading_text.push('\n');
+            }
+            leading_text.push_str(&msg_text);
+        }
+        insert_at += 1;
+    }
+
+    if estimate_prompt_tokens(&leading_text) >= DEEPSEEK_MIN_SYSTEM_TOKENS {
+        return false;
+    }
+
+    messages.insert(
+        insert_at,
+        json!({ "role": "system", "content": DEEPSEEK_SYSTEM_PAD }),
+    );
+    true
 }
 
 /// Normalize streaming `tool_call.index` values (numbers, strings, negatives, bool -> 0).
@@ -698,5 +834,106 @@ mod tests {
         assert_eq!(msgs[4]["content"], json!([{ "type": "text", "text": "x" }]));
         assert_eq!(msgs[5], json!("not-an-object"));
         assert!(!normalize_message_content(&mut msgs));
+    }
+
+    #[test]
+    fn ensure_deepseek_system_padding_handles_models_thresholds_blocks_and_idempotency() {
+        // Affected models without system prompt get padded at index 0
+        for model in [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-sg",
+            "deepseek-v4-flash",
+            " DeepSeek-V4.1-Flash ",
+        ] {
+            let mut body = json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            });
+            assert!(ensure_deepseek_system_padding(&mut body, model), "model={model}");
+            let msgs = body["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0]["role"], json!("system"));
+            assert_eq!(msgs[0]["content"], json!(DEEPSEEK_SYSTEM_PAD));
+            assert_eq!(msgs[1]["content"], json!("Hi"));
+            // Idempotent on retry
+            assert!(!ensure_deepseek_system_padding(&mut body, model));
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        }
+
+        // Unaffected models and empty/missing messages stay untouched
+        for model in ["deepseek-v4-pro", "deepseek-v3-2-volc", "glm-5.3"] {
+            let mut body = json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "Hi" }]
+            });
+            assert!(!ensure_deepseek_system_padding(&mut body, model));
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        }
+        let mut empty = json!({ "model": "deepseek-v4.1-flash", "messages": [] });
+        assert!(!ensure_deepseek_system_padding(&mut empty, "deepseek-v4.1-flash"));
+        let mut missing = json!({ "model": "deepseek-v4.1-flash" });
+        assert!(!ensure_deepseek_system_padding(&mut missing, "deepseek-v4.1-flash"));
+
+        // Leading contiguous system/developer block is preserved verbatim; padding inserts after it
+        let mut with_block = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "system", "content": "You are a helpful assistant." },
+                { "role": "developer", "content": [{ "type": "text", "text": "Reply concisely." }] },
+                { "role": "user", "content": "Hi" },
+                { "role": "system", "content": "mid-turn note" }
+            ]
+        });
+        assert!(ensure_deepseek_system_padding(&mut with_block, "deepseek-v4.1-flash"));
+        let msgs = with_block["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0]["content"], json!("You are a helpful assistant."));
+        assert_eq!(msgs[1]["content"], json!([{ "type": "text", "text": "Reply concisely." }]));
+        assert_eq!(msgs[2]["role"], json!("system"));
+        assert_eq!(msgs[2]["content"], json!(DEEPSEEK_SYSTEM_PAD));
+        assert_eq!(msgs[3]["content"], json!("Hi"));
+        assert_eq!(msgs[4]["content"], json!("mid-turn note"));
+
+        // 1,100 ASCII chars (~210 real DeepSeek tokens, below 270) still triggers padding
+        let short_ish = "a".repeat(1100);
+        let mut body_1100 = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "system", "content": short_ish },
+                { "role": "user", "content": "Hi" }
+            ]
+        });
+        assert!(ensure_deepseek_system_padding(&mut body_1100, "deepseek-v4.1-flash"));
+
+        // Long English (>= 1350 ASCII chars) and long Chinese (>= 540 CJK chars) stay untouched
+        let long_en = "word ".repeat(300);
+        let mut body_en = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "system", "content": long_en },
+                { "role": "user", "content": "Hi" }
+            ]
+        });
+        assert!(!ensure_deepseek_system_padding(&mut body_en, "deepseek-v4.1-flash"));
+
+        let long_zh = "请遵循以下规则并保持准确回答。".repeat(45);
+        let mut body_zh = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "system", "content": long_zh },
+                { "role": "user", "content": "你好" }
+            ]
+        });
+        assert!(!ensure_deepseek_system_padding(&mut body_zh, "deepseek-v4.1-flash"));
+
+        // Embedded segment idempotency when client already carries the exact pad text
+        let mut already_embedded = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "system", "content": format!("Custom rule.\n\n{DEEPSEEK_SYSTEM_PAD}") },
+                { "role": "user", "content": "Hi" }
+            ]
+        });
+        assert!(!ensure_deepseek_system_padding(&mut already_embedded, "deepseek-v4.1-flash"));
     }
 }

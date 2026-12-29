@@ -108,6 +108,9 @@ pub struct AppConfig {
     /// 低频会话保活心跳（POST /v2/plugin/auth/sessions/heartbeat，默认关闭，即时生效）
     #[serde(default)]
     pub session_heartbeat: bool,
+    /// 为受 DeepSeek-V4.1-Flash-1214 短 system 乱码影响的模型自动补长 system（默认关闭，即时生效）
+    #[serde(default)]
+    pub deepseek_pad_system: bool,
 }
 
 fn default_listen_host() -> String {
@@ -172,6 +175,7 @@ impl Default for AppConfig {
             snapshots_keep: default_snapshots_keep(),
             device_token_intl: false,
             session_heartbeat: false,
+            deepseek_pad_system: false,
         }
     }
 }
