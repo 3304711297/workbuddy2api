@@ -763,3 +763,59 @@ async fn runtime_scheduling_excludes_disabled_and_invalid_reason_accounts() {
         Err(RotatorError::NoCredentials(_))
     ));
 }
+
+#[tokio::test]
+async fn strict_pin_lock_and_reserve_credits_enforce_hard_guards() {
+    let exp = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    let dir = std::env::temp_dir().join(format!("wb2a_pin_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let accs = json!({
+        "active_uid": "u1",
+        "accounts": {
+            "u1": { "auth": { "accessToken": "tok-1", "expiresAt": exp, "domain": "www.codebuddy.cn" }, "account": { "uid": "u1" } },
+            "u2": { "auth": { "accessToken": "tok-2", "expiresAt": exp, "domain": "www.codebuddy.cn" }, "account": { "uid": "u2" } }
+        }
+    });
+    std::fs::write(dir.join("accounts.json"), accs.to_string()).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({ "pinned_accounts": { "cn": "u2" }, "reserve_credits": 50 }).to_string(),
+    )
+    .unwrap();
+    let storage = Arc::new(StorageService::new(KernelPaths {
+        app_dir: dir.clone(),
+        ..Default::default()
+    }));
+    let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+    let cred = Arc::new(CredentialManager::new(Arc::clone(&storage), turing, None));
+    let store = Arc::new(RateLimitStore::new());
+    let rot = AccountRotator::new(Some(cred), Some(Arc::clone(&storage)), Arc::clone(&store), "failover", 1);
+    use crate::models::ModelRegionScope;
+
+    // Pinned u2 must be selected even though active_uid is u1.
+    match rot.select_account_with_scope("glm-5", None, None, ModelRegionScope::CnOnly).await.unwrap() {
+        SelectOutcome::Selected { uid, .. } => assert_eq!(uid, "u2"),
+        other => panic!("expected pinned u2, got {other:?}"),
+    }
+    // Failover must never leave pinned u2.
+    assert!(
+        rot.record_failure_and_failover_with_scope(
+            "u2",
+            "glm-5",
+            ModelRegionScope::CnOnly,
+            429,
+            r#"{"code":6004,"msg":"rate limit"}"#,
+            Some(0),
+        )
+        .await
+        .is_none()
+    );
+    // Reserve credits <= 50 makes pinned u2 unavailable (returns PinnedUnavailable, never rotates to u1).
+    store.set_cached_balance("u2", 40.0);
+    assert!(matches!(
+        rot.select_account_with_scope("glm-5", None, None, ModelRegionScope::CnOnly).await.unwrap(),
+        SelectOutcome::PinnedUnavailable { ref realm, ref uid } if realm == "cn" && uid == "u2"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

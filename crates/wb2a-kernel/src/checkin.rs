@@ -192,6 +192,35 @@ fn val_or_zero(v: Option<&Value>) -> Value {
     }
 }
 
+/// Strict check for `today_checked_in`: only accepts boolean `true` or integer `1`
+/// (prevents string `"false"` or malformed objects from falsely registering as claimed).
+fn is_checked_in_strict(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+/// Strict check for check-in API business code: accepts absent/null or exact integer `i64`.
+fn parse_checkin_code_strict(body: &Value) -> Result<i64, String> {
+    match body.get("code") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| "签到响应 code 不是有效整数".to_owned()),
+        Some(other) => Err(format!("签到响应 code 类型异常：{other}")),
+    }
+}
+
+fn data_object_or_empty(body: &Value) -> Result<Value, String> {
+    match body.get("data") {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(v @ Value::Object(_)) => Ok(v.clone()),
+        Some(_) => Err("签到响应 data 字段不是 JSON 对象".to_owned()),
+    }
+}
+
 /// Execute `GET /api/checkin/status` and return `(http_status, json_body)`.
 pub async fn get_checkin_status(
     client: &reqwest::Client,
@@ -260,20 +289,14 @@ pub async fn claim_checkin(
         }
     };
 
-    let st_code_ok = st_body.get("code").is_none_or(|v| v.is_null() || v.as_i64() == Some(0));
+    let st_code_ok = parse_checkin_code_strict(&st_body).is_ok_and(|c| c == 0);
     let st = if st_code_ok {
-        st_body
-            .get("data")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .unwrap_or_else(|| json!({}))
+        data_object_or_empty(&st_body).unwrap_or_else(|_| json!({}))
     } else {
         json!({})
     };
 
-    if st.get("today_checked_in").and_then(Value::as_bool).unwrap_or(false)
-        || st.get("today_checked_in").and_then(Value::as_i64).is_some_and(|n| n != 0)
-    {
+    if is_checked_in_strict(st.get("today_checked_in")) {
         return (
             200,
             json!({
@@ -313,12 +336,18 @@ pub async fn claim_checkin(
         }
     };
 
-    let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
-    let payload = body
-        .get("data")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let code = match parse_checkin_code_strict(&body) {
+        Ok(c) => c,
+        Err(msg) => {
+            return (200, json!({ "ok": false, "status": "unknown", "msg": msg, "credit": 0, "streak_days": 0 }));
+        }
+    };
+    let payload = match data_object_or_empty(&body) {
+        Ok(d) => d,
+        Err(msg) => {
+            return (200, json!({ "ok": false, "status": "unknown", "msg": msg, "credit": 0, "streak_days": 0 }));
+        }
+    };
 
     if code != 0 {
         return (
@@ -456,21 +485,12 @@ async fn claim_checkin_for_account(
             code == 401,
         );
     }
-    let st = st_body
-        .get("data")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let st = match data_object_or_empty(&st_body) {
+        Ok(d) => d,
+        Err(msg) => return account_error_result(uid, nickname, &msg, false),
+    };
 
-    if st
-        .get("today_checked_in")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || st
-            .get("today_checked_in")
-            .and_then(Value::as_i64)
-            .is_some_and(|n| n != 0)
-    {
+    if is_checked_in_strict(st.get("today_checked_in")) {
         return json!({
             "uid": uid,
             "nickname": nickname,
@@ -508,12 +528,14 @@ async fn claim_checkin_for_account(
         Err(e) => return account_error_result(uid, nickname, e.message(), e.is_auth()),
     };
 
-    let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
-    let payload = body
-        .get("data")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let code = match parse_checkin_code_strict(&body) {
+        Ok(c) => c,
+        Err(msg) => return account_error_result(uid, nickname, &msg, false),
+    };
+    let payload = match data_object_or_empty(&body) {
+        Ok(d) => d,
+        Err(msg) => return account_error_result(uid, nickname, &msg, false),
+    };
 
     if code != 0 {
         let raw_msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
@@ -1155,5 +1177,20 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_checkin_receipt_validation_rejects_ambiguous_types() {
+        assert!(!is_checked_in_strict(Some(&json!("false"))));
+        assert!(!is_checked_in_strict(Some(&json!("true"))));
+        assert!(!is_checked_in_strict(Some(&json!(0))));
+        assert!(is_checked_in_strict(Some(&json!(1))));
+        assert!(is_checked_in_strict(Some(&json!(true))));
+        assert!(!is_checked_in_strict(Some(&json!(false))));
+        assert_eq!(parse_checkin_code_strict(&json!({ "code": 0 })), Ok(0));
+        assert_eq!(parse_checkin_code_strict(&json!({})), Ok(0));
+        assert!(parse_checkin_code_strict(&json!({ "code": "0" })).is_err());
+        assert!(data_object_or_empty(&json!({ "data": {} })).is_ok());
+        assert!(data_object_or_empty(&json!({ "data": "bad" })).is_err());
     }
 }

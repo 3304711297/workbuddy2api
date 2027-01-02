@@ -729,6 +729,7 @@ impl ModelRegistry {
                 regions,
                 region_uids: (cn_uid, intl_uid),
             };
+            self.save_catalog_disk_cache(&sig.key, &snapshot);
             let mut guard = self.state.lock();
             guard.active = snapshot.clone();
             guard.active_pool_key = Some(sig.key.clone());
@@ -745,13 +746,103 @@ impl ModelRegistry {
             );
             return snapshot;
         }
+        let fallback = if !cached_snapshot.models.is_empty() {
+            cached_snapshot
+        } else {
+            self.load_catalog_disk_cache(&sig.key).unwrap_or_default()
+        };
         let mut guard = self.state.lock();
-        guard.active = cached_snapshot.clone();
+        guard.active = fallback.clone();
         guard.active_pool_key = Some(sig.key);
         guard.active_pool_fp = Some(sig.fp.clone());
         guard.last_empty_fetch_at = Some(Instant::now());
         guard.last_empty_pool_fp = Some(sig.fp);
-        cached_snapshot
+        fallback
+    }
+
+    fn catalog_disk_cache_path(&self, pool_key: &str) -> std::path::PathBuf {
+        let hash = wb2a_atrest::sha256_hex8(pool_key.as_bytes());
+        self.storage
+            .paths()
+            .app_dir
+            .join("cache")
+            .join("model-catalog")
+            .join(format!("{hash}.json"))
+    }
+
+    fn save_catalog_disk_cache(&self, pool_key: &str, snap: &CatalogSnapshot) {
+        if snap.models.is_empty() {
+            return;
+        }
+        let path = self.catalog_disk_cache_path(pool_key);
+        let regions_json: serde_json::Map<String, Value> = snap
+            .regions
+            .iter()
+            .map(|(k, f)| (k.clone(), json!({ "in_cn": f.in_cn, "in_intl": f.in_intl })))
+            .collect();
+        let payload = json!({
+            "models": snap.models,
+            "windows": snap.windows,
+            "regions": regions_json,
+            "region_uids": [snap.region_uids.0, snap.region_uids.1],
+        });
+        if let Ok(text) = serde_json::to_string(&payload) {
+            let _ = wb2a_types::fs_util::atomic_write_file(&path, &text);
+        }
+    }
+
+    fn load_catalog_disk_cache(&self, pool_key: &str) -> Option<CatalogSnapshot> {
+        let path = self.catalog_disk_cache_path(pool_key);
+        if !path.is_file() {
+            return None;
+        }
+        let text = wb2a_types::fs_util::read_text_strip_bom(&path).ok()?;
+        let val: Value = serde_json::from_str(&text).ok()?;
+        let models: Vec<String> = val
+            .get("models")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        if models.is_empty() {
+            return None;
+        }
+        let windows: HashMap<String, u64> = val
+            .get("windows")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let regions: HashMap<String, ModelRegionFlags> = val
+            .get("regions")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            ModelRegionFlags {
+                                in_cn: v.get("in_cn").and_then(Value::as_bool).unwrap_or(false),
+                                in_intl: v.get("in_intl").and_then(Value::as_bool).unwrap_or(false),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let r_uids = val.get("region_uids").and_then(Value::as_array);
+        let cn_uid = r_uids.and_then(|a| a.first()).and_then(Value::as_str).map(ToOwned::to_owned);
+        let intl_uid = r_uids.and_then(|a| a.get(1)).and_then(Value::as_str).map(ToOwned::to_owned);
+        Some(CatalogSnapshot {
+            models,
+            windows,
+            regions,
+            region_uids: (cn_uid, intl_uid),
+        })
     }
 
     pub fn reported_context_length(&self, model_id: &str) -> Option<u64> {
@@ -1303,6 +1394,7 @@ mod tests {
 
         // Expire Pool A, switch back from Pool B while upstream fails -> stale fallback still restores A
         write_pool("cn-b", "cn-b", "intl-b");
+        let _ = cred.read_all_accounts(true);
         let _ = reg.build_list_response("all", false).await;
         {
             let mut guard = reg.state.lock();
@@ -1311,6 +1403,7 @@ mod tests {
         }
         fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
         write_pool("cn-a", "cn-a", "intl-a");
+        let _ = cred.read_all_accounts(true);
         let resp_a3 = reg.build_list_response("all", false).await;
         let data_a3 = resp_a3["data"].as_array().unwrap();
         assert_eq!(find_in(data_a3, "cn-only-m")["owned_by"], "workbuddy-cn");
@@ -1617,6 +1710,42 @@ mod tests {
             !reg.has_cached_regions(),
             "re-authorized token on same UID must invalidate stale active snapshot"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_disk_cache_roundtrips_without_persisting_tokens() {
+        let dir = std::env::temp_dir().join(format!("wb2a_catcache_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(StorageService::new(KernelPaths {
+            app_dir: dir.clone(),
+            ..Default::default()
+        }));
+        let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+        let cred = Arc::new(CredentialManager::new(Arc::clone(&storage), turing, None));
+        let reg = ModelRegistry::new(storage, cred);
+
+        let mut regions = HashMap::new();
+        regions.insert("glm-5.3".to_owned(), ModelRegionFlags { in_cn: true, in_intl: false });
+        let mut windows = HashMap::new();
+        windows.insert("glm-5.3".to_owned(), 200_000);
+        let snap = CatalogSnapshot {
+            models: vec!["glm-5.3".to_owned()],
+            windows,
+            regions,
+            region_uids: (Some("cn1".to_owned()), None),
+        };
+        reg.save_catalog_disk_cache("cn1:c", &snap);
+        let path = reg.catalog_disk_cache_path("cn1:c");
+        assert!(path.is_file());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("accessToken") && !raw.contains("Bearer"));
+
+        let loaded = reg.load_catalog_disk_cache("cn1:c").expect("cache should reload");
+        assert_eq!(loaded.models, vec!["glm-5.3"]);
+        assert_eq!(loaded.windows.get("glm-5.3"), Some(&200_000));
+        assert!(loaded.regions.get("glm-5.3").is_some_and(|f| f.in_cn && !f.in_intl));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

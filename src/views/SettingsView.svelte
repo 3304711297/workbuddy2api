@@ -260,6 +260,19 @@
     }
   }
 
+  async function commitQuotaGuard(field: 'daily_token_limit' | 'reserve_credits', raw: string) {
+    const val = Math.max(0, Math.floor(Number(raw) || 0));
+    const ok = await settings.persist({ [field]: val });
+    if (ok) {
+      toast.push(
+        field === 'daily_token_limit'
+          ? `每日 Token 上限已保存：${val > 0 ? val : '不限制'}（即时生效）`
+          : `保留积分下限已保存：${val > 0 ? val : '不限制'}（即时生效）`,
+        'success'
+      );
+    }
+  }
+
   async function changeModelListMode(e: Event) {
     const el = e.currentTarget as HTMLSelectElement;
     const mode = el.value as ModelListMode;
@@ -611,6 +624,42 @@
           />
           <span class="switch-track"></span>
         </label>
+      </div>
+
+      <div class="form-row">
+        <label for="input-daily-token-limit" class="form-info">
+          <div class="form-label">每日 Token 上限护栏（即时生效）</div>
+          <div class="form-hint">
+            设为 <code>0</code> 表示不限制；达到上限后至本地次日 0 点返回 <code>429 daily_quota_exhausted</code>，防后台任务死循环耗尽额度。
+          </div>
+        </label>
+        <input
+          id="input-daily-token-limit"
+          type="number"
+          min="0"
+          class="input mono"
+          style="width: 140px;"
+          value={settings.cfg.daily_token_limit}
+          onchange={(e) => void commitQuotaGuard('daily_token_limit', (e.currentTarget as HTMLInputElement).value)}
+        />
+      </div>
+
+      <div class="form-row">
+        <label for="input-reserve-credits" class="form-info">
+          <div class="form-label">保留积分下限（即时生效）</div>
+          <div class="form-hint">
+            设为 <code>0</code> 表示不限制；已明确查询到的账号余额 ≤ 该值时将自动从轮换调度中排除。
+          </div>
+        </label>
+        <input
+          id="input-reserve-credits"
+          type="number"
+          min="0"
+          class="input mono"
+          style="width: 140px;"
+          value={settings.cfg.reserve_credits}
+          onchange={(e) => void commitQuotaGuard('reserve_credits', (e.currentTarget as HTMLInputElement).value)}
+        />
       </div>
     </section>
     {:else if app.settingsSub === 'models'}

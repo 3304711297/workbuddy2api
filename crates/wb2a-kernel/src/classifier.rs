@@ -45,6 +45,8 @@ const SOFT_RATE_PHRASES: &[&str] = &[
 static RATE_LIMIT_RESET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"将在\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*UTC\+8\s*重置").ok()
 });
+static CODE_TOLERANT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""code"\s*:\s*"?([0-9]{2,8}(?:-[0-9]{1,4})?)"?"#).ok());
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Class11140 {
@@ -86,19 +88,95 @@ pub fn semantic_text(data: &Value) -> String {
 }
 
 /// Extract structured business code preserving original JSON type (`int` or `string`) for `/api/rate_limit`.
+/// Falls back to a tolerant regex when the upstream body is malformed JSON (e.g. unquoted `11-128`).
 pub fn upstream_error_code(err_text: &str) -> Option<Value> {
     if err_text.is_empty() {
         return None;
     }
-    let Value::Object(map) = serde_json::from_str::<Value>(err_text).ok()? else {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(err_text) {
+        if let Some(code) = map.get("code") {
+            if is_nonzero_code(code) {
+                return Some(code.clone());
+            }
+        }
+        return scan_nested_code(&Value::Object(map), 0);
+    }
+    let re = CODE_TOLERANT_RE.as_ref()?;
+    let raw = re.captures(err_text)?.get(1)?.as_str().trim();
+    if raw.is_empty() || raw == "0" {
         return None;
-    };
-    if let Some(code) = map.get("code") {
-        if is_nonzero_code(code) {
-            return Some(code.clone());
+    }
+    if raw.contains('-') || raw.starts_with('0') {
+        Some(Value::String(raw.to_owned()))
+    } else if let Ok(n) = raw.parse::<i64>() {
+        Some(Value::Number(n.into()))
+    } else {
+        Some(Value::String(raw.to_owned()))
+    }
+}
+
+/// Parse an upstream HTTP `Retry-After` header (delta-seconds or IMF-fixdate / RFC 2822).
+/// Returns `Some(seconds)` clamped to `[1.0, RATE_LIMIT_MAX_SEC]`, or `None` if absent/invalid.
+pub fn parse_retry_after_secs(headers: &http::HeaderMap) -> Option<f64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(secs.clamp(1.0, RATE_LIMIT_MAX_SEC));
+        }
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let diff = (dt.with_timezone(&Utc) - Utc::now()).num_milliseconds() as f64 / 1000.0;
+        if diff.is_finite() && diff > 0.0 {
+            return Some(diff.clamp(1.0, RATE_LIMIT_MAX_SEC));
         }
     }
-    scan_nested_code(&Value::Object(map), 0)
+    None
+}
+
+fn is_json_business_envelope(err_text: &str) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(err_text.trim()) else {
+        return false;
+    };
+    map.contains_key("code") || map.contains_key("msg") || map.contains_key("error")
+}
+
+/// Detect reverse-proxy / API-gateway HTML 401/403 auth rejection pages (distinct from session revocation).
+pub fn is_gateway_auth_html(status_code: u16, err_text: &str) -> bool {
+    if !matches!(status_code, 401 | 403) {
+        return false;
+    }
+    let t = err_text.trim();
+    if t.is_empty() || is_json_business_envelope(t) {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    let looks_html = low.contains("<html")
+        || low.contains("<!doctype")
+        || low.contains("<head")
+        || low.contains("<title");
+    looks_html
+        && (low.contains("openresty")
+            || low.contains("apisix")
+            || low.contains("nginx")
+            || low.contains("authorization required")
+            || low.contains("401 unauthorized")
+            || low.contains("403 forbidden"))
+}
+
+/// Detect edge WAF IP-level 403 block pages (non-JSON-envelope 403, excluding gateway auth HTML).
+pub fn is_waf_block(status_code: u16, err_text: &str) -> bool {
+    if status_code != 403 {
+        return false;
+    }
+    let t = err_text.trim();
+    if t.is_empty() || is_json_business_envelope(t) || is_gateway_auth_html(status_code, t) {
+        return false;
+    }
+    true
 }
 
 fn is_nonzero_code(v: &Value) -> bool {
@@ -226,6 +304,9 @@ pub fn is_credit_exhausted_signal(status_code: Option<u16>, err_text: &str) -> b
     if t.is_empty() {
         return false;
     }
+    // HTTP 429 carries rate-limit semantics by default: only treat as credit_exhausted
+    // when an authoritative credit-exhausted business code is explicitly present.
+    let is_429 = status_code == Some(429);
     match serde_json::from_str::<Value>(t) {
         Ok(ref data @ Value::Object(_)) => {
             if let Some(auth_code) = authoritative_code(data) {
@@ -233,6 +314,9 @@ pub fn is_credit_exhausted_signal(status_code: Option<u16>, err_text: &str) -> b
             }
             if find_code_anywhere(data, CREDIT_EXHAUSTED_CODES) {
                 return true;
+            }
+            if is_429 {
+                return false;
             }
             let msg = semantic_text(data);
             if msg.is_empty() {
@@ -246,7 +330,7 @@ pub fn is_credit_exhausted_signal(status_code: Option<u16>, err_text: &str) -> b
         }
         Ok(_) => false,
         Err(_) => {
-            if t.trim_start().starts_with('<') {
+            if is_429 || t.trim_start().starts_with('<') {
                 return false;
             }
             let low = t.to_ascii_lowercase();
@@ -434,5 +518,70 @@ mod tests {
         let (ms, hhmmss) = extract_reset_ms("将在 2026-09-13 20:28:49 UTC+8 重置").unwrap();
         assert_eq!(hhmmss, "20:28:49");
         assert!(ms > 0);
+    }
+
+    #[test]
+    fn http_429_beats_phrase_credit_exhausted_and_tolerant_code_extracts_malformed_json() {
+        // HTTP 429 with generic "quota exceeded" phrase must stay soft rate-limit, not hard credit cooldown.
+        assert!(!is_credit_exhausted_signal(
+            Some(429),
+            r#"{"msg":"quota exceeded temporarily"}"#
+        ));
+        assert!(!is_credit_exhausted_signal(Some(429), "quota exceeded"));
+        // Authoritative credit-exhausted code still wins even on 429.
+        assert!(is_credit_exhausted_signal(
+            Some(429),
+            r#"{"code":14018,"msg":"credits exhausted"}"#
+        ));
+        // 403 phrase fallback stays intact.
+        assert!(is_credit_exhausted_signal(
+            Some(403),
+            r#"{"msg":"credits exhausted"}"#
+        ));
+        // Tolerant regex parses malformed JSON business code without quotes.
+        assert_eq!(
+            upstream_error_code(r#"{invalid "code": 11-128, "msg":"missing conv"}"#),
+            Some(Value::String("11-128".to_owned()))
+        );
+        assert_eq!(
+            upstream_error_code(r#"{invalid "code": 14003}"#),
+            Some(Value::Number(14003.into()))
+        );
+        // Gateway HTML vs WAF 403 vs business JSON 403.
+        assert!(is_gateway_auth_html(
+            401,
+            "<html><title>401 Authorization Required</title><body>openresty</body></html>"
+        ));
+        assert!(is_gateway_auth_html(
+            403,
+            "<html><head><title>403 Forbidden</title></head><body>nginx</body></html>"
+        ));
+        assert!(!is_gateway_auth_html(
+            403,
+            r#"{"code":14018,"msg":"openresty credits exhausted"}"#
+        ));
+        assert!(is_waf_block(403, "<html><body>Access denied by edge WAF</body></html>"));
+        assert!(!is_waf_block(
+            403,
+            "<html><title>403 Forbidden</title><body>nginx</body></html>"
+        ));
+        assert!(!is_waf_block(403, r#"{"code":14018,"msg":"no credits"}"#));
+        assert!(!is_waf_block(429, "Access denied"));
+
+        // Retry-After seconds and HTTP-date parsing.
+        let mut h_sec = http::HeaderMap::new();
+        h_sec.insert("retry-after", http::HeaderValue::from_static("45"));
+        assert_eq!(parse_retry_after_secs(&h_sec), Some(45.0));
+        let mut h_zero = http::HeaderMap::new();
+        h_zero.insert("retry-after", http::HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after_secs(&h_zero), Some(1.0));
+        let mut h_bad = http::HeaderMap::new();
+        h_bad.insert("retry-after", http::HeaderValue::from_static("not-a-date"));
+        assert_eq!(parse_retry_after_secs(&h_bad), None);
+        let future = (Utc::now() + ChronoDuration::seconds(90)).to_rfc2822();
+        let mut h_dt = http::HeaderMap::new();
+        h_dt.insert("retry-after", http::HeaderValue::from_str(&future).unwrap());
+        let parsed = parse_retry_after_secs(&h_dt).expect("HTTP-date should parse");
+        assert!((80.0..=95.0).contains(&parsed), "unexpected parsed Retry-After: {parsed}");
     }
 }

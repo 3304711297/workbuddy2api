@@ -25,6 +25,9 @@ export interface AppConfig {
   device_token_intl: boolean;
   session_heartbeat: boolean;
   deepseek_pad_system: boolean;
+  pinned_accounts: Record<string, string>;
+  daily_token_limit: number;
+  reserve_credits: number;
 }
 
 export interface LoginState {
@@ -61,6 +64,16 @@ export interface UsagePackage {
   remain: number;
   used: number;
   unit: string;
+  expire_at?: number;
+  expire_day?: string;
+}
+
+export interface ExpiryBuckets {
+  within_3d: number;
+  within_7d: number;
+  within_30d: number;
+  beyond_30d: number;
+  no_expiry: number;
 }
 
 export interface AccountUsageSummary {
@@ -69,8 +82,10 @@ export interface AccountUsageSummary {
   total: number;
   remain: number;
   used: number;
+  has_explicit_balance?: boolean;
   is_paid_user: boolean;
   packages: UsagePackage[];
+  expiry_buckets?: ExpiryBuckets;
 }
 
 export interface ModelBadge {
@@ -233,6 +248,8 @@ export interface UsageStatsSummary {
     failed: number;
     input_tokens: number;
     output_tokens: number;
+    input_missing?: number;
+    output_missing?: number;
   };
   overall: {
     requests: number;
@@ -240,7 +257,11 @@ export interface UsageStatsSummary {
     failed: number;
     input_tokens: number;
     output_tokens: number;
+    input_missing?: number;
+    output_missing?: number;
     avg_latency_ms: number;
+    p50_latency_ms?: number | null;
+    p95_latency_ms?: number | null;
     tps: number;
     tps_samples: number;
   };

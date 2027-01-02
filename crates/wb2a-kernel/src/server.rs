@@ -247,6 +247,15 @@ async fn select_for_request(
             probe_acquired,
         }) => Ok((uid, headers, probe_acquired, scope)),
         Ok(SelectOutcome::AllCooldownBusy) => Err(Box::new(all_cooldown_response(protocol, model_name))),
+        Ok(SelectOutcome::PinnedUnavailable { realm, uid }) => {
+            let msg = format!("strictly pinned account {uid} ({realm}) is unavailable");
+            let body = if protocol == "anthropic" {
+                json!({ "type": "error", "error": { "type": "api_error", "message": msg } })
+            } else {
+                json!({ "error": { "message": msg, "type": "api_error", "code": "pinned_account_unavailable" } })
+            };
+            Err(Box::new((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()))
+        }
         Ok(SelectOutcome::RestrictionHold { remain_secs }) => {
             let path = if protocol == "anthropic" {
                 "/v1/messages"
@@ -268,6 +277,7 @@ pub async fn chat_completions(
     raw_bytes: Bytes,
 ) -> Response {
     if !check_auth(&headers, state.config.api_key.as_deref()) {
+        state.storage.record_auth_denied("/v1/chat/completions", "invalid_api_key");
         return auth_error_response(false).into_response();
     }
     if !has_any_credentials(&state.cred) {
@@ -441,6 +451,7 @@ pub async fn anthropic_messages(
     raw_bytes: Bytes,
 ) -> Response {
     if !check_auth(&headers, state.config.api_key.as_deref()) {
+        state.storage.record_auth_denied("/v1/messages", "invalid_api_key");
         return auth_error_response(true).into_response();
     }
     if !has_any_credentials(&state.cred) {
@@ -581,6 +592,7 @@ pub async fn openai_responses(
     raw_bytes: Bytes,
 ) -> Response {
     if !check_auth(&headers, state.config.api_key.as_deref()) {
+        state.storage.record_auth_denied("/v1/responses", "invalid_api_key");
         return auth_error_response(false).into_response();
     }
     if !has_any_credentials(&state.cred) {
@@ -791,6 +803,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .layer(from_fn_with_state(Arc::clone(&state), local_host_only_middleware))
         .layer(from_fn_with_state(Arc::clone(&state), request_body_limit_middleware))
         .layer(from_fn_with_state(Arc::clone(&state), restriction_hold_middleware))
+        .layer(axum::middleware::from_fn(crate::middleware::request_id_middleware))
         .layer(from_fn_with_state(Arc::clone(&state), origin_guard_middleware))
         .with_state(state)
 }

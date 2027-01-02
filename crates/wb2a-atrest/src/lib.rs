@@ -17,6 +17,25 @@ pub use key_resolver::{
     key_from_secret_text, resolve_key, ENV_DRIVES, ENV_EXE, ENV_KEY,
 };
 
+/// Compute a SHA-256 digest without requiring downstream crates to re-declare `sha2`.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// First 8 bytes of SHA-256 encoded as 16 lowercase hex chars (for non-reversible fingerprints).
+pub fn sha256_hex8(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
 /// Actionable error raised when decrypting at-rest credentials fails.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AtRestError {

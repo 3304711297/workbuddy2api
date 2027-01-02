@@ -9,7 +9,7 @@ use crate::upstream_prep::{
     ensure_intl_system_for_headers, resolve_upstream_url, snapshot_excerpt, sync_pacer_from_settings,
     PreparedRequest, ProbeGuard, ProtocolKind, BLANK_REFUSAL_MAX_RETRIES, NON_SSE_PROBE_MAX_CHARS,
 };
-use crate::upstream_retry::{handle_http_failure, handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
+use crate::upstream_retry::{handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
 use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
@@ -545,6 +545,7 @@ pub async fn execute_collected_completion(
     for attempt in 0..max_attempts {
         let url = resolve_upstream_url(ctx.cfg.upstream_override.as_deref(), &st.headers);
         ensure_intl_system_for_headers(&mut st.body, &st.headers);
+        crate::upstream_prep::ensure_conversation_id_header(&mut st.headers, &st.body);
         sync_pacer_from_settings(&ctx.pacer, &ctx.storage);
         let mut permit = ctx.pacer.acquire(Some(&model_name)).await;
 
@@ -589,12 +590,14 @@ pub async fn execute_collected_completion(
 
         let status = resp.status().as_u16();
         if status != 200 {
+            let retry_after_sec = crate::classifier::parse_retry_after_secs(resp.headers());
             let raw = resp.bytes().await.unwrap_or_default().to_vec();
-            match handle_http_failure(
+            match crate::upstream_retry::handle_http_failure_with_retry_after(
                 ctx,
                 &mut st,
                 status,
                 raw,
+                retry_after_sec,
                 attempt,
                 max_attempts,
                 rid,
@@ -625,7 +628,17 @@ pub async fn execute_collected_completion(
         }
 
         match collect_stream(resp, t0, read_timeout).await {
-            Ok((collected, ttft_ms)) => {
+            Ok((mut collected, ttft_ms)) => {
+                if ctx.cfg.repair_stream_tools {
+                    let allow = wb2a_protocol::dsml::tool_name_allowlist(&st.body);
+                    let repaired = wb2a_protocol::dsml::repair_completion_dsml(&mut collected, &allow, true);
+                    if repaired > 0 {
+                        ctx.storage.write_log(
+                            LogLevel::Info,
+                            &format!("[{rid}] 🔧 从非流式/聚合正文中还原 {repaired} 个 DSML 工具调用"),
+                        );
+                    }
+                }
                 if should_retry_nonstream_tool_calls(&collected, attempt, max_attempts, &ctx.storage, rid) {
                     failover_jitter(ctx.cfg.failover_jitter).await;
                     continue;
@@ -659,6 +672,7 @@ pub async fn execute_collected_completion(
                     ctx.rotator
                         .store()
                         .clear_account_cooldown(&st.uid, &model_name, Some(t0 * 1000.0));
+                    ctx.rotator.store().clear_unknown_failures(&st.uid);
                 }
                 let mut params = UsageWriteParams {
                     model: st.actual_model.clone(),

@@ -111,6 +111,15 @@ pub struct AppConfig {
     /// 为受 DeepSeek-V4.1-Flash-1214 短 system 乱码影响的模型自动补长 system（默认关闭，即时生效）
     #[serde(default)]
     pub deepseek_pad_system: bool,
+    /// 按区域持久化严格锁定账号（键为 "cn" / "global"，值为 UID；启用后绝不换号）
+    #[serde(default)]
+    pub pinned_accounts: std::collections::BTreeMap<String, String>,
+    /// 每日 Token 总量护栏（0 = 不限制；即时生效）
+    #[serde(default)]
+    pub daily_token_limit: u64,
+    /// 保留积分护栏（0 = 不限制；即时生效）
+    #[serde(default)]
+    pub reserve_credits: u64,
 }
 
 fn default_listen_host() -> String {
@@ -176,6 +185,9 @@ impl Default for AppConfig {
             device_token_intl: false,
             session_heartbeat: false,
             deepseek_pad_system: false,
+            pinned_accounts: std::collections::BTreeMap::new(),
+            daily_token_limit: 0,
+            reserve_credits: 0,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Application settings schema (`settings.json`) compatible with legacy desktop configs.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Window close action setting.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -49,6 +50,15 @@ pub struct AppConfig {
     pub session_heartbeat: bool,
     #[serde(default)]
     pub deepseek_pad_system: bool,
+    /// 按区域持久化严格锁定账号（键为 "cn" / "global"，值为 UID；启用后不换号）
+    #[serde(default)]
+    pub pinned_accounts: BTreeMap<String, String>,
+    /// 每日 Token 总量护栏（0 = 不限制；达到上限后至本地次日 0 点返回 429 daily_quota_exhausted）
+    #[serde(default)]
+    pub daily_token_limit: u64,
+    /// 保留积分护栏（0 = 不限制；已明确查询到余额 <= 该值时排除出自动调度）
+    #[serde(default)]
+    pub reserve_credits: u64,
 }
 
 fn default_proxy_port() -> u16 {
@@ -99,6 +109,9 @@ impl Default for AppConfig {
             device_token_intl: false,
             session_heartbeat: false,
             deepseek_pad_system: false,
+            pinned_accounts: BTreeMap::new(),
+            daily_token_limit: 0,
+            reserve_credits: 0,
         }
     }
 }

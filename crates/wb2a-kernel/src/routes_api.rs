@@ -55,6 +55,7 @@ pub async fn list_models(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !check_auth(&headers, state.config.api_key.as_deref()) {
+        state.storage.record_auth_denied("/v1/models", "invalid_api_key");
         return auth_error_response(false).into_response();
     }
     let anthropic_mode = headers.contains_key("anthropic-version") || query.contains_key("beta");
@@ -81,6 +82,16 @@ pub async fn api_usage_summary(
         state.config.ua_override.as_deref(),
     )
     .await;
+    if summary.get("error").is_none()
+        && summary.get("has_explicit_balance").and_then(Value::as_bool) == Some(true)
+    {
+        if let (Some(uid), Some(remain)) = (
+            summary.get("uid").and_then(Value::as_str),
+            summary.get("remain").and_then(Value::as_f64),
+        ) {
+            state.rotator.store().set_cached_balance(uid, remain);
+        }
+    }
     Json(summary).into_response()
 }
 

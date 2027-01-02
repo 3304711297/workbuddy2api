@@ -429,6 +429,7 @@ impl StorageService {
         };
 
         let mut surviving: Vec<&str> = Vec::new();
+        let mut dropped_for_rollup: Vec<Value> = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim_start_matches('\u{feff}').trim();
             if trimmed.is_empty() {
@@ -440,19 +441,32 @@ impl StorageService {
             let ts = val.get("ts").and_then(Value::as_i64).unwrap_or(0);
             if ts >= cutoff_ms {
                 surviving.push(trimmed);
+            } else {
+                dropped_for_rollup.push(val);
             }
         }
 
         let target_keep = keep_bytes.max(1);
         let mut kept_rev: Vec<&str> = Vec::new();
         let mut total_bytes = 0usize;
-        for &ln in surviving.iter().rev() {
+        let mut byte_dropped_start = surviving.len();
+        for (idx, &ln) in surviving.iter().enumerate().rev() {
             let line_bytes = ln.len() + 1;
             if !kept_rev.is_empty() && total_bytes + line_bytes > target_keep {
                 break;
             }
             total_bytes += line_bytes;
             kept_rev.push(ln);
+            byte_dropped_start = idx;
+        }
+        for &ln in &surviving[..byte_dropped_start] {
+            if let Ok(val) = serde_json::from_str::<Value>(ln) {
+                dropped_for_rollup.push(val);
+            }
+        }
+        if !dropped_for_rollup.is_empty() {
+            let summary_path = path.with_file_name("daily_summary.json");
+            Self::merge_daily_summary(&summary_path, &dropped_for_rollup);
         }
         kept_rev.reverse();
         let mut compacted = kept_rev.join("\n");
@@ -468,6 +482,114 @@ impl StorageService {
         if atomic_write_secret_file(path, &compacted).is_ok() {
             state.pos = compacted.len() as u64;
         }
+    }
+
+    fn merge_daily_summary(summary_path: &Path, rows: &[Value]) {
+        let mut root: Map<String, Value> = if summary_path.is_file() {
+            read_text_strip_bom(summary_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        for r in rows {
+            let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
+            let day = Local
+                .timestamp_millis_opt(ts)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let entry = root.entry(day).or_insert_with(|| {
+                json!({
+                    "requests": 0u64,
+                    "ok": 0u64,
+                    "failed": 0u64,
+                    "input_tokens": 0u64,
+                    "output_tokens": 0u64,
+                    "input_missing": 0u64,
+                    "output_missing": 0u64,
+                })
+            });
+            if let Some(m) = entry.as_object_mut() {
+                let inc = |obj: &mut Map<String, Value>, k: &str, v: u64| {
+                    let prev = obj.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    obj.insert(k.to_owned(), json!(prev.saturating_add(v)));
+                };
+                inc(m, "requests", 1);
+                if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                    inc(m, "ok", 1);
+                } else {
+                    inc(m, "failed", 1);
+                }
+                match r.get("input_tokens").and_then(Value::as_u64) {
+                    Some(v) => inc(m, "input_tokens", v),
+                    None => inc(m, "input_missing", 1),
+                }
+                match r.get("output_tokens").and_then(Value::as_u64) {
+                    Some(v) => inc(m, "output_tokens", v),
+                    None => inc(m, "output_missing", 1),
+                }
+            }
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&Value::Object(root)) {
+            let _ = atomic_write_secret_file(summary_path, &text);
+        }
+    }
+
+    /// Append an authentication rejection audit entry to `usage/denied.jsonl` (never logs keys).
+    pub fn record_auth_denied(&self, path: &str, reason: &str) {
+        let base_dir = self
+            .paths
+            .usage_log
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.paths.app_dir.join("usage"));
+        let denied_path = base_dir.join("denied.jsonl");
+        let _ = std::fs::create_dir_all(&base_dir);
+        let rec = json!({
+            "ts": now_epoch_ms(),
+            "path": truncate_text(path, 128),
+            "reason": truncate_text(reason, 64),
+        });
+        let Ok(line) = serde_json::to_string(&rec) else {
+            return;
+        };
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&denied_path) {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+        const DENIED_MAX: u64 = 2 * 1024 * 1024;
+        const DENIED_KEEP: u64 = 1024 * 1024;
+        if std::fs::metadata(&denied_path).is_ok_and(|m| m.len() > DENIED_MAX) {
+            if let Some(raw) = Self::read_usage_tail_for_compaction(&denied_path, DENIED_KEEP) {
+                let start = raw.find('\n').map_or(0, |i| i + 1);
+                let _ = atomic_write_secret_file(&denied_path, &raw[start..]);
+            }
+        }
+    }
+
+    /// Sum total tokens recorded today (local midnight onwards) for the daily token quota guard.
+    pub fn today_tokens_used(&self) -> u64 {
+        let Some(ref path) = self.paths.usage_log else {
+            return 0;
+        };
+        let mut state = self.usage_state.lock();
+        if path.exists() {
+            Self::sync_usage_ring_locked(&mut state, path);
+        }
+        let today = Local::now().date_naive();
+        let midnight_ms = today
+            .and_hms_opt(0, 0, 0)
+            .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+            .map(|ldt| ldt.timestamp_millis())
+            .unwrap_or(0);
+        state
+            .ring
+            .iter()
+            .filter(|item| item.ts >= midnight_ms)
+            .fold(0u64, |acc, item| acc.saturating_add(item.tokens))
     }
 
     pub fn record_usage(&self, params: UsageWriteParams, snap_ctx: Option<&SnapshotContext>) {
@@ -1007,6 +1129,22 @@ mod tests {
             !dir.join("usage.jsonl.2").exists(),
             "archive count must stay bounded to 1 generation"
         );
+        let summary_path = dir.join("daily_summary.json");
+        assert!(summary_path.is_file(), "compaction must roll up dropped rows into daily_summary.json");
+        let summary_val: Value = serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        let total_rolled: u64 = summary_val
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|d| d["requests"].as_u64().unwrap_or(0))
+            .sum();
+        assert!(total_rolled > 0);
+
+        stor.record_auth_denied("/v1/chat/completions", "invalid_api_key");
+        let denied_txt = std::fs::read_to_string(dir.join("denied.jsonl")).unwrap();
+        assert!(denied_txt.contains("\"invalid_api_key\""));
+        assert!(stor.today_tokens_used() >= 20);
+
         let rolling = stor.rolling_usage("fresh-model").unwrap();
         assert_eq!(rolling["reqsToday"], 1);
         let _ = std::fs::remove_dir_all(&dir);

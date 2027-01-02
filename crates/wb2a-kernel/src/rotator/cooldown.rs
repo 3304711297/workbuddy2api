@@ -24,6 +24,11 @@ pub const FALLBACK_CAP: usize = 16;
 pub const DAILY_QUOTA_FALLBACK_HOUR: u32 = 0;
 
 pub const ALL_COOLDOWN_RETRY_AFTER_SEC: u64 = 5;
+pub const WAF_IP_WINDOW_SEC: f64 = 60.0;
+pub const WAF_IP_THRESHOLD: usize = 2;
+pub const WAF_IP_HOLD_SEC: f64 = 60.0;
+pub const DEGRADE_FAIL_THRESHOLD: u32 = 5;
+pub const DEGRADE_COOLDOWN_SEC: f64 = 600.0;
 
 #[derive(Clone, Debug)]
 pub struct CooldownEntry {
@@ -76,6 +81,11 @@ pub(super) struct RateLimitInner {
     pub(super) account_cooldowns: HashMap<(String, String), CooldownEntry>,
     pub(super) buckets: HashMap<String, RestrictionBucket>,
     pub(super) global_hold_until: Option<Instant>,
+    pub(super) waf_hits: HashMap<String, Instant>,
+    pub(super) waf_hold_until: Option<Instant>,
+    pub(super) degrade_fails: HashMap<String, u32>,
+    pub(super) degrade_until: HashMap<String, Instant>,
+    pub(super) cached_balances: HashMap<String, f64>,
     pub(super) fallbacks: HashMap<String, FallbackEvent>,
     pub(super) probes: HashSet<(String, String)>,
 }
@@ -109,10 +119,147 @@ impl RateLimitStore {
                 account_cooldowns: HashMap::new(),
                 buckets: HashMap::new(),
                 global_hold_until: None,
+                waf_hits: HashMap::new(),
+                waf_hold_until: None,
+                degrade_fails: HashMap::new(),
+                degrade_until: HashMap::new(),
+                cached_balances: HashMap::new(),
                 fallbacks: HashMap::new(),
                 probes: HashSet::new(),
             }),
         }
+    }
+
+    pub fn set_cached_balance(&self, uid: &str, remain: f64) {
+        if uid.is_empty() || !remain.is_finite() {
+            return;
+        }
+        self.inner
+            .lock()
+            .cached_balances
+            .insert(uid.to_owned(), remain.max(0.0));
+    }
+
+    pub fn get_cached_balance(&self, uid: &str) -> Option<f64> {
+        if uid.is_empty() {
+            return None;
+        }
+        self.inner.lock().cached_balances.get(uid).copied()
+    }
+
+    /// Record an edge WAF 403 block for `uid`. Once `WAF_IP_THRESHOLD` distinct UIDs hit
+    /// within `WAF_IP_WINDOW_SEC`, opens a non-renewing IP hold for `WAF_IP_HOLD_SEC`.
+    pub fn record_waf_block(&self, uid: &str) -> f64 {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        if let Some(until) = inner.waf_hold_until {
+            if until > now {
+                return (until - now).as_secs_f64();
+            }
+            inner.waf_hold_until = None;
+        }
+        let window = Duration::from_secs_f64(WAF_IP_WINDOW_SEC);
+        inner
+            .waf_hits
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= window);
+        if !uid.is_empty() {
+            inner.waf_hits.insert(uid.to_owned(), now);
+        }
+        if inner.waf_hits.len() >= WAF_IP_THRESHOLD {
+            inner.waf_hits.clear();
+            inner.waf_hold_until = Some(now + Duration::from_secs_f64(WAF_IP_HOLD_SEC));
+            return WAF_IP_HOLD_SEC;
+        }
+        0.0
+    }
+
+    pub fn waf_hold_remaining(&self) -> f64 {
+        let mut inner = self.inner.lock();
+        let Some(until) = inner.waf_hold_until else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if until > now {
+            (until - now).as_secs_f64()
+        } else {
+            inner.waf_hold_until = None;
+            0.0
+        }
+    }
+
+    /// Track consecutive unclassified failures (unknown 4xx / transport errors).
+    /// After `DEGRADE_FAIL_THRESHOLD`, puts `uid` into a flat `DEGRADE_COOLDOWN_SEC` degrade window.
+    pub fn note_unknown_failure(&self, uid: &str) -> bool {
+        if uid.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        if inner.degrade_until.get(uid).is_some_and(|&u| u > now) {
+            return true;
+        }
+        let count = inner.degrade_fails.entry(uid.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= DEGRADE_FAIL_THRESHOLD {
+            inner.degrade_fails.remove(uid);
+            inner
+                .degrade_until
+                .insert(uid.to_owned(), now + Duration::from_secs_f64(DEGRADE_COOLDOWN_SEC));
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_unknown_failures(&self, uid: &str) {
+        if uid.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.degrade_fails.remove(uid);
+        inner.degrade_until.remove(uid);
+    }
+
+    pub fn is_account_degraded(&self, uid: &str) -> bool {
+        if uid.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let Some(&until) = inner.degrade_until.get(uid) else {
+            return false;
+        };
+        if now >= until {
+            inner.degrade_until.remove(uid);
+            return false;
+        }
+        true
+    }
+
+    /// Return unique UIDs currently in an active `credit_exhausted` cooldown.
+    pub fn credit_exhausted_uids(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        inner.account_cooldowns.retain(|_, v| v.monotonic_until > now);
+        let mut uids: HashSet<String> = HashSet::new();
+        for ((uid, _), entry) in &inner.account_cooldowns {
+            if entry.kind == "credit_exhausted" && !uid.is_empty() {
+                uids.insert(uid.clone());
+            }
+        }
+        uids.into_iter().collect()
+    }
+
+    /// Clear ONLY `credit_exhausted` cooldowns for `uid` (used by background balance recovery).
+    pub fn clear_credit_exhausted_for_uid(&self, uid: &str) -> usize {
+        if uid.is_empty() {
+            return 0;
+        }
+        let mut inner = self.inner.lock();
+        let before = inner.account_cooldowns.len();
+        inner
+            .account_cooldowns
+            .retain(|(u, _), e| !(u == uid && e.kind == "credit_exhausted"));
+        before - inner.account_cooldowns.len()
     }
 
     pub fn acquire_probe(&self, uid: &str, model: &str) -> bool {
@@ -139,6 +286,18 @@ impl RateLimitStore {
         uid: Option<&str>,
         status_code: Option<u16>,
         nickname: &str,
+    ) {
+        self.record_rate_limit_with_retry_after(model, err_text, uid, status_code, nickname, None);
+    }
+
+    pub fn record_rate_limit_with_retry_after(
+        &self,
+        model: &str,
+        err_text: &str,
+        uid: Option<&str>,
+        status_code: Option<u16>,
+        nickname: &str,
+        retry_after_sec: Option<f64>,
     ) {
         let credit_exhausted = is_credit_exhausted_signal(status_code, err_text);
         let account_fault = !credit_exhausted && is_account_fault_signal(status_code, err_text);
@@ -178,6 +337,11 @@ impl RateLimitStore {
                 let max_sec = if is_req_rate { 120.0 } else { RATE_LIMIT_MAX_SEC };
                 let d = ((h_ms - now_ms) as f64 / 1000.0).clamp(5.0, max_sec);
                 (h_ms, h_loc, d)
+            } else if let Some(ra) = retry_after_sec.filter(|v| v.is_finite() && *v > 0.0) {
+                let max_sec = if is_req_rate { 120.0 } else { RATE_LIMIT_MAX_SEC };
+                let d = ra.clamp(1.0, max_sec);
+                let r_ms = ((now_epoch_secs_f64() + d) * 1000.0) as i64;
+                (r_ms, format_local_hms(r_ms), d)
             } else if is_daily {
                 let (d_ms, d_loc) = next_day_reset_ms(DAILY_QUOTA_FALLBACK_HOUR);
                 let d = ((d_ms - now_ms) as f64 / 1000.0).clamp(5.0, RATE_LIMIT_MAX_SEC);
@@ -577,5 +741,53 @@ mod tests {
             .unwrap()
             .timestamp();
         assert_eq!(parse_expiry_timestamp(&json!("2026-12-22 12:00:00")), expected_local);
+    }
+
+    #[test]
+    fn waf_ip_breaker_degrade_retry_after_and_credit_recovery_invariants() {
+        let store = RateLimitStore::new();
+
+        // WAF IP breaker: single UID never trips threshold 2; second distinct UID opens 60s hold without renewing.
+        assert_eq!(store.record_waf_block("u1"), 0.0);
+        assert_eq!(store.record_waf_block("u1"), 0.0);
+        assert_eq!(store.waf_hold_remaining(), 0.0);
+        let hold = store.record_waf_block("u2");
+        assert!((55.0..=60.0).contains(&hold), "expected ~60s WAF hold, got {hold}");
+        let rem1 = store.waf_hold_remaining();
+        assert!(rem1 > 0.0);
+        let rem2 = store.record_waf_block("u3");
+        assert!(rem2 <= rem1 + 0.01, "active WAF hold must not renew");
+
+        // Unknown-failure degrade: 4 consecutive stay healthy, 5th degrades, success clears.
+        for _ in 0..4 {
+            assert!(!store.note_unknown_failure("u_deg"));
+            assert!(!store.is_account_degraded("u_deg"));
+        }
+        assert!(store.note_unknown_failure("u_deg"));
+        assert!(store.is_account_degraded("u_deg"));
+        store.clear_unknown_failures("u_deg");
+        assert!(!store.is_account_degraded("u_deg"));
+
+        // Retry-After overrides default 14003 jitter and clamps 14003 at 120s.
+        store.record_rate_limit_with_retry_after(
+            "m_ra",
+            r#"{"code":14003,"msg":"busy"}"#,
+            Some("u_ra"),
+            Some(429),
+            "RA",
+            Some(999.0),
+        );
+        let snap = store.snapshot();
+        let ent = snap.model_states.get("m_ra").unwrap();
+        let delta_sec = (ent.reset_at_ms - ent.last_seen_ms) as f64 / 1000.0;
+        assert!((119.0..=121.0).contains(&delta_sec), "14003 Retry-After should cap at 120s, got {delta_sec}");
+
+        // clear_credit_exhausted_for_uid removes only credit_exhausted cooldowns.
+        store.record_rate_limit("m_cred", r#"{"code":14018,"msg":"credits exhausted"}"#, Some("u_mix"), Some(403), "Mix");
+        store.record_rate_limit("m_rate", r#"{"code":6004,"msg":"rate limit"}"#, Some("u_mix"), Some(429), "Mix");
+        assert!(store.credit_exhausted_uids().contains(&"u_mix".to_owned()));
+        assert_eq!(store.clear_credit_exhausted_for_uid("u_mix"), 1);
+        assert!(!store.is_account_cooldown("u_mix", "m_cred"));
+        assert!(store.is_account_cooldown("u_mix", "m_rate"));
     }
 }

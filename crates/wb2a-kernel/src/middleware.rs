@@ -207,6 +207,80 @@ pub fn restriction_hold_response(path: &str, remain_secs: f64) -> Response {
     )
 }
 
+pub fn waf_ip_blocked_response(path: &str, remain_secs: f64) -> Response {
+    let secs = (remain_secs + 0.999) as u64;
+    let message = format!(
+        "upstream edge WAF blocked multiple accounts from this IP; dispatch paused for {secs}s — do not rotate accounts or retry in a loop"
+    );
+    let payload = if path == "/v1/messages" {
+        json!({ "type": "error", "error": { "type": "api_error", "message": message } })
+    } else {
+        json!({
+            "error": {
+                "message": message,
+                "type": "api_error",
+                "code": "waf_ip_blocked",
+            }
+        })
+    };
+    json_status_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &payload,
+        &[
+            ("retry-after", secs.to_string()),
+            ("x-workbuddy-waf-hold", "1".to_owned()),
+        ],
+    )
+}
+
+pub async fn request_id_middleware(req: Request<Body>, next: Next) -> Response {
+    let is_v1 = req.uri().path().starts_with("/v1/");
+    let mut resp = next.run(req).await;
+    if is_v1 && !resp.headers().contains_key("x-request-id") {
+        let rid = uuid::Uuid::new_v4().simple().to_string();
+        if let Ok(hv) = HeaderValue::from_str(&rid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), hv);
+        }
+    }
+    resp
+}
+
+pub fn daily_quota_exhausted_response(path: &str, remain_secs: u64) -> Response {
+    let secs = remain_secs.max(1);
+    let message = format!(
+        "daily token quota limit reached; dispatch paused until local midnight ({secs}s remaining)"
+    );
+    let payload = if path == "/v1/messages" {
+        json!({ "type": "error", "error": { "type": "rate_limit_error", "message": message } })
+    } else {
+        json!({
+            "error": {
+                "message": message,
+                "type": "rate_limit_error",
+                "code": "daily_quota_exhausted",
+            }
+        })
+    };
+    json_status_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        &payload,
+        &[("retry-after", secs.to_string())],
+    )
+}
+
+fn secs_until_local_midnight() -> u64 {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+    let now = Local::now();
+    let tomorrow = now.date_naive() + ChronoDuration::days(1);
+    let midnight = tomorrow
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| Local.from_local_datetime(&dt).earliest());
+    midnight
+        .map(|ldt| (ldt - now).num_seconds().max(1) as u64)
+        .unwrap_or(3600)
+}
+
 pub async fn restriction_hold_middleware(
     State(state): State<Arc<crate::server::AppState>>,
     req: Request<Body>,
@@ -215,6 +289,19 @@ pub async fn restriction_hold_middleware(
     let path = req.uri().path();
     if !RESTRICTION_HOLD_PATHS.contains(&path) {
         return next.run(req).await;
+    }
+    let waf_remain = state.rotator.store().waf_hold_remaining();
+    if waf_remain > 0.0 {
+        return waf_ip_blocked_response(path, waf_remain);
+    }
+    let limit = state
+        .storage
+        .load_app_settings(false)
+        .get("daily_token_limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if limit > 0 && state.storage.today_tokens_used() >= limit {
+        return daily_quota_exhausted_response(path, secs_until_local_midnight());
     }
     let remain = state.rotator.store().restriction_hold_remaining();
     if remain <= 0.0 {
@@ -393,5 +480,40 @@ mod tests {
         assert!(!is_allowed_origin("chrome-extension://", &extra));
         assert!(!is_allowed_origin("chrome-extension://abcdef/popup.html", &extra));
         assert!(!is_allowed_origin("chrome-extension://abcdef?x=1", &extra));
+    }
+
+    #[tokio::test]
+    async fn request_id_middleware_sets_32_hex_on_v1_and_waf_response_sets_503() {
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/v1/ping", get(|| async { "ok" }))
+            .route("/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(request_id_middleware));
+
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/ping").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let rid = r1.headers().get("x-request-id").unwrap().to_str().unwrap();
+        assert_eq!(rid.len(), 32);
+        assert!(rid.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let r2 = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(r2.headers().get("x-request-id").is_none());
+
+        let waf = waf_ip_blocked_response("/v1/chat/completions", 42.1);
+        assert_eq!(waf.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(waf.headers().get("x-workbuddy-waf-hold").unwrap(), "1");
+        assert_eq!(waf.headers().get("retry-after").unwrap(), "43");
+
+        let dq = daily_quota_exhausted_response("/v1/chat/completions", 120);
+        assert_eq!(dq.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(dq.headers().get("retry-after").unwrap(), "120");
     }
 }

@@ -28,6 +28,9 @@ export const DEFAULT_CONFIG: Readonly<AppConfig> = Object.freeze({
   device_token_intl: false,
   session_heartbeat: false,
   deepseek_pad_system: false,
+  pinned_accounts: {},
+  daily_token_limit: 0,
+  reserve_credits: 0,
 });
 
 const MODEL_LIST_MODE_NOTES: Record<ModelListMode, string> = {

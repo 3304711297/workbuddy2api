@@ -481,12 +481,17 @@
       <div class="kpi-card">
         <span class="kpi-label">累计 Tokens</span>
         <span class="kpi-value">{fmtUsageTokens(summaryKpi.tokens)}</span>
-        <span class="kpi-sub">输入 + 输出</span>
+        <span class="kpi-sub">
+          输入 + 输出{#if (cachedSummary?.overall.input_missing ?? 0) + (cachedSummary?.overall.output_missing ?? 0) > 0} · 缺失 {cachedSummary?.overall.input_missing ?? 0}/{cachedSummary?.overall.output_missing ?? 0}{/if}
+        </span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">平均延迟 & TPS{range !== 'all' ? '（全量）' : ''}</span>
         <span class="kpi-value">{Math.round(summaryKpi.avgLatency)}ms</span>
         <span class="kpi-sub">
+          {#if cachedSummary?.overall.p50_latency_ms != null && cachedSummary?.overall.p95_latency_ms != null}
+            P50 {cachedSummary.overall.p50_latency_ms} / P95 {cachedSummary.overall.p95_latency_ms}ms ·
+          {/if}
           {summaryKpi.tps ? `${summaryKpi.tps.toFixed(1)} tok/s` : 'TPS —'}{range !== 'all' ? ' · 全量均值' : ''}
         </span>
       </div>
@@ -527,6 +532,17 @@
           {/if}
         </svg>
       </div>
+      {#if clippedBuckets.length > 0}
+        <div style="display: grid; grid-template-columns: repeat({clippedBuckets.length}, minmax(0, 1fr)); gap: 2px; margin-top: 8px;" aria-label="48 小时请求强度热力条">
+          {#each clippedBuckets as bucket}
+            {@const ratio = Math.min(1, (bucket.requests || 0) / maxBucketReq)}
+            <div
+              title={`${fmtUsageHour(bucket.ts)}: ${bucket.requests} 请求（成功 ${bucket.ok} / 失败 ${bucket.failed}）`}
+              style={`height: 8px; border-radius: 2px; background: var(--accent); opacity: ${bucket.requests > 0 ? (0.22 + ratio * 0.78).toFixed(2) : '0.08'};`}
+            ></div>
+          {/each}
+        </div>
+      {/if}
     </section>
 
     <section class="card" aria-labelledby="usage-events-title">

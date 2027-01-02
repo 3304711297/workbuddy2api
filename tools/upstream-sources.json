@@ -146,6 +146,22 @@
       "last_synced_commit": "8804ad6a",
       "last_synced_sha": "8804ad6a774be236c32647a08980866557d9b3dd",
       "note": "workbuddy2api 脱离 fork 前的上游基座（LICENSE 基座声明）；基座已深度二次开发，仅作上游复活感知，出现可采纳改进时评估摘樱桃。本轮评估 94ca4740→8804ad6a：合并 PR #7 (WSL 宿主凭据支持) 与 README 更新。本仓此前已更完善独立实现宿主 Windows 真实凭据穿透，未采纳。"
+    },
+    "wb2api-upstream-baiyea": {
+      "name": "workbuddy2api-ui 控制台与桌面端（baiyea，借鉴雷达）",
+      "repo": "baiyea/workbuddy2api-ui",
+      "branch": "main",
+      "last_synced_commit": "38707257",
+      "last_synced_sha": "387072574c41f63caadebfa064556ef21e4f389e",
+      "note": "基于冻结基线 Sliverkiss/workbuddy2api (c576b489) 的 MIT 补丁化二创（patches 0001-0030 + console + desktop + extensions）；监控整仓新提交。【2027-01-02 全量审计 ddba4b43→38707257（80 提交）并完成全部高价值项吸收】① **已吸收**（Safe Rust 独立实现，零拷贝 AGPLv3 relaykit）：0030 上游 Retry-After 解析与 14003 钳位；0023 聊天 401/403 HTML 拒绝页返回 502 upstream_auth_rejected；0025 CN HTML 401 二次确认 invalid_token 后才刷新；0027 错误回写绑定 sent_token_fp；0028 目录按池键原子落盘缓存（不存令牌）；0029 显式余额标志与防重定向；0019 签到严格类型校验；E4 normalizeEmptyDelta 清洗；E11 scripts/probe-model-capabilities.mjs 探测脚本；Anthropic is_error/image.detail 及 Responses input_image.detail 语义重写；② **明确不采纳**：AGPLv3 relaykit 源码、Python 运行时桌面启动器与 unsafe Win32 Job Object。详情见 THIRD_PARTY_NOTICES.md §5/§8。"
+    },
+    "wb2api-upstream-renp666": {
+      "name": "workbuddy2api-ui-me 增强分支（renp666，借鉴雷达）",
+      "repo": "renp666/workbuddy2api-ui-me",
+      "branch": "main",
+      "last_synced_commit": "2baab477",
+      "last_synced_sha": "2baab4778f5a7d26cfa1678d5ccda10d9719e308",
+      "note": "baiyea/workbuddy2api-ui 的活跃增强 fork（基线 ddba4b43，MIT 根许可 Copyright (c) 2026 Sliverkiss；patches 0001-0018 + console 网关层）；监控整仓新提交。【2027-01-02 全量审计 ddba4b43→2baab477（191 提交）并完成全部高价值项吸收】① **已吸收**（Safe Rust + Svelte 5 独立实现）：0016 DSML 工具调用标记还原（流式+非流式，MIT 源 linguo2625469/workbuddy2api-panel）；0006 429 优先于文案 credit_exhausted 与 WAF IP 滑动窗熔断（60s/2 UID/503 waf_ip_blocked）；0018 容错正则 code、确定性 X-Conversation-ID 补头、未知失败连败降权（5次/10m）；0010 per-realm strict pin lock（前端一键锁定）；0017 每日 Token 上限与保留积分护栏（UI 热配）；7154a113 402 硬冷却自动解冻；6e0a76f7 积分包到期分档展示；0008 日度汇总永久归档 daily_summary.json；0014 鉴权拒绝审计留痕 usage/denied.jsonl；C03/C08 X-Request-Id、缺失分项、P50/P95 延迟与 48h 强度热力条；② **明确不采纳**：全部旁路多通道、openrouter.ai 主动外部抓取、Docker/Linux 脚本与 new-api AGPL 源码。详情见 THIRD_PARTY_NOTICES.md §5/§8。"
     }
   }
 }

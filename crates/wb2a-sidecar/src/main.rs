@@ -350,6 +350,9 @@ async fn main() {
     let pacer = Arc::new(RequestPacer::new(max_concurrency, min_interval_ms, true));
     let http = build_streaming_http_client(read_timeout_secs);
 
+    let bal_store = Arc::clone(rotator.store());
+    let bal_upstream = kernel_cfg.upstream_override.clone();
+    let bal_ua = kernel_cfg.ua_override.clone();
     let state = AppState::new(
         kernel_cfg,
         http,
@@ -363,6 +366,13 @@ async fn main() {
         Arc::clone(&cred),
         Duration::from_secs(120),
         300.0,
+    );
+    let balance_recovery = wb2a_kernel::billing::BackgroundBalanceRecovery::start(
+        Arc::clone(&cred),
+        bal_store,
+        bal_upstream,
+        bal_ua,
+        Duration::from_secs(300),
     );
 
     let bind_addr = format!("{}:{}", args.host, args.port);
@@ -399,6 +409,7 @@ async fn main() {
         eprintln!("HTTP 服务异常退出: {e}");
     }
     refresher.stop().await;
+    balance_recovery.stop().await;
 }
 
 #[cfg(test)]

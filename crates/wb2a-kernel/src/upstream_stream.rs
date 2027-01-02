@@ -11,7 +11,7 @@ use crate::upstream_prep::{
     KernelUpstreamConfig, PreparedRequest, ProbeGuard, BLANK_REFUSAL_MAX_CHARS,
     BLANK_REFUSAL_MAX_RETRIES,
 };
-use crate::upstream_retry::{handle_http_failure, handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
+use crate::upstream_retry::{handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
 use axum::body::Body;
 use axum::http::header::HeaderMap;
 use bytes::Bytes;
@@ -232,6 +232,9 @@ struct AttemptObs {
     total_events: usize,
     saw_done: bool,
     saw_tool_calls: bool,
+    dsml_converted: bool,
+    dsml_tc_idx: usize,
+    dsml_disabled: bool,
     tool_args_obs: ToolCallArgsObserver,
     inband_err_raw: Option<String>,
     abnormal_finish_raw: Option<String>,
@@ -333,6 +336,7 @@ impl AttemptObs {
         flush: bool,
         cfg: &KernelUpstreamConfig,
         coal: &ReasoningCoalescer,
+        dsml: &mut wb2a_protocol::dsml::DsmlRepair,
         guard: &mut UsageRecordGuard,
     ) -> Vec<Vec<u8>> {
         for line in self.line_buf.feed(chunk) {
@@ -492,9 +496,88 @@ impl AttemptObs {
 
                 let mut cur_changed = false;
                 let mut cur_obj = obj;
+                if cfg.repair_stream_tools && !self.dsml_disabled {
+                    let mut flush_prefix: Option<String> = None;
+                    let mut dsml_hit_real_tc = false;
+                    if let Some(choices) = cur_obj.get_mut("choices").and_then(Value::as_array_mut) {
+                        for ch in choices.iter_mut() {
+                            if let Some(delta) = ch.get_mut("delta").and_then(Value::as_object_mut) {
+                                if delta
+                                    .get("tool_calls")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                {
+                                    let tail = dsml.flush();
+                                    if !tail.is_empty() {
+                                        flush_prefix = Some(tail);
+                                    }
+                                    dsml_hit_real_tc = true;
+                                    break;
+                                }
+                                if let Some(s) = delta.get("content").and_then(Value::as_str).map(ToOwned::to_owned) {
+                                    let (plain, calls) = dsml.feed(&s);
+                                    if !calls.is_empty() {
+                                        if plain.is_empty() {
+                                            delta.remove("content");
+                                        } else {
+                                            delta.insert("content".into(), Value::String(plain));
+                                        }
+                                        let tc_arr: Vec<Value> = calls
+                                            .into_iter()
+                                            .map(|c| {
+                                                let idx = self.dsml_tc_idx;
+                                                self.dsml_tc_idx += 1;
+                                                self.tool_names.push(c.name.clone());
+                                                json!({
+                                                    "index": idx,
+                                                    "id": format!("call_dsml_{idx}"),
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": c.name,
+                                                        "arguments": c.arguments,
+                                                    }
+                                                })
+                                            })
+                                            .collect();
+                                        delta.insert("tool_calls".into(), Value::Array(tc_arr));
+                                        self.dsml_converted = true;
+                                        self.saw_tool_calls = true;
+                                        self.attempt_saw_progress = true;
+                                        cur_changed = true;
+                                    } else if plain != s {
+                                        if plain.is_empty() {
+                                            delta.remove("content");
+                                        } else {
+                                            delta.insert("content".into(), Value::String(plain));
+                                        }
+                                        cur_changed = true;
+                                    }
+                                }
+                            }
+                            if self.dsml_converted
+                                && ch.get("finish_reason").and_then(Value::as_str) == Some("stop")
+                            {
+                                if let Some(m) = ch.as_object_mut() {
+                                    m.insert("finish_reason".into(), Value::String("tool_calls".to_owned()));
+                                }
+                                guard.finish_reason = Some("tool_calls".to_owned());
+                                cur_changed = true;
+                            }
+                        }
+                    }
+                    if let Some(tail) = flush_prefix {
+                        let synth = encode_sse_chunk(&json!({
+                            "choices": [{ "index": 0, "delta": { "content": tail } }]
+                        }));
+                        out.push(synth);
+                    }
+                    if dsml_hit_real_tc {
+                        self.dsml_disabled = true;
+                    }
+                }
                 if cfg.strip_empty_delta {
                     let (ch, new_obj) = sanitize_delta_obj(&cur_obj);
-                    cur_changed = ch;
+                    cur_changed = cur_changed || ch;
                     cur_obj = new_obj;
                 } else if cur_obj.get("usage").and_then(Value::as_object).is_some_and(|u| !u.is_empty())
                     && cur_obj.get("choices").and_then(Value::as_array).is_some_and(Vec::is_empty)
@@ -541,6 +624,20 @@ impl AttemptObs {
         }
         if flush && self.abnormal_finish_raw.is_some() {
             self.finalize_abnormal();
+        }
+        if flush && !self.dsml_disabled && cfg.repair_stream_tools {
+            let tail = dsml.flush();
+            if !tail.is_empty() {
+                let synth = encode_sse_chunk(&json!({
+                    "choices": [{ "index": 0, "delta": { "content": tail } }]
+                }));
+                let done_pos = out.iter().rposition(|b| b.windows(12).any(|w| w == b"data: [DONE]"));
+                if let Some(pos) = done_pos {
+                    out.insert(pos, synth);
+                } else {
+                    out.push(synth);
+                }
+            }
         }
         out
     }
@@ -654,6 +751,10 @@ async fn drive_passthrough_stream(
         enabled: ctx.cfg.coalesce_reasoning,
     };
     let mut obs = AttemptObs::default();
+    let mut dsml = wb2a_protocol::dsml::DsmlRepair::new(
+        wb2a_protocol::dsml::tool_name_allowlist(&st.body),
+        true,
+    );
     let mut raw_parts: Vec<u8> = Vec::new();
     let capture_raw = ctx.storage.paths().log_payloads;
     let read_timeout = Duration::from_secs_f64(ctx.cfg.read_timeout_secs.max(1.0));
@@ -661,6 +762,7 @@ async fn drive_passthrough_stream(
     for attempt in 0..max_attempts {
         let url = resolve_upstream_url(ctx.cfg.upstream_override.as_deref(), &st.headers);
         ensure_intl_system_for_headers(&mut st.body, &st.headers);
+        crate::upstream_prep::ensure_conversation_id_header(&mut st.headers, &st.body);
 
         let resp_res = tokio::select! {
             _ = sink.closed() => return false,
@@ -677,11 +779,13 @@ async fn drive_passthrough_stream(
                 {
                     RetryAction::RetrySameAccount => {
                         obs.reset(&mut usage_guard);
+dsml.reset();
                         continue;
                     }
                     RetryAction::RetryNewAccount(nu) => {
                         sink.set_active_uid(&nu);
                         obs.reset(&mut usage_guard);
+dsml.reset();
                         continue;
                     }
                     RetryAction::Terminal { status, usage_error, .. } => {
@@ -696,12 +800,14 @@ async fn drive_passthrough_stream(
 
         let status = resp.status().as_u16();
         if status != 200 {
+            let retry_after_sec = crate::classifier::parse_retry_after_secs(resp.headers());
             let err = resp.bytes().await.unwrap_or_default().to_vec();
-            let action = handle_http_failure(
+            let action = crate::upstream_retry::handle_http_failure_with_retry_after(
                 ctx,
                 &mut st,
                 status,
                 err,
+                retry_after_sec,
                 attempt,
                 max_attempts,
                 &rid,
@@ -712,11 +818,13 @@ async fn drive_passthrough_stream(
             match action {
                 RetryAction::RetrySameAccount => {
                     obs.reset(&mut usage_guard);
+                    dsml.reset();
                     continue;
                 }
                 RetryAction::RetryNewAccount(nu) => {
                     sink.set_active_uid(&nu);
                     obs.reset(&mut usage_guard);
+                    dsml.reset();
                     continue;
                 }
                 RetryAction::Terminal { status, raw, usage_error, .. } => {
@@ -765,7 +873,7 @@ async fn drive_passthrough_stream(
                     if capture_raw {
                         raw_parts.extend_from_slice(&chunk);
                     }
-                    for evt in obs.feed_and_coalesce(&chunk, false, &ctx.cfg, &coal, &mut usage_guard) {
+                    for evt in obs.feed_and_coalesce(&chunk, false, &ctx.cfg, &coal, &mut dsml, &mut usage_guard) {
                         obs.total_events += 1;
                         if !obs.attempt_saw_progress {
                             obs.pending_events.push_back(evt);
@@ -800,11 +908,13 @@ async fn drive_passthrough_stream(
             {
                 RetryAction::RetrySameAccount => {
                     obs.reset(&mut usage_guard);
+dsml.reset();
                     continue;
                 }
                 RetryAction::RetryNewAccount(nu) => {
                     sink.set_active_uid(&nu);
                     obs.reset(&mut usage_guard);
+dsml.reset();
                     continue;
                 }
                 RetryAction::Terminal { status, usage_error, .. } => {
@@ -817,7 +927,7 @@ async fn drive_passthrough_stream(
         }
 
         if !obs.drain_complete() {
-            for evt in obs.feed_and_coalesce(&[], true, &ctx.cfg, &coal, &mut usage_guard) {
+            for evt in obs.feed_and_coalesce(&[], true, &ctx.cfg, &coal, &mut dsml, &mut usage_guard) {
                 obs.total_events += 1;
                 if !obs.attempt_saw_progress {
                     obs.pending_events.push_back(evt);
@@ -844,11 +954,13 @@ async fn drive_passthrough_stream(
                 {
                     RetryAction::RetrySameAccount => {
                         obs.reset(&mut usage_guard);
+dsml.reset();
                         continue;
                     }
                     RetryAction::RetryNewAccount(nu) => {
                         sink.set_active_uid(&nu);
                         obs.reset(&mut usage_guard);
+dsml.reset();
                         continue;
                     }
                     RetryAction::Terminal { is_content_rejected, usage_error, .. } => {
@@ -899,6 +1011,7 @@ async fn drive_passthrough_stream(
                     sink.set_active_uid(&st.uid);
                 }
                 obs.reset(&mut usage_guard);
+dsml.reset();
                 failover_jitter(ctx.cfg.failover_jitter).await;
                 continue;
             }
@@ -943,6 +1056,7 @@ async fn drive_passthrough_stream(
                     ),
                 );
                 obs.reset(&mut usage_guard);
+dsml.reset();
                 failover_jitter(ctx.cfg.failover_jitter).await;
                 continue;
             }
@@ -962,6 +1076,7 @@ async fn drive_passthrough_stream(
             ctx.rotator
                 .store()
                 .clear_account_cooldown(&st.uid, &model_name, Some(t0 * 1000.0));
+            ctx.rotator.store().clear_unknown_failures(&st.uid);
         }
     }
 

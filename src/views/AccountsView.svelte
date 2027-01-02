@@ -144,7 +144,31 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  function isCredentialUnusable(acc: AccountItem): boolean {
+    function isAccountPinned(acc: AccountItem): boolean {
+      const realm = acc.is_intl ? 'global' : 'cn';
+      return settings.cfg.pinned_accounts?.[realm] === acc.uid;
+    }
+
+    async function togglePinAccount(acc: AccountItem) {
+      const realm = acc.is_intl ? 'global' : 'cn';
+      const next = { ...(settings.cfg.pinned_accounts ?? {}) };
+      if (next[realm] === acc.uid) {
+        delete next[realm];
+        const ok = await settings.persist({ pinned_accounts: next });
+        if (ok) toast.push(`已解除 ${realm === 'global' ? '国际' : '国内'} 账号锁定`, 'success');
+      } else {
+        next[realm] = acc.uid;
+        const ok = await settings.persist({ pinned_accounts: next });
+        if (ok) {
+          toast.push(
+            `已严格锁定 ${acc.nickname || acc.uid}（${realm === 'global' ? '国际' : '国内'}，不自动换号）`,
+            'success'
+          );
+        }
+      }
+    }
+
+    function isCredentialUnusable(acc: AccountItem): boolean {
     return Boolean(acc.token_expired || acc.token_invalid_reason);
   }
 
@@ -662,11 +686,29 @@
           </div>
         </div>
 
+        {#if usageSummary.expiry_buckets}
+          {@const eb = usageSummary.expiry_buckets}
+          <div class="toolbar-group" style="margin-top: 6px; font-size: 11px;">
+            <span class="badge badge-danger mono">≤3天 {eb.within_3d}</span>
+            <span class="badge badge-warn mono">≤7天 {eb.within_7d}</span>
+            <span class="badge badge-accent mono">≤30天 {eb.within_30d}</span>
+            <span class="badge mono">&gt;30天 {eb.beyond_30d}</span>
+            {#if eb.no_expiry > 0}
+              <span class="badge mono">无到期 {eb.no_expiry}</span>
+            {/if}
+          </div>
+        {/if}
+
         {#if usageSummary.packages && usageSummary.packages.length > 0}
           <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 6px;">
             {#each usageSummary.packages as pkg}
               <div class="metric-row">
-                <span class="mono" style="font-size: 12px;">{pkg.code}</span>
+                <span class="mono" style="font-size: 12px;">
+                  {pkg.code}
+                  {#if pkg.expire_day}
+                    <span class="muted" style="font-size: 10.5px;"> · 到期 {pkg.expire_day}</span>
+                  {/if}
+                </span>
                 <span class="mono muted">剩余 {pkg.remain} / {pkg.total} {pkg.unit}</span>
               </div>
             {/each}
@@ -908,6 +950,14 @@
                   设为活跃
                 </button>
               {/if}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onclick={() => void togglePinAccount(acc)}
+                title="按区域严格锁定该账号（启用后绝不自动换号）"
+              >
+                {isAccountPinned(acc) ? '🔒 已锁定' : '锁定'}
+              </button>
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"

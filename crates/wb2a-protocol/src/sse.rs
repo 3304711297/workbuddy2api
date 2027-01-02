@@ -89,6 +89,24 @@ pub fn sanitize_delta_obj(obj: &Value) -> (bool, Value) {
                     }
                 }
 
+                // Strip inert WorkBuddy SSE placeholders (`function_call: null`, `extra_fields: null`,
+                // `refusal: ""` / `refusal: null`) without dropping real payloads.
+                if !drop_delta {
+                    for key in ["function_call", "extra_fields"] {
+                        if new_delta.get(key).is_some_and(Value::is_null) {
+                            new_delta.remove(key);
+                            delta_changed = true;
+                        }
+                    }
+                    if new_delta.get("refusal").is_some_and(is_empty_delta_val) {
+                        new_delta.remove("refusal");
+                        delta_changed = true;
+                    }
+                    if delta_changed && new_delta.is_empty() {
+                        drop_delta = true;
+                    }
+                }
+
                 // Upstream PR #276 (niyouqianma/workbuddy2api-hub): omit empty `function.name: ""`
                 // placeholders in streaming `tool_calls` deltas so clients do not overwrite an
                 // already received tool name while keeping index/id/arguments intact.
@@ -423,6 +441,39 @@ mod tests {
             }]
         });
         assert!(!sanitize_delta_obj(&clean_only_non_empty).0);
+    }
+
+    #[test]
+    fn sanitize_delta_strips_inert_null_and_empty_refusal_placeholders() {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "content": "hello",
+                    "function_call": null,
+                    "extra_fields": null,
+                    "refusal": ""
+                }
+            }]
+        });
+        let (changed, cleaned) = sanitize_delta_obj(&chunk);
+        assert!(changed);
+        assert_eq!(cleaned["choices"][0]["delta"], json!({ "content": "hello" }));
+
+        let only_inert = json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "function_call": null, "extra_fields": null, "refusal": "" }
+            }]
+        });
+        let (changed2, cleaned2) = sanitize_delta_obj(&only_inert);
+        assert!(changed2);
+        assert_eq!(cleaned2["choices"].as_array().unwrap().len(), 0);
+
+        let real_refusal = json!({
+            "choices": [{ "index": 0, "delta": { "refusal": "policy" } }]
+        });
+        assert!(!sanitize_delta_obj(&real_refusal).0);
     }
 
     #[test]

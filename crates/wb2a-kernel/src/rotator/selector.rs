@@ -24,6 +24,10 @@ pub enum SelectOutcome {
         probe_acquired: bool,
     },
     AllCooldownBusy,
+    PinnedUnavailable {
+        realm: String,
+        uid: String,
+    },
     RestrictionHold {
         remain_secs: f64,
     },
@@ -204,6 +208,59 @@ impl AccountRotator {
                 .is_some_and(|c| c.is_account_decrypt_failed(uid))
     }
 
+    pub(super) fn pinned_uid_for_scope(
+        &self,
+        scope: ModelRegionScope,
+        all_accs: &[(String, Value)],
+    ) -> Option<(String, String)> {
+        let storage = self.storage.as_ref()?;
+        let settings = storage.load_app_settings(false);
+        let pinned_map = settings.get("pinned_accounts")?.as_object()?;
+        let realm_key = match scope {
+            ModelRegionScope::CnOnly => Some("cn"),
+            ModelRegionScope::IntlOnly => Some("global"),
+            ModelRegionScope::Any => {
+                let has_cn = all_accs.iter().any(|(_, s)| account_realm(s) != "global");
+                let has_intl = all_accs.iter().any(|(_, s)| account_realm(s) == "global");
+                if has_cn && !has_intl {
+                    Some("cn")
+                } else if has_intl && !has_cn {
+                    Some("global")
+                } else {
+                    None
+                }
+            }
+        }?;
+        let uid = pinned_map
+            .get(realm_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((realm_key.to_owned(), uid.to_owned()))
+    }
+
+    pub(super) fn is_uid_pinned(&self, uid: &str, realm: &str) -> bool {
+        let Some(ref storage) = self.storage else {
+            return false;
+        };
+        let settings = storage.load_app_settings(false);
+        settings
+            .get("pinned_accounts")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(realm))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|p| !p.is_empty() && p == uid)
+    }
+
+    pub(super) fn reserve_credits(&self) -> f64 {
+        self.storage
+            .as_ref()
+            .and_then(|s| s.load_app_settings(false).get("reserve_credits").and_then(Value::as_f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
     pub(super) fn is_account_available_for_scope(
         &self,
         uid: &str,
@@ -211,11 +268,21 @@ impl AccountRotator {
         model: &str,
         scope: ModelRegionScope,
     ) -> bool {
+        let reserve = self.reserve_credits();
+        let above_reserve = if reserve > 0.0 {
+            self.store
+                .get_cached_balance(uid)
+                .is_none_or(|bal| bal > reserve)
+        } else {
+            true
+        };
         is_account_session_eligible(session)
             && scope.allows_realm(account_realm(session))
             && !self.is_account_decrypt_failed(uid, session)
             && !self.store.is_account_cooldown(uid, model)
+            && !self.store.is_account_degraded(uid)
             && !self.store.is_session_realm_paused(session)
+            && above_reserve
     }
 
     pub fn get_candidate_uids(&self, model: &str) -> Vec<String> {

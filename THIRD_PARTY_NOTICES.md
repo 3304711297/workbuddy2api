@@ -92,8 +92,10 @@
 | `misakano7545/workbuddy2api-panel`、`niyouqianma/workbuddy2api-hub` & `orangeboyChen/codebuddy2api` | MIT | `b8dcc2f5`（PR #464）`14024` 模型池限额归入软限流冷却；`444cb9ef`/`6d66a67a`（PR #459）国内版 Turing SDK 显式关闭钥匙串写入、`turing-sdk-variant.json` 双位置严格校验（拒重复键/转义重复键/冲突/非常规文件，兼容双变体）、Windows 子进程最小化环境变量白名单与独立运行 watchdog；`10dffc26` `11153` 末尾工具消息补空 `assistant` 同号重试、`billing.rs` 负数钳位与 `OriginUnit` 回退；`dc41ec88`（PR #304）备用 `.info` 按最新 `mtime` 排序（保留 `workbuddy-desktop.info` 主优先）；`44d9c57f`（PR #332）Responses 连续 `function_call` 与 `assistant` 注释消息合并为单回合（保留图片数组）及 `length`/`content_filter` 发射 `response.incomplete`（2027-01-02，issue #77） | `crates/wb2a-kernel/src/classifier.rs` → `RATE_LIMIT_CODES`；`turing_helper.cjs` → `countTopLevelVariantKeys()` / `inspectSdkVariant()` / `configure(..., false)` / watchdog；`crates/wb2a-kernel/src/turing.rs` → `StrictVariantMarker` / `inspect_sdk_variant()` / `explicit_variant_allowed()` / `select_minimal_windows_env()`；`crates/wb2a-kernel/src/upstream_retry.rs` → `is_after_tools_refusal()` / `repair_after_tools_payload()`；`crates/wb2a-kernel/src/billing.rs` → `json_float()` / `parse_usage_payload()`；`crates/wb2a-kernel/src/auth/helpers.rs` → `find_auth_file()`；`crates/wb2a-protocol/src/responses/req.rs` → `merge_assistant_content()` / `convert_input_items()`；`crates/wb2a-protocol/src/responses/stream.rs` → `ResponsesStreamConverter::finish()` |
 | `router-for-me/EasyCLIProxyAPI` | MIT | 桌面控制台实践思路与更新交接脚本的启动确认（ack 等待）、阶段进度与失败分级回滚机制 | 应用更新交接脚本与契约测试（见 `tests/test_app_update_contract.test.js`），原记录自 README 致谢区迁入 |
 | `HanHan666666/codebuddy2openai` | MIT | 本仓库脱离 fork 前的基座代码来源（2026-09-13 自助脱离）；PR #7 的 WSL 宿主凭据穿透思路 | 版权与基座声明见 `LICENSE`；本仓库独立实现了同语义的 Windows 宿主凭据穿透逻辑 |
+| `baiyea/workbuddy2api-ui` | MIT（仅根仓及非 `relaykit` 部分；见 §8.1 AGPLv3 红线） | `0030` 上游 `Retry-After` 头解析（秒 / HTTP-date）与 `14003` 上限钳位；`0023` 聊天 401/403 HTML 网关拒绝页返回 `502 upstream_auth_rejected` 且脱敏日志；`0025` CN HTML 401 二次探测 `/v2/plugin/account` 确认 `WWW-Authenticate: invalid_token` 后才刷新；`0027` 聊天错误回写绑定发送时授权快照（防迟到响应误伤新凭据）；`0028` 模型目录按池键原子落盘缓存（不存令牌，冷启动/全失败回退）；`0029` 显式余额标志（`has_explicit_balance` 区分真实 `0` 与字段缺失）与拒绝意外重定向；`0019` 签到回执严格类型校验（拒 `"false"`/字符串 `"0"`/非对象 `data`）；`E4` `normalizeEmptyDelta` 惰性占位符清洗；`E11` 零依赖多协议模型能力探测脚本；Anthropic `tool_result.is_error` / `image.detail` 与 Responses 字符串 `image_url` 同级 `detail` 语义（**按协议语义在 Safe Rust 中独立重写，零拷贝 `relaykit` AGPLv3 源码**）（2027-01-02） | `crates/wb2a-kernel/src/classifier.rs` → `parse_retry_after_secs()` / `is_gateway_auth_html()`；`crates/wb2a-kernel/src/rotator/cooldown.rs` → `record_rate_limit_with_retry_after()`；`crates/wb2a-kernel/src/upstream_retry.rs` → `AttemptState::sent_token_fp` / `matches_live_grant()` / `confirm_cn_invalid_token_401()` / `handle_http_failure_with_retry_after()`；`crates/wb2a-kernel/src/auth/accounts.rs` → `current_token_fp()`；`crates/wb2a-kernel/src/models.rs` → `catalog_disk_cache_path()` / `save_catalog_disk_cache()` / `load_catalog_disk_cache()`；`crates/wb2a-kernel/src/billing.rs` → `parse_usage_payload()` / `fetch_billing_usage()`；`crates/wb2a-kernel/src/checkin.rs` → `is_checked_in_strict()` / `parse_checkin_code_strict()` / `data_object_or_empty()`；`scripts/probe-model-capabilities.mjs`；`crates/wb2a-protocol/src/sse.rs` → `sanitize_delta_obj()`；`crates/wb2a-protocol/src/anthropic/req.rs` → `mark_tool_result_error()` / `translate_content_part()`；`crates/wb2a-protocol/src/responses/req.rs` → `valid_image_detail()` / `image_url_part()` |
+| `renp666/workbuddy2api-ui-me`（含 `0016` 所注 MIT 源 `linguo2625469/workbuddy2api-panel`） | MIT（根仓及 `0016`；其余按设计思路在 Safe Rust 独立重写） | `0016` 出站 DSML `<｜｜DSML｜｜ calls>` 工具调用标记还原（流式与非流式双覆盖）；`0006` HTTP `429` 优先于文案启发式 `credit_exhausted` 与 WAF IP 滑动窗熔断（`60s` / `2` 不同 UID / `503 waf_ip_blocked`）；`0018` 容错正则 `code` 抽取、无状态确定性 `X-Conversation-ID` 派生补头、未知失败连败降权（`5` 次 / `10m`）；`0010` per-realm 持久化 `strict pin lock`（绝不换号，不可用回 `503 pinned_account_unavailable`，前端一键锁定）；`0017` 每日 Token 上限（`429 daily_quota_exhausted`）与保留积分下限护栏（即时热配）；`7154a113` 低频仅刷 `credit_exhausted`（402）账号自动解冻（`5m` / `800ms` / 禁重定向）；`6e0a76f7` 积分包到期分档与前端展示（`≤3天`/`≤7天`/`≤30天`/`>30天`/`无到期`）；`0008` 压缩前日度汇总永久归档 `daily_summary.json`；`0014` 鉴权拒绝审计留痕 `usage/denied.jsonl`（不记密钥）；`C03`/`C08` `/v1/*` 服务端 32-hex `X-Request-Id`、`input_missing`/`output_missing`、`p50_latency_ms`/`p95_latency_ms`（样本 `>= 5`）与 48h 强度热力条（2027-01-02） | `crates/wb2a-protocol/src/dsml.rs`；`crates/wb2a-types/src/config.rs` & `src-tauri/src/lib.rs` → `pinned_accounts` / `daily_token_limit` / `reserve_credits`；`crates/wb2a-kernel/src/rotator/{cooldown,selector,failover}.rs`；`crates/wb2a-kernel/src/storage.rs` → `merge_daily_summary()` / `record_auth_denied()` / `today_tokens_used()`；`crates/wb2a-kernel/src/middleware.rs` → `waf_ip_blocked_response()` / `daily_quota_exhausted_response()` / `request_id_middleware()`；`crates/wb2a-kernel/src/routes_api.rs` & `server.rs`；`crates/wb2a-kernel/src/upstream_prep.rs` → `derive_conversation_id()`；`crates/wb2a-kernel/src/billing.rs` → `BackgroundBalanceRecovery`；`src-tauri/src/commands/proxy/usage.rs`；`src/views/{AccountsView,ObservabilityView,SettingsView}.svelte` |
 
-> 注：`niyouqianma/workbuddy2api-hub` 的 `v1.4.0` Responses 多轮 `reasoning` item 处理已按同语义在 `responses_compat._convert_input_items`（及现 Safe Rust `crates/wb2a-protocol/src/responses/req.rs`）落地；`zx-yk/workbuddy2api-panel`（已转只读归档，见 §7.1）提及的 `11142`（`auth_forbidden`）本仓暂无硬禁用机制，未纳入当前实现。
+> 注：`niyouqianma/workbuddy2api-hub` 的 `v1.4.0` Responses 多轮 `reasoning` item 处理已按同语义在 `responses_compat._convert_input_items`（及现 Safe Rust `crates/wb2a-protocol/src/responses/req.rs`）落地；`zx-yk/workbuddy2api-panel`（已转只读归档，见 §7.1）提及的 `11142`（`auth_forbidden`）本仓暂无硬禁用机制，未纳入当前实现。`baiyea/workbuddy2api-ui` 与 `renp666/workbuddy2api-ui-me` 的已吸收项见上表，剩余待评估候选项及许可边界见 §8。
 
 ---
 
@@ -135,6 +137,43 @@
 | `ardeyouxipianyi/workbuddy2api-hub` | — | HTTP 404，延续仓为 `niyouqianma/workbuddy2api-hub` |
 
 > **维护约定**：每次从外部上游吸收新改动并推进 `tools/upstream-sources.json` 基线时，必须同步更新本文件的对应来源、借鉴项、提交哈希与落点说明。若上述已归档或 404 仓库恢复公开或出现新的延续仓，再评估是否重新纳入活跃看门。
+
+---
+
+## 8. 活跃看门上游与合规边界（2027-01-02 纳入并完成首轮吸收）
+
+以下两个仓库已于 2027-01-02 完成首次只读全量审计、纳入 `tools/upstream-sources.json` 活跃看门，并完成首轮 Safe Rust 独立吸收（已落地项见 §5）。后续推进基线时，必须继续同步更新 §5 与本节。
+
+### 8.1 `baiyea/workbuddy2api-ui`
+
+- **上游仓库**：<https://github.com/baiyea/workbuddy2api-ui>（默认分支 `main`，首次锁定基线 `38707257` / `387072574c41f63caadebfa064556ef21e4f389e`，2026-12-18）
+- **根许可证**：MIT License（冻结基座 `Sliverkiss/workbuddy2api` @ `c576b489fa22e3c156e960ee6336c4e653a0d95c`）
+- **版权声明**：
+  ```
+  Copyright (c) 2026 Sliverkiss
+  ```
+- **内含第三方与合规边界（吸收必读）**：
+  - `extensions/third_party/relaykit/`（`QuantumNous/new-api` @ `0f38a14a5e8e322ea741478b0e49878be3130e1d`）：**AGPLv3**，且包含 Section 7(b) UI 页脚强制署名（`"Frontend design and development by New API contributors."`）与 Section 7(c) 修改声明义务。**合规红线**：为维持本仓库纯 MIT 许可，**严禁直接拷贝 `relaykit/` 及补丁 `0008`/`0009`/`0010`/`0011`/`0013`/`0020` 源码**；本轮仅按协议语义独立实现 `tool_result.is_error` 与 `image.detail` / `input_image.detail`。
+  - `extensions/third_party/workbuddy_daily/`（`L0NE-6/WorkBuddy-Daily` @ `4eb33edd9dad5b516a0822bd6ffcebbd77ddf042`）：**MIT License**（`Copyright (c) 2026 L0NE-6`），附带 `NOTICE.md` 使用边界声明（不改变 MIT 已授予的代码权利，禁止收费包装/倒卖、冒充引流、删除署名、身份误导、凭据滥用与恶意分发）。
+  - 补丁 `0022`–`0030`（及 `docs/superpowers/specs/2026-12-18-dsh-go-design.md`）：仓内注明为参考 `dsh-connect-workbuddy` 接入行为独立实现的 Go 代码（无随仓许可文件）。
+- **已吸收**：见 §5（`0030` `Retry-After`、`0023` HTML 网关拒绝页 `502`、`0025` CN 401 `WWW-Authenticate: invalid_token` 二次确认、`0027` 发送授权快照校验、`0028` 目录按池键原子落盘缓存、`0029` 显式余额标志与防重定向、`0019` 签到回执严格类型校验、`E4` 惰性占位符清洗、`E11` 探测脚本与 Anthropic `is_error`/`image.detail` / Responses `input_image.detail` 语义独立重写）。
+- **明确不采纳**：`relaykit/` 与相关补丁源码（AGPLv3 红线）、Python 运行时桌面启动器及 `CreateProcessW` `unsafe` Job Object（保持本仓纯 Safe Rust 进程管控，现已使用 `CREATE_NO_WINDOW`）。
+
+### 8.2 `renp666/workbuddy2api-ui-me`
+
+- **上游仓库**：<https://github.com/renp666/workbuddy2api-ui-me>（`baiyea/workbuddy2api-ui` 的增强 fork，默认分支 `main`，首次锁定基线 `2baab477` / `2baab4778f5a7d26cfa1678d5ccda10d9719e308`，2026-10-24）
+- **根许可证**：MIT License（冻结基座 `HanawaBanana/workbuddy2api` @ `c576b489fa22e3c156e960ee6336c4e653a0d95c`）
+- **版权声明**：
+  ```
+  Copyright (c) 2026 Sliverkiss
+  ```
+- **内含第三方与合规边界（吸收必读）**：
+  - `extensions/internal/upstream/dsml.go`（补丁 `0016`）：代码注释明确注明移植自 MIT 许可仓库 `linguo2625469/workbuddy2api-panel` 的 `internal/upstream/dsml.go`（已在 §5 保留溯源声明）。
+  - 补丁 `0017`（`quota.go`）、`0018`（`degrade.go` 等）与余额刷新注释注明对标或移植自 `workbuddy2api-hub` / `workbuddy2api-panel` / `workbuddy-manager`，仓内未逐一标明对应上游 License；本轮相关能力均按设计思路在 Safe Rust 中独立重写。
+  - `console/` 中多 API Key 模型白名单、周期轻量探活等标注「对标 `new-api`（AGPL-3.0）」，为理念对标无 AGPL 代码复制；吸收时严禁拷贝 `new-api` 源码。
+  - `deploy/raccoon2api/` 含附加非商用/禁批量限制，`deploy/autoclaw2api/` 及外部旁路镜像（`zcode-proxy`/`qoder-proxy`/`ow-bridge`/`freellmapi`）仓内未记录 License，本仓单网关不涉及。
+- **已吸收**：见 §5（`0016` DSML 还原、`0006` `429` 优先与 WAF IP 滑动窗熔断、`0018` 容错正则 `code` / 确定性 `X-Conversation-ID` / 未知失败连败降权、`0010` per-realm strict pin lock、`0017` 每日 Token/保留积分护栏、`7154a113` 402 硬冷却自动解冻、`6e0a76f7` 积分包到期分档与前端展示、`0008` 日度汇总永久归档、`0014` 鉴权拒绝留痕、`C03`/`C08` `X-Request-Id` / token 缺失分项 / P50/P95 延迟 / 48h 强度热力条）。
+- **明确不采纳**：全部旁路多通道（`zcode`/`trae`/`qoder`/`autoclaw`/`raccoon`/`freellmapi`）、`openrouter.ai` 外部主动抓取（避免个人本地网关向第三方发起额外公网请求）、Docker/Linux 运维脚本及任何 `new-api` AGPL 代码。
 
 ---
 

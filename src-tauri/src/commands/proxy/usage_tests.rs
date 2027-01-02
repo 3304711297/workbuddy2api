@@ -352,3 +352,26 @@ fn usage_records_cache_hits_when_file_unchanged_and_invalidates_on_change() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aggregate_usage_tracks_missing_tokens_and_latency_percentiles() {
+    let recs = vec![
+        UsageRecord { ts: 1000, ok: true, input_tokens: None, output_tokens: Some(0), latency_ms: 100, ..Default::default() },
+        UsageRecord { ts: 2000, ok: true, input_tokens: Some(0), output_tokens: None, latency_ms: 200, ..Default::default() },
+        UsageRecord { ts: 3000, ok: true, input_tokens: Some(10), output_tokens: Some(20), latency_ms: 300, ..Default::default() },
+        UsageRecord { ts: 4000, ok: true, input_tokens: Some(10), output_tokens: Some(20), latency_ms: 400, ..Default::default() },
+    ];
+    let s4 = aggregate_usage(&recs, 5000, 1500);
+    assert_eq!(s4["overall"]["input_missing"], 1);
+    assert_eq!(s4["overall"]["output_missing"], 1);
+    assert_eq!(s4["today"]["input_missing"], 0);
+    assert_eq!(s4["today"]["output_missing"], 1);
+    assert!(s4["overall"]["p50_latency_ms"].is_null(), "<5 samples must omit p50");
+    assert!(s4["overall"]["p95_latency_ms"].is_null(), "<5 samples must omit p95");
+
+    let mut recs5 = recs;
+    recs5.push(UsageRecord { ts: 5000, ok: true, input_tokens: Some(5), output_tokens: Some(5), latency_ms: 500, ..Default::default() });
+    let s5 = aggregate_usage(&recs5, 6000, 1500);
+    assert_eq!(s5["overall"]["p50_latency_ms"], 300);
+    assert_eq!(s5["overall"]["p95_latency_ms"], 500);
+}

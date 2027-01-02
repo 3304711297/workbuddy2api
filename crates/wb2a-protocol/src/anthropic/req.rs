@@ -38,13 +38,35 @@ pub fn translate_content_part(block: &Value) -> Value {
                 .unwrap_or("")
                 .to_string(),
         };
+        let mut image_url = Map::new();
+        image_url.insert("url".into(), Value::String(url));
+        if let Some(detail) = obj
+            .get("detail")
+            .and_then(Value::as_str)
+            .filter(|d| matches!(*d, "low" | "high" | "auto"))
+        {
+            image_url.insert("detail".into(), Value::String(detail.to_owned()));
+        }
         return json!({
             "type": "image_url",
-            "image_url": { "url": url }
+            "image_url": Value::Object(image_url)
         });
     }
     let serialized = serde_json::to_string(block).unwrap_or_else(|_| block.to_string());
     json!({ "type": "text", "text": serialized })
+}
+
+fn mark_tool_result_error(content: Value) -> Value {
+    const PREFIX: &str = "Tool execution failed.";
+    match content {
+        Value::String(s) if s.trim().is_empty() => Value::String(PREFIX.to_owned()),
+        Value::String(s) => Value::String(format!("{PREFIX}\n{s}")),
+        Value::Array(mut arr) => {
+            arr.insert(0, json!({ "type": "text", "text": PREFIX }));
+            Value::Array(arr)
+        }
+        other => other,
+    }
 }
 
 /// Format Anthropic `tool_result.content`: keep structured multimodal array if images exist, else join text with `\n`.
@@ -229,7 +251,10 @@ fn translate_anthropic_messages(messages: &[Value]) -> Result<Vec<Value>, Protoc
                             .filter(|s| !s.is_empty())
                             .or_else(|| tr.get("id").and_then(Value::as_str))
                             .unwrap_or("");
-                        let tr_content = format_tool_result_content(tr.get("content"));
+                        let mut tr_content = format_tool_result_content(tr.get("content"));
+                        if tr.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            tr_content = mark_tool_result_error(tr_content);
+                        }
                         openai_msgs.push(json!({
                             "role": "tool",
                             "tool_call_id": call_id,
@@ -648,5 +673,52 @@ mod tests {
         let tr_arr = tr_parts.as_array().unwrap();
         assert_eq!(tr_arr.len(), 1, "empty text omitted in multimodal tool_result: {tr_arr:?}");
         assert_eq!(tr_arr[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn preserves_image_detail_and_marks_tool_result_is_error() {
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "tu_1", "name": "bash", "input": {} }]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": "exit status 1" },
+                        { "type": "image", "detail": "high", "source": { "type": "url", "url": "https://example.invalid/x.png" } },
+                        { "type": "image", "detail": "bogus", "source": { "type": "url", "url": "https://example.invalid/y.png" } }
+                    ]
+                }
+            ]
+        });
+        let out = translate_anthropic_request(&req).unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["content"], "Tool execution failed.\nexit status 1");
+        let user_parts = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(user_parts[0]["image_url"]["detail"], "high");
+        assert!(user_parts[1]["image_url"].get("detail").is_none());
+
+        let empty_err = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_2", "is_error": true, "content": "" },
+                    { "type": "tool_result", "tool_use_id": "tu_3", "is_error": true, "content": [
+                        { "type": "image", "source": { "type": "url", "url": "https://example.invalid/z.png" } }
+                    ] }
+                ]
+            }]
+        });
+        let out2 = translate_anthropic_request(&empty_err).unwrap();
+        let m2 = out2["messages"].as_array().unwrap();
+        assert_eq!(m2[0]["content"], "Tool execution failed.");
+        let arr = m2[1]["content"].as_array().unwrap();
+        assert_eq!(arr[0], json!({ "type": "text", "text": "Tool execution failed." }));
+        assert_eq!(arr[1]["type"], "image_url");
     }
 }

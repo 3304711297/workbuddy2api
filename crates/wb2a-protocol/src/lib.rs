@@ -7,6 +7,7 @@ pub mod anthropic;
 pub mod chat;
 pub mod chat_errors;
 pub mod desensitize;
+pub mod dsml;
 pub mod error;
 pub mod pseudo_stream;
 pub mod responses;

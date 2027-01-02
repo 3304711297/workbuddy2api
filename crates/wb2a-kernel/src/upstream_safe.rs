@@ -9,7 +9,7 @@ use crate::upstream_prep::{
     ensure_intl_system_for_headers, resolve_upstream_url, snapshot_excerpt, sync_pacer_from_settings,
     PreparedRequest, ProbeGuard, BLANK_REFUSAL_MAX_RETRIES,
 };
-use crate::upstream_retry::{handle_http_failure, handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
+use crate::upstream_retry::{handle_stream_failure, AttemptState, RetryAction, UpstreamContext};
 use crate::upstream_stream::{receiver_to_body, StreamStart, UsageRecordGuard};
 use axum::http::header::HeaderMap;
 use bytes::Bytes;
@@ -86,6 +86,7 @@ pub async fn spawn_safe_stream_upstream(
         for attempt in 0..max_attempts {
             let url = resolve_upstream_url(ctx.cfg.upstream_override.as_deref(), &st.headers);
             ensure_intl_system_for_headers(&mut st.body, &st.headers);
+            crate::upstream_prep::ensure_conversation_id_header(&mut st.headers, &st.body);
 
             let resp_res = tokio::select! {
                 _ = sink.closed() => return,
@@ -117,12 +118,14 @@ pub async fn spawn_safe_stream_upstream(
 
             let status = resp.status().as_u16();
             if status != 200 {
+                let retry_after_sec = crate::classifier::parse_retry_after_secs(resp.headers());
                 let raw = resp.bytes().await.unwrap_or_default().to_vec();
-                let action = handle_http_failure(
+                let action = crate::upstream_retry::handle_http_failure_with_retry_after(
                     &ctx,
                     &mut st,
                     status,
                     raw,
+                    retry_after_sec,
                     attempt,
                     max_attempts,
                     &rid,
@@ -147,7 +150,17 @@ pub async fn spawn_safe_stream_upstream(
 
             sink.set_active_uid(&st.uid);
             match collect_stream(resp, t0, read_timeout).await {
-                Ok((collected, ttft)) => {
+                Ok((mut collected, ttft)) => {
+                    if ctx.cfg.repair_stream_tools {
+                        let allow = wb2a_protocol::dsml::tool_name_allowlist(&st.body);
+                        let repaired = wb2a_protocol::dsml::repair_completion_dsml(&mut collected, &allow, true);
+                        if repaired > 0 {
+                            ctx.storage.write_log(
+                                LogLevel::Info,
+                                &format!("[{rid}] 🔧 从聚合流正文中还原 {repaired} 个 DSML 工具调用"),
+                            );
+                        }
+                    }
                     if is_blank_refusal(&collected)
                         && blank_retries < BLANK_REFUSAL_MAX_RETRIES
                         && attempt + 1 < max_attempts
@@ -251,6 +264,7 @@ pub async fn spawn_safe_stream_upstream(
             ctx.rotator
                 .store()
                 .clear_account_cooldown(&st.uid, &model_name, Some(t0 * 1000.0));
+            ctx.rotator.store().clear_unknown_failures(&st.uid);
         }
 
         for chunk in build_pseudo_stream_chunks(&collected, &model_name, Utc::now().timestamp()) {

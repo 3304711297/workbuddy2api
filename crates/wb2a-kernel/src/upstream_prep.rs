@@ -302,6 +302,56 @@ pub fn ensure_intl_system_for_headers(body: &mut Value, headers: &HeaderMap) {
     ensure_intl_system(body, domain);
 }
 
+/// Derive a deterministic UUID-shaped `X-Conversation-ID` from the first `user` message.
+/// Stateless (no unbounded session map) so multi-turn conversations stay sticky across restarts.
+pub fn derive_conversation_id(body: &Value) -> Option<String> {
+    let msgs = body.get("messages").and_then(Value::as_array)?;
+    let first_user = msgs
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+    let content = first_user.get("content")?;
+    let sig_input = match content {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Array(parts) => {
+            let mut buf = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    buf.push_str(t.trim());
+                } else if let Some(tp) = p.get("type").and_then(Value::as_str) {
+                    let digest = wb2a_atrest::sha256_bytes(p.to_string().as_bytes());
+                    buf.push_str(&format!("[{tp}:{:02x}{:02x}{:02x}{:02x}]", digest[0], digest[1], digest[2], digest[3]));
+                }
+            }
+            buf
+        }
+        other => other.to_string(),
+    };
+    if sig_input.is_empty() {
+        return None;
+    }
+    let d = wb2a_atrest::sha256_bytes(format!("wb2a-conv:{sig_input}").as_bytes());
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3],
+        d[4], d[5],
+        d[6] & 0x0f, d[7],
+        (d[8] & 0x3f) | 0x80, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15]
+    ))
+}
+
+/// Ensure outbound headers carry `x-conversation-id` when absent (guards against gray `11-128`).
+pub fn ensure_conversation_id_header(headers: &mut HeaderMap, body: &Value) {
+    if headers.contains_key("x-conversation-id") {
+        return;
+    }
+    if let Some(cid) = derive_conversation_id(body) {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&cid) {
+            headers.insert(reqwest::header::HeaderName::from_static("x-conversation-id"), hv);
+        }
+    }
+}
+
 pub fn last_user_text(messages: &[Value]) -> String {
     for msg in messages.iter().rev() {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
@@ -536,5 +586,48 @@ mod tests {
         assert_eq!(pro.body["messages"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_conversation_id_is_deterministic_and_multimodal_stable() {
+        let b1 = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "hello world" }
+            ]
+        });
+        let b2 = json!({
+            "messages": [
+                { "role": "user", "content": "hello world" },
+                { "role": "assistant", "content": "hi" },
+                { "role": "user", "content": "follow up" }
+            ]
+        });
+        let c1 = derive_conversation_id(&b1).expect("cid");
+        let c2 = derive_conversation_id(&b2).expect("cid");
+        assert_eq!(c1, c2, "same first user turn must share conversation id");
+        assert_eq!(c1.len(), 36);
+        assert_eq!(c1.chars().nth(14), Some('4'));
+
+        let mut hdrs = HeaderMap::new();
+        ensure_conversation_id_header(&mut hdrs, &b1);
+        assert_eq!(hdrs.get("x-conversation-id").unwrap().to_str().unwrap(), c1);
+
+        let custom = HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-conversation-id"),
+            reqwest::header::HeaderValue::from_static("client-supplied-id"),
+        )]);
+        let mut h2 = custom.clone();
+        ensure_conversation_id_header(&mut h2, &b1);
+        assert_eq!(h2.get("x-conversation-id").unwrap(), "client-supplied-id");
+
+        let img = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }]
+            }]
+        });
+        let img_cid = derive_conversation_id(&img).expect("multimodal cid");
+        assert_eq!(img_cid.len(), 36);
     }
 }

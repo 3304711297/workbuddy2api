@@ -199,5 +199,7 @@ test('upstream-sources.json excludes archived/404 repos and absorbed fields, REA
   assert.ok(!readme.includes('turbomind66'));
   assert.ok(!readme.includes('orangeboyChen'));
   assert.ok(!readme.includes('neipor'));
+  assert.ok(!readme.includes('baiyea'));
+  assert.ok(!readme.includes('renp666'));
   assert.ok(readme.includes('THIRD_PARTY_NOTICES.md'));
 });

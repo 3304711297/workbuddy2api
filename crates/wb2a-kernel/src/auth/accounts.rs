@@ -284,6 +284,25 @@ impl CredentialManager {
             .unwrap_or_default()
     }
 
+    /// SHA-256 8-byte hex fingerprint of the account's current access token, if readable.
+    pub fn current_token_fp(&self, uid: &str) -> Option<String> {
+        if uid.is_empty() {
+            return None;
+        }
+        let (_, accs) = self.read_all_accounts(false);
+        let sess = accs.get(uid)?;
+        let auth = sess.get("auth")?.as_object()?;
+        let tok = auth
+            .get("accessToken")
+            .or_else(|| auth.get("token"))
+            .and_then(Value::as_str)?
+            .trim();
+        if tok.is_empty() || tok.starts_with("$wbEncrypted") || tok.contains("envelope") {
+            return None;
+        }
+        Some(wb2a_atrest::sha256_hex8(tok.as_bytes()))
+    }
+
     pub fn list_all_accounts(&self) -> Vec<(String, Value)> {
         let (_, accounts) = self.read_all_accounts(false);
         if accounts.is_empty() && self.legacy_info_path.is_some() && !self.accounts_file_is_managed() {

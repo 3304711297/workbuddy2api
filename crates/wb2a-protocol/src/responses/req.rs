@@ -254,24 +254,45 @@ fn extract_reasoning_text(item: &Map<String, Value>) -> String {
     }
 }
 
+fn valid_image_detail(item: &Map<String, Value>) -> Option<&str> {
+    item.get("detail")
+        .and_then(Value::as_str)
+        .filter(|d| matches!(*d, "low" | "high" | "auto"))
+}
+
 fn image_url_part(item: &Map<String, Value>) -> Option<Value> {
+    let sibling_detail = valid_image_detail(item);
     match item.get("image_url") {
-        Some(Value::String(u)) => Some(json!({ "type": "image_url", "image_url": { "url": u } })),
-        Some(Value::Object(iu)) => {
-            if iu.contains_key("url") {
-                Some(json!({ "type": "image_url", "image_url": iu }))
-            } else if let Some(top_url) = item.get("url").and_then(Value::as_str) {
-                let mut fixed = iu.clone();
-                fixed.insert("url".into(), json!(top_url));
-                Some(json!({ "type": "image_url", "image_url": fixed }))
-            } else {
-                Some(json!({ "type": "image_url", "image_url": iu }))
+        Some(Value::String(u)) => {
+            let mut iu = Map::new();
+            iu.insert("url".into(), Value::String(u.clone()));
+            if let Some(d) = sibling_detail {
+                iu.insert("detail".into(), Value::String(d.to_owned()));
             }
+            Some(json!({ "type": "image_url", "image_url": Value::Object(iu) }))
         }
-        _ => item
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|u| json!({ "type": "image_url", "image_url": { "url": u } })),
+        Some(Value::Object(iu)) => {
+            let mut fixed = iu.clone();
+            if !fixed.contains_key("url") {
+                if let Some(top_url) = item.get("url").and_then(Value::as_str) {
+                    fixed.insert("url".into(), json!(top_url));
+                }
+            }
+            if !fixed.contains_key("detail") {
+                if let Some(d) = sibling_detail {
+                    fixed.insert("detail".into(), Value::String(d.to_owned()));
+                }
+            }
+            Some(json!({ "type": "image_url", "image_url": fixed }))
+        }
+        _ => item.get("url").and_then(Value::as_str).map(|u| {
+            let mut iu = Map::new();
+            iu.insert("url".into(), Value::String(u.to_owned()));
+            if let Some(d) = sibling_detail {
+                iu.insert("detail".into(), Value::String(d.to_owned()));
+            }
+            json!({ "type": "image_url", "image_url": Value::Object(iu) })
+        }),
     }
 }
 
@@ -1197,5 +1218,28 @@ mod tests {
         assert_eq!(msgs[1]["tool_call_id"], "c1");
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["tool_call_id"], "c2");
+    }
+
+    #[test]
+    fn preserves_sibling_image_detail_for_string_and_object_image_urls() {
+        let out = responses_request_to_chat(&json!({
+            "model": "glm-5.3",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": "https://example.invalid/a.png", "detail": "high" },
+                    { "type": "input_image", "image_url": "https://example.invalid/b.png", "detail": "invalid" },
+                    { "type": "input_image", "image_url": { "url": "https://example.invalid/c.png" }, "detail": "low" },
+                    { "type": "input_image", "image_url": { "url": "https://example.invalid/d.png", "detail": "auto" }, "detail": "high" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let parts = out["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["image_url"], json!({ "url": "https://example.invalid/a.png", "detail": "high" }));
+        assert_eq!(parts[1]["image_url"], json!({ "url": "https://example.invalid/b.png" }));
+        assert_eq!(parts[2]["image_url"], json!({ "url": "https://example.invalid/c.png", "detail": "low" }));
+        assert_eq!(parts[3]["image_url"], json!({ "url": "https://example.invalid/d.png", "detail": "auto" }));
     }
 }

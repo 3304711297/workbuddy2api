@@ -317,14 +317,27 @@ fn tps_duration_ms(output_tokens: i64, latency_ms: i64, ttft_ms: i64) -> i64 {
     latency_ms
 }
 
+/// 计算已排序切片的线性分位（0.0..=1.0）；空切片返回 None。
+fn percentile_sorted(sorted: &[i64], q: f64) -> Option<i64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted.get(idx.min(sorted.len() - 1)).copied()
+}
+
 /// 聚合用量记录（纯函数，便于单测）：
 /// - today 按「本地今日零点」epoch 毫秒（local_midnight_ms）切分；
 /// - hourly 按 UTC 整点分桶（前端按本地时区渲染标签），固定最近 48 个含空桶；
-/// - TPS = Σ输出tokens×1000 / Σ有效时长，生成窗口过短或疑似攒批回吐时退回端到端 latency_ms。
+/// - TPS = Σ输出tokens×1000 / Σ有效时长，生成窗口过短或疑似攒批回吐时退回端到端 latency_ms；
+/// - 同步输出 input_missing / output_missing（区分缺失与真实 0）及 P50/P95 延迟（样本 >= 5）。
 fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: i64) -> serde_json::Value {
     let (mut t_req, mut t_ok, mut t_fail, mut t_in, mut t_out) = (0i64, 0i64, 0i64, 0i64, 0i64);
     let (mut d_req, mut d_ok, mut d_fail, mut d_in, mut d_out) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut t_in_missing, mut t_out_missing) = (0i64, 0i64);
+    let (mut d_in_missing, mut d_out_missing) = (0i64, 0i64);
     let mut lat_sum = 0i64;
+    let mut latencies: Vec<i64> = Vec::new();
     let mut tps_out_sum = 0i64;
     let mut tps_dur_sum = 0i64;
     let mut tps_samples = 0i64;
@@ -340,11 +353,16 @@ fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: 
     for r in records {
         t_req += 1;
         if r.ok { t_ok += 1 } else { t_fail += 1 }
+        if r.input_tokens.is_none() { t_in_missing += 1; }
+        if r.output_tokens.is_none() { t_out_missing += 1; }
         let i = r.input_tokens.unwrap_or(0);
         let o = r.output_tokens.unwrap_or(0);
         t_in += i;
         t_out += o;
         lat_sum += r.latency_ms;
+        if r.latency_ms > 0 {
+            latencies.push(r.latency_ms);
+        }
         if let Some(ttft) = r.ttft_ms.filter(|&t| r.ok && r.latency_ms > t && r.output_tokens.is_some()) {
             let dur = tps_duration_ms(o, r.latency_ms, ttft);
             if dur > 0 {
@@ -356,6 +374,8 @@ fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: 
         if r.ts >= local_midnight_ms {
             d_req += 1;
             if r.ok { d_ok += 1 } else { d_fail += 1 }
+            if r.input_tokens.is_none() { d_in_missing += 1; }
+            if r.output_tokens.is_none() { d_out_missing += 1; }
             d_in += i;
             d_out += o;
         }
@@ -385,16 +405,27 @@ fn aggregate_usage(records: &[UsageRecord], now_utc_ms: i64, local_midnight_ms: 
 
     let tps = if tps_dur_sum > 0 { tps_out_sum as f64 * 1000.0 / tps_dur_sum as f64 } else { 0.0 };
     let avg_latency = if t_req > 0 { lat_sum / t_req } else { 0 };
+    let (p50_latency, p95_latency) = if latencies.len() >= 5 {
+        latencies.sort_unstable();
+        (percentile_sorted(&latencies, 0.50), percentile_sorted(&latencies, 0.95))
+    } else {
+        (None, None)
+    };
 
     serde_json::json!({
         "today": {
             "requests": d_req, "ok": d_ok, "failed": d_fail,
             "input_tokens": d_in, "output_tokens": d_out,
+            "input_missing": d_in_missing, "output_missing": d_out_missing,
         },
         "overall": {
             "requests": t_req, "ok": t_ok, "failed": t_fail,
             "input_tokens": t_in, "output_tokens": t_out,
-            "avg_latency_ms": avg_latency, "tps": tps, "tps_samples": tps_samples,
+            "input_missing": t_in_missing, "output_missing": t_out_missing,
+            "avg_latency_ms": avg_latency,
+            "p50_latency_ms": p50_latency,
+            "p95_latency_ms": p95_latency,
+            "tps": tps, "tps_samples": tps_samples,
         },
         "hourly": hourly,
     })

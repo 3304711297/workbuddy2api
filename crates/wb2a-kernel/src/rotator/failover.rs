@@ -87,6 +87,34 @@ impl AccountRotator {
                     .into(),
             ));
         }
+
+        // Strict per-realm pin lock: never silently switch to another account when a realm is pinned.
+        if let Some((pin_realm, pin_uid)) = self.pinned_uid_for_scope(scope, &all_accs) {
+            let avail = all_accs
+                .iter()
+                .find(|(u, _)| u == &pin_uid)
+                .is_some_and(|(u, s)| self.is_account_available_for_scope(u, s, model, scope));
+            if !avail {
+                return Ok(SelectOutcome::PinnedUnavailable {
+                    realm: pin_realm,
+                    uid: pin_uid,
+                });
+            }
+            let headers = cred
+                .get_headers_for_uid_strict(&pin_uid)
+                .await
+                .map_err(|_| {
+                    RotatorError::NoCredentials(format!(
+                        "严格锁定账号 {pin_uid}（{pin_realm}）鉴权头构建失败"
+                    ))
+                })?;
+            return Ok(SelectOutcome::Selected {
+                uid: pin_uid,
+                headers,
+                probe_acquired: false,
+            });
+        }
+
         let active_entry = all_accs.iter().find(|(u, _)| u == &active_uid);
         let active_eligible =
             active_entry.is_some_and(|(_, s)| is_account_session_eligible(s));
@@ -394,6 +422,11 @@ impl AccountRotator {
         let nick = self.nickname_for(current_uid);
 
         let all_accs = self.get_all_accounts();
+        if let Some((_, sess)) = all_accs.iter().find(|(u, _)| u == current_uid) {
+            if self.is_uid_pinned(current_uid, account_realm(sess)) {
+                return None;
+            }
+        }
         let next_uid = {
             let mut inner = self.inner.lock();
             if inner.mode != "failover" && inner.mode != "roundrobin" {
