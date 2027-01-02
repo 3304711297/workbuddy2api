@@ -624,7 +624,18 @@ fn desktop_import_candidates() -> Vec<(std::path::PathBuf, &'static str, bool)> 
     let local = super::shared::local_appdata();
     vec![
         (home.join(".workbuddy-ai").join("auth").join("workbuddy-desktop-ai.info"), INTL_DOMAIN, true),
+        (home.join(".workbuddy").join("auth").join("workbuddy-desktop-ai.info"), INTL_DOMAIN, true),
         (home.join(".workbuddy").join("auth").join("workbuddy-desktop.info"), CN_DOMAIN, false),
+        (
+            local
+                .join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth")
+                .join("workbuddy-desktop-ai.info"),
+            INTL_DOMAIN,
+            true,
+        ),
         (
             local
                 .join("CodeBuddyExtension")
@@ -636,6 +647,39 @@ fn desktop_import_candidates() -> Vec<(std::path::PathBuf, &'static str, bool)> 
             false,
         ),
     ]
+}
+
+fn is_transient_file_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32)
+}
+
+fn read_desktop_info_with_retry(
+    path: &std::path::Path,
+    attempts: usize,
+    delay: std::time::Duration,
+) -> Result<String, String> {
+    let tries = attempts.max(1);
+    let mut last_err = String::new();
+    for i in 0..tries {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| format!("UTF-8 解码失败: {e}"))?;
+                return Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if i + 1 < tries && is_transient_file_lock(&e) {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn extract_clean_desktop_session(
@@ -807,7 +851,7 @@ pub fn accounts_import_desktop() -> Result<Vec<AccountItem>, String> {
         if !path.is_file() {
             continue;
         }
-        let raw = match super::shared::read_text_strip_bom(&path) {
+        let raw = match read_desktop_info_with_retry(&path, 3, std::time::Duration::from_millis(250)) {
             Ok(s) => s,
             Err(e) => {
                 errors.push(format!("{}: {e}", path.display()));
@@ -1603,5 +1647,29 @@ mod tests {
         assert!(with_hdr.contains("HTTP 401"));
         assert!(with_hdr.contains("WWW-Authenticate"));
         assert!(with_hdr.contains("token expired"));
+    }
+
+    #[test]
+    fn desktop_import_candidates_includes_migrated_ai_edition_paths() {
+        let norm: Vec<String> = desktop_import_candidates()
+            .into_iter()
+            .map(|(p, _, _)| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        assert!(
+            norm.iter().any(|s| s.ends_with("/.workbuddy/auth/workbuddy-desktop-ai.info")),
+            "missing ~/.workbuddy/auth/workbuddy-desktop-ai.info in {norm:?}"
+        );
+        assert!(
+            norm.iter().any(|s| s.ends_with("/codebuddyextension/data/public/auth/workbuddy-desktop-ai.info")),
+            "missing CodeBuddyExtension/.../workbuddy-desktop-ai.info in {norm:?}"
+        );
+        // Verify BOM stripping in read_desktop_info_with_retry.
+        let tmp = std::env::temp_dir().join(format!("wb2a_auth_bom_{}", std::process::id()));
+        let _ = std::fs::write(&tmp, "\u{feff}{\"ok\":true}");
+        assert_eq!(
+            read_desktop_info_with_retry(&tmp, 2, std::time::Duration::ZERO).as_deref(),
+            Ok("{\"ok\":true}")
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

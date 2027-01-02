@@ -161,7 +161,23 @@
       "branch": "main",
       "last_synced_commit": "2baab477",
       "last_synced_sha": "2baab4778f5a7d26cfa1678d5ccda10d9719e308",
-      "note": "baiyea/workbuddy2api-ui 的活跃增强 fork（基线 ddba4b43，MIT 根许可 Copyright (c) 2026 Sliverkiss；patches 0001-0018 + console 网关层）；监控整仓新提交。【2027-01-02 全量审计 ddba4b43→2baab477（191 提交）并完成全部高价值项吸收】① **已吸收**（Safe Rust + Svelte 5 独立实现）：0016 DSML 工具调用标记还原（流式+非流式，MIT 源 linguo2625469/workbuddy2api-panel）；0006 429 优先于文案 credit_exhausted 与 WAF IP 滑动窗熔断（60s/2 UID/503 waf_ip_blocked）；0018 容错正则 code、确定性 X-Conversation-ID 补头、未知失败连败降权（5次/10m）；0010 per-realm strict pin lock（前端一键锁定）；0017 每日 Token 上限与保留积分护栏（UI 热配）；7154a113 402 硬冷却自动解冻；6e0a76f7 积分包到期分档展示；0008 日度汇总永久归档 daily_summary.json；0014 鉴权拒绝审计留痕 usage/denied.jsonl；C03/C08 X-Request-Id、缺失分项、P50/P95 延迟与 48h 强度热力条；② **明确不采纳**：全部旁路多通道、openrouter.ai 主动外部抓取、Docker/Linux 脚本与 new-api AGPL 源码。详情见 THIRD_PARTY_NOTICES.md §5/§8。"
+      "note": "baiyea/workbuddy2api-ui 的活跃增强 fork（基线 ddba4b43，MIT 根许可 Copyright (c) 2026 Sliverkiss；patches 0001-0018 + console 网关层）；监控整仓新提交。【2027-01-02 全量审计 ddba4b43→2baab477（191 提交）并完成全部高价值项吸收】① **已吸收**（Safe Rust + Svelte 5 独立实现）：0016 DSML 工具调用标记还原（流式+非流式，MIT 源 linguo2625469/workbuddy2api-panel）；0006 429 优先于文案 credit_exhausted 与 WAF IP 滑动窗熔断（60s/2 UID/503 waf_ip_blocked）；0018 容错正则 code、确定性 X-Conversation-ID 补头、未知失败连败降权（5次/10m）；0010 per-realm strict pin lock（前端一键锁定）；0017 每日 Token 上限与保留积分护栏（UI 热配）；7154a113 402 硬冷却自动解冻；6e0a76f7 积分包到期分档展示；0008 日度汇总永久归档 daily_summary.json；0014 鉴权拒绝留痕 usage/denied.jsonl；C03/C08 X-Request-Id、缺失分项、P50/P95 延迟与 48h 强度热力条；② **明确不采纳**：全部旁路多通道、openrouter.ai 主动外部抓取、Docker/Linux 脚本与 new-api AGPL 源码。详情见 THIRD_PARTY_NOTICES.md §5/§8。"
+    },
+    "wb2api-upstream-workbuddy-daily": {
+      "name": "WorkBuddy-Daily 签到与积分/风控参考（L0NE-6，借鉴雷达）",
+      "repo": "L0NE-6/WorkBuddy-Daily",
+      "branch": "main",
+      "last_synced_commit": "c5e03d43",
+      "last_synced_sha": "c5e03d4305479fcbaa82ee15a2ac981545e3d865",
+      "note": "WorkBuddy 国内/国际版全能签到与只读积分报告脚本（v75，MIT + NOTICE.md 使用边界声明，Copyright (c) 2026 L0NE-6）；监控整仓新提交以追踪上游签到业务码、企业额度接口、11140/11-128 风控分类及国际版协议头演进。【2027-01-02 首次只读全量审计并完成首轮 Safe Rust 独立吸收，基线 c5e03d43】① **已吸收**：签到 code=10001 四语义拆分（400 企业拒绝 / 429 请求处理中回查 / 500 稍后重试 / 锚定正则+回读确认已签，批签 skipped_enterprise）；daily_credit+bonus_credit 拆分金额兜底；11140 扫描 displayTips 并先排除限流词（保留 request illegal 现行语义）；② **待真实样本/按需评估**：/v2/billing/meter/get-enterprise-user-usage、/billing/meter/get-user-resource 批次明细、request illegal 语义核查、国际版 5.8.4 chat_headers 对照；③ **明确不采纳**：多渠道推送矩阵、成长中心全自动任务/CDP 换血/小程序链式任务/真实对话打点、青龙/Actions 部署、短信登录独立工具与关闭 TLS 证书校验。详情见 THIRD_PARTY_NOTICES.md §5/§8.3。"
+    },
+    "wb2api-upstream-auto-signin": {
+      "name": "workbuddy-auto-signin 凭据解密与签到参考（88lin，借鉴雷达）",
+      "repo": "88lin/workbuddy-auto-signin",
+      "branch": "main",
+      "last_synced_commit": "66818ae5",
+      "last_synced_sha": "66818ae5c0bd84e143fc6471b95355754edabba9",
+      "note": "WorkBuddy 零依赖自动签到与客户端凭据解密脚本（v1.9.0，MIT，Copyright (c) 2026 88lin）；监控整仓新提交以追踪桌面端 $wbEncrypted 加密协议变化、版本目录激活指针、凭据路径迁移及签到/企业账号兼容修复。【2027-01-02 首次只读全量审计并完成首轮 Safe Rust 独立吸收，基线 66818ae5】① **已吸收**：wb2a-atrest 注册表 InstallLocation+DisplayIcon 双字段提取（防失效目录遮蔽）；activation.record（WB-ACTIVATION-1）激活版本优先；run_helper 剥离继承 NODE_*/ELECTRON_*/WORKBUDDY_* 并容忍启动前缀日志行；desktop_import_candidates 补齐迁移后 workbuddy-desktop-ai.info 路径与 Windows 瞬时文件锁重试；② **待真实样本/按需评估**：ultimate/exclusive/enterprise 账号签到省略企业头（issue #17）、离线 doctor 诊断、makeup_dates=已补签 语义备忘；③ **明确不采纳**：Qoder 签到脚本与安装器、成长中心自动写接口/盲盒抽奖/连登兑换、Python 运行时依赖、macOS launchd/Linux cron 与赞助商广告。详情见 THIRD_PARTY_NOTICES.md §5/§8.4。"
     }
   }
 }

@@ -172,19 +172,14 @@ fn is_workbuddy_desktop_display_name(name: &str) -> bool {
     lower.contains("workbuddy") && !lower.contains("workbuddy2api")
 }
 
-fn parse_uninstall_install_root(
-    install_location: Option<&str>,
-    display_icon: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(loc) = install_location.map(str::trim).filter(|s| !s.is_empty()) {
-        let trimmed = loc.trim_matches('"').trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    let mut s = display_icon?.trim();
+fn parse_uninstall_entry_dir(raw: &str, is_display_icon: bool) -> Option<PathBuf> {
+    let mut s = raw.trim();
     if s.is_empty() {
         return None;
+    }
+    if !is_display_icon {
+        let trimmed = s.trim_matches('"').trim();
+        return (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
     }
     if let Some(rest) = s.strip_prefix('"') {
         s = rest.split('"').next().unwrap_or("").trim();
@@ -214,6 +209,63 @@ fn parse_uninstall_install_root(
             .map(Path::to_path_buf);
     }
     Some(p.to_path_buf())
+}
+
+/// Extract candidate install roots from BOTH `InstallLocation` and `DisplayIcon`
+/// so a stale `InstallLocation` never masks a valid `DisplayIcon`.
+fn parse_uninstall_install_roots(
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(loc) = install_location {
+        if let Some(dir) = parse_uninstall_entry_dir(loc, false) {
+            push_unique_path(&mut out, &mut seen, dir);
+        }
+    }
+    if let Some(icon) = display_icon {
+        if let Some(dir) = parse_uninstall_entry_dir(icon, true) {
+            push_unique_path(&mut out, &mut seen, dir);
+        }
+    }
+    out
+}
+
+fn is_strict_semver(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Read `<base>/activation.record` (`WB-ACTIVATION-1` header, line 4 = active version).
+fn read_activated_version(base: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(base.join("activation.record")).ok()?;
+    let mut buf = Vec::new();
+    file.take(4096).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "WB-ACTIVATION-1" {
+        return None;
+    }
+    let ver = lines.nth(2)?.trim();
+    is_strict_semver(ver).then(|| ver.to_owned())
+}
+
+/// Extract the last canonical 44-char base64 key line from helper stdout,
+/// tolerating launcher prefix log lines.
+fn parse_helper_key_output(stdout: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.len() == 44 && b64_key_re().is_match(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -253,12 +305,10 @@ fn uninstall_install_roots() -> Vec<PathBuf> {
             }
             let install_location: Option<String> = entry.get_value("InstallLocation").ok();
             let display_icon: Option<String> = entry.get_value("DisplayIcon").ok();
-            if let Some(root) = parse_uninstall_install_root(
+            roots.extend(parse_uninstall_install_roots(
                 install_location.as_deref(),
                 display_icon.as_deref(),
-            ) {
-                roots.push(root);
-            }
+            ));
         }
     }
     roots
@@ -343,8 +393,18 @@ pub fn desktop_candidates_from_env(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     // Pass 1: versioned Electron binaries across ALL bases (never let a root stub shadow them).
+    // Prefer the version pinned by `<base>/activation.record` before descending semver fallback.
     for base in &bases {
-        for ver_dir in list_sorted_version_dirs(&base.join("versions"), None) {
+        let versions_dir = base.join("versions");
+        let mut ver_dirs = Vec::new();
+        if let Some(active) = read_activated_version(base) {
+            let active_dir = versions_dir.join(active);
+            if active_dir.is_dir() {
+                ver_dirs.push(active_dir);
+            }
+        }
+        ver_dirs.extend(list_sorted_version_dirs(&versions_dir, None));
+        for ver_dir in ver_dirs {
             for exe in app_names {
                 push_unique_path(&mut out, &mut seen, ver_dir.join(exe));
             }
@@ -460,9 +520,17 @@ fn run_command_with_timeout(
 
 fn run_helper(exe: &Path) -> Result<[u8; 32], AtRestError> {
     let mut cmd = Command::new(exe);
-    cmd.args(["-e", HELPER_SCRIPT])
-        .env("ELECTRON_RUN_AS_NODE", "1")
-        .env_remove("NODE_OPTIONS")
+    cmd.args(["-e", HELPER_SCRIPT]);
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("NODE_")
+            || upper.starts_with("ELECTRON_")
+            || upper.starts_with("WORKBUDDY_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("ELECTRON_RUN_AS_NODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -475,7 +543,7 @@ fn run_helper(exe: &Path) -> Result<[u8; 32], AtRestError> {
     }
 
     let output = run_command_with_timeout(&mut cmd, HELPER_TIMEOUT)?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stdout = parse_helper_key_output(&output.stdout).unwrap_or_default();
     if !output.status.success() || stdout.len() != 44 {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail: String = stderr.trim().chars().take(200).collect();
@@ -666,6 +734,41 @@ mod tests {
     }
 
     #[test]
+    fn desktop_candidates_prefers_activation_record_over_higher_semver_dir() {
+        let tmp = std::env::temp_dir().join(format!("wb2a_atrest_act_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let reg_root = tmp.join("WorkBuddy");
+        let v_active = reg_root.join("versions").join("5.12.0");
+        let v_staged = reg_root.join("versions").join("5.14.0");
+        std::fs::create_dir_all(&v_active).unwrap();
+        std::fs::create_dir_all(&v_staged).unwrap();
+        std::fs::write(
+            reg_root.join("activation.record"),
+            "WB-ACTIVATION-1\nline2\nline3\n5.12.0\n",
+        )
+        .unwrap();
+
+        let cands = desktop_candidates_from_env(&[], None, std::slice::from_ref(&reg_root));
+        let norm: Vec<String> = cands
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        let active_idx = norm
+            .iter()
+            .position(|s| s.ends_with("/versions/5.12.0/workbuddy-app.exe"))
+            .expect("activated version must be listed");
+        let staged_idx = norm
+            .iter()
+            .position(|s| s.ends_with("/versions/5.14.0/workbuddy-app.exe"))
+            .expect("staged version must stay as fallback");
+        assert!(
+            active_idx < staged_idx,
+            "activation.record version 5.12.0 must precede higher semver 5.14.0: {norm:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn parse_uninstall_install_root_and_display_name_filter() {
         assert!(is_workbuddy_desktop_display_name("WorkBuddy AI 5.13.4"));
         assert!(is_workbuddy_desktop_display_name("WorkBuddy 5.12.3"));
@@ -673,21 +776,38 @@ mod tests {
         assert!(!is_workbuddy_desktop_display_name("Other App"));
 
         assert_eq!(
-            parse_uninstall_install_root(
+            parse_uninstall_install_roots(
                 Some(r#"  "D:\workbuddyai"  "#),
-                Some(r"C:\ignored\WorkBuddy.exe,0"),
+                Some(r"C:\fallback\WorkBuddy.exe,0"),
             ),
-            Some(PathBuf::from(r"D:\workbuddyai"))
+            vec![
+                PathBuf::from(r"D:\workbuddyai"),
+                PathBuf::from(r"C:\fallback"),
+            ]
+        );
+        // Case-insensitive dedup keeps InstallLocation only once when both match.
+        assert_eq!(
+            parse_uninstall_install_roots(
+                Some(r"D:\WorkBuddyAI"),
+                Some(r#""d:\workbuddyai\WorkBuddyAI.exe",0"#),
+            ),
+            vec![PathBuf::from(r"D:\WorkBuddyAI")]
         );
         assert_eq!(
-            parse_uninstall_install_root(None, Some(r#"D:\workbuddy\WorkBuddy.exe,0"#)),
-            Some(PathBuf::from(r"D:\workbuddy"))
+            parse_uninstall_install_roots(None, Some(r#"D:\workbuddy\WorkBuddy.exe,0"#)),
+            vec![PathBuf::from(r"D:\workbuddy")]
         );
         assert_eq!(
-            parse_uninstall_install_root(None, Some(r#""D:\workbuddyai\WorkBuddyAI.exe",0"#)),
-            Some(PathBuf::from(r"D:\workbuddyai"))
+            parse_uninstall_install_roots(None, Some(r#""D:\workbuddyai\WorkBuddyAI.exe",0"#)),
+            vec![PathBuf::from(r"D:\workbuddyai")]
         );
-        assert_eq!(parse_uninstall_install_root(Some("  "), Some("")), None);
+        assert!(parse_uninstall_install_roots(Some("  "), Some("")).is_empty());
+
+        // Helper stdout tolerates launcher prefix log lines.
+        let sample_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let noisy = format!("[launcher] boot ok\n{sample_key}\n");
+        assert_eq!(parse_helper_key_output(noisy.as_bytes()), Some(sample_key.to_owned()));
+        assert_eq!(parse_helper_key_output(b"[launcher] only noise\n"), None);
     }
 
     #[test]

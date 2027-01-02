@@ -4,19 +4,111 @@ use crate::auth::CredentialManager;
 use crate::storage::{sanitize_log_text, truncate_text, LogLevel, StorageService};
 use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use reqwest::header::HeaderMap;
+use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 use std::time::Duration;
 use wb2a_types::accounts::{is_intl_domain, UPSTREAM_BASE_CN, UPSTREAM_BASE_INTL};
 
 pub const CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
 pub const CHECKIN_CLAIM_PATH: &str = "/v2/billing/meter/daily-checkin";
+const CHECKIN_PROCESSING_RECHECK_DELAY: Duration = Duration::from_secs(3);
+
+static CHECKIN_ALREADY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\s*(?:(?:您|你)?(?:今日|今天)?(?:已经|已)(?:签到(?:过)?|签过|打卡(?:过)?)(?:了)?(?:$|[。！!，,；;\s])|(?:已经|已)领取|already\b)",
+    )
+    .ok()
+});
+
+pub fn is_checkin_already_message(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() || trimmed.contains("失败") {
+        return false;
+    }
+    CHECKIN_ALREADY_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(trimmed))
+}
+
+/// Split overloaded `code=10001` check-in responses by HTTP status and semantic message.
+pub fn classify_checkin_10001(http_status: u16, msg: &str) -> &'static str {
+    let trimmed = msg.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(http_status, 0 | 400)
+        && (trimmed.contains("企业") || low.contains("enterprise"))
+    {
+        return "enterprise_not_supported";
+    }
+    if http_status == 429 && trimmed.starts_with("请求处理中") {
+        return "processing";
+    }
+    if http_status == 500 && trimmed.contains("稍后重试") {
+        return "retryable";
+    }
+    if is_checkin_already_message(trimmed) {
+        return "already_claimed";
+    }
+    "unknown"
+}
 
 pub fn checkin_code_status(code: i64) -> &'static str {
     match code {
-        1001 | 10001 => "already_claimed",
+        1001 => "already_claimed",
         1002 => "not_eligible",
         1003 => "event_ended",
         _ => "unknown",
+    }
+}
+
+fn checkin_code_status_with_context(http_status: u16, code: i64, msg: &str) -> &'static str {
+    if code == 10001 {
+        classify_checkin_10001(http_status, msg)
+    } else {
+        checkin_code_status(code)
+    }
+}
+
+fn json_number_as_f64(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+/// Extract claimed credit amount, falling back to `daily_credit + bonus_credit`
+/// when `credit` is absent or zero (newer split check-in receipts).
+pub fn checkin_credit_amount(payload: &Value) -> Value {
+    let direct = payload.get("credit");
+    let direct_nonzero = match direct {
+        None | Some(Value::Null) => false,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && t.parse::<f64>().map(|f| f != 0.0).unwrap_or(true)
+        }
+        Some(_) => true,
+    };
+    if direct_nonzero {
+        return val_or_zero(direct);
+    }
+    let mut sum = 0.0_f64;
+    let mut any = false;
+    for key in ["daily_credit", "bonus_credit"] {
+        if let Some(n) = json_number_as_f64(payload.get(key)) {
+            sum += n;
+            any = true;
+        }
+    }
+    if !any {
+        return val_or_zero(direct);
+    }
+    if (sum - sum.trunc()).abs() < f64::EPSILON && sum >= i64::MIN as f64 && sum <= i64::MAX as f64
+    {
+        json!(sum as i64)
+    } else {
+        json!(sum)
     }
 }
 
@@ -88,11 +180,19 @@ fn checkin_target_url(path: &str, headers: &HeaderMap, base_override: Option<&st
     format!("{base}{path}")
 }
 
+/// Parse `msg` or `message` field from a JSON body safely.
+fn raw_response_msg(body: &Value) -> &str {
+    body.get("msg")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 async fn checkin_post(
     client: &reqwest::Client,
     url: &str,
     headers: HeaderMap,
-) -> Result<Value, CheckinError> {
+) -> Result<(u16, Value), CheckinError> {
     let resp = client
         .post(url)
         .timeout(Duration::from_secs(15))
@@ -109,14 +209,17 @@ async fn checkin_post(
         .map_err(|e| CheckinError::Other(e.to_string()))?;
 
     if status == 200 {
-        return serde_json::from_str::<Value>(&text)
-            .map_err(|e| CheckinError::Other(format!("签到响应非 JSON: {e}")));
+        let body = serde_json::from_str::<Value>(&text)
+            .map_err(|e| CheckinError::Other(format!("签到响应非 JSON: {e}")))?;
+        return Ok((status, body));
     }
 
     let detail = if let Ok(Value::Object(err_obj)) = serde_json::from_str::<Value>(&text) {
         if let Some(code) = err_obj.get("code").and_then(Value::as_i64) {
-            if matches!(code, 1001 | 10001 | 1002 | 1003) {
-                return Ok(Value::Object(err_obj));
+            let allow_code = matches!(code, 1001..=1003)
+                || (code == 10001 && matches!(status, 400 | 429 | 500));
+            if allow_code {
+                return Ok((status, Value::Object(err_obj)));
             }
         }
         let msg = err_obj
@@ -152,7 +255,7 @@ async fn checkin_post_with_retry(
     cred: &CredentialManager,
     path: &str,
     base_override: Option<&str>,
-) -> Result<Value, CheckinError> {
+) -> Result<(u16, Value), CheckinError> {
     let headers = cred.get_headers().await.map_err(CheckinError::Other)?;
     let url = checkin_target_url(path, &headers, base_override);
     match checkin_post(client, &url, headers).await {
@@ -234,7 +337,7 @@ pub async fn get_checkin_status(
         return (503, json!({ "ok": false, "error": msg, "auth_invalid": false }));
     };
 
-    let body = match checkin_post_with_retry(client, c, CHECKIN_STATUS_PATH, base_override).await {
+    let (_, body) = match checkin_post_with_retry(client, c, CHECKIN_STATUS_PATH, base_override).await {
         Ok(b) => b,
         Err(e) => {
             let msg = e.message();
@@ -271,13 +374,30 @@ pub async fn claim_checkin(
     storage: &StorageService,
     base_override: Option<&str>,
 ) -> (u16, Value) {
+    claim_checkin_with_delay(
+        client,
+        cred,
+        storage,
+        base_override,
+        CHECKIN_PROCESSING_RECHECK_DELAY,
+    )
+    .await
+}
+
+async fn claim_checkin_with_delay(
+    client: &reqwest::Client,
+    cred: Option<&CredentialManager>,
+    storage: &StorageService,
+    base_override: Option<&str>,
+    recheck_delay: Duration,
+) -> (u16, Value) {
     let Some(c) = cred else {
         let msg = "未找到登录凭据（请先在桌面端登录）";
         storage.write_log(LogLevel::Info, &format!("✗ 每日签到失败: {msg}"));
         return (503, json!({ "ok": false, "error": msg, "auth_invalid": false }));
     };
 
-    let st_body = match checkin_post_with_retry(client, c, CHECKIN_STATUS_PATH, base_override).await {
+    let (_, st_body) = match checkin_post_with_retry(client, c, CHECKIN_STATUS_PATH, base_override).await {
         Ok(b) => b,
         Err(e) => {
             let msg = e.message();
@@ -324,7 +444,7 @@ pub async fn claim_checkin(
         );
     }
 
-    let body = match checkin_post_with_retry(client, c, CHECKIN_CLAIM_PATH, base_override).await {
+    let (http_status, body) = match checkin_post_with_retry(client, c, CHECKIN_CLAIM_PATH, base_override).await {
         Ok(b) => b,
         Err(e) => {
             let msg = e.message();
@@ -350,15 +470,35 @@ pub async fn claim_checkin(
     };
 
     if code != 0 {
+        let raw_msg = raw_response_msg(&body);
+        let mut status_label = checkin_code_status_with_context(http_status, code, raw_msg);
+        let mut credit = checkin_credit_amount(&payload);
+        let mut streak = val_or_zero(payload.get("streak_days"));
+        if code == 10001 && matches!(status_label, "processing" | "unknown") {
+            if status_label == "processing" && !recheck_delay.is_zero() {
+                tokio::time::sleep(recheck_delay).await;
+            }
+            if let Ok((_, re_body)) = checkin_post_with_retry(client, c, CHECKIN_STATUS_PATH, base_override).await {
+                if parse_checkin_code_strict(&re_body).is_ok_and(|rc| rc == 0) {
+                    if let Ok(re_st) = data_object_or_empty(&re_body) {
+                        if is_checked_in_strict(re_st.get("today_checked_in")) {
+                            status_label = "already_claimed";
+                            credit = val_or_zero(re_st.get("today_credit"));
+                            streak = val_or_zero(re_st.get("streak_days"));
+                        }
+                    }
+                }
+            }
+        }
         return (
             200,
             json!({
                 "ok": false,
                 "code": code,
-                "status": checkin_code_status(code),
-                "msg": body.get("msg").and_then(Value::as_str).unwrap_or(""),
-                "credit": val_or_zero(payload.get("credit")),
-                "streak_days": val_or_zero(payload.get("streak_days")),
+                "status": status_label,
+                "msg": raw_msg,
+                "credit": credit,
+                "streak_days": streak,
             }),
         );
     }
@@ -367,7 +507,7 @@ pub async fn claim_checkin(
         200,
         json!({
             "ok": true,
-            "credit": val_or_zero(payload.get("credit")),
+            "credit": checkin_credit_amount(&payload),
             "streak_days": val_or_zero(payload.get("streak_days")),
         }),
     )
@@ -406,11 +546,11 @@ async fn checkin_post_with_retry_uid(
     headers: HeaderMap,
     path: &str,
     base_override: Option<&str>,
-) -> Result<(Value, HeaderMap), CheckinError> {
+) -> Result<(u16, Value, HeaderMap), CheckinError> {
     let url = checkin_target_url(path, &headers, base_override);
     let sent_headers = headers.clone();
     match checkin_post(client, &url, headers).await {
-        Ok(v) => Ok((v, sent_headers)),
+        Ok((st, v)) => Ok((st, v, sent_headers)),
         Err(CheckinError::Other(e)) => Err(CheckinError::Other(e)),
         Err(CheckinError::Auth(first_err)) => {
             let new_headers = match cred.force_refresh_headers_for_uid(uid).await {
@@ -424,7 +564,7 @@ async fn checkin_post_with_retry_uid(
             let retry_url = checkin_target_url(path, &new_headers, base_override);
             let retry_sent = new_headers.clone();
             match checkin_post(client, &retry_url, new_headers).await {
-                Ok(v) => Ok((v, retry_sent)),
+                Ok((st, v)) => Ok((st, v, retry_sent)),
                 Err(CheckinError::Auth(retry_err)) => Err(CheckinError::Auth(format!(
                     "账号登录态已失效或被吊销（{retry_err}），请重新网页授权登录"
                 ))),
@@ -459,7 +599,7 @@ async fn claim_checkin_for_account(
         Err(e) => return account_error_result(uid, nickname, &e, true),
     };
 
-    let (st_body, headers) =
+    let (_, st_body, headers) =
         match checkin_post_with_retry_uid(client, cred, uid, headers, CHECKIN_STATUS_PATH, base_override)
             .await
         {
@@ -514,7 +654,7 @@ async fn claim_checkin_for_account(
         });
     }
 
-    let body = match checkin_post_with_retry_uid(
+    let (http_status, body, retry_hdrs) = match checkin_post_with_retry_uid(
         client,
         cred,
         uid,
@@ -524,7 +664,7 @@ async fn claim_checkin_for_account(
     )
     .await
     {
-        Ok((b, _)) => b,
+        Ok(v) => v,
         Err(e) => return account_error_result(uid, nickname, e.message(), e.is_auth()),
     };
 
@@ -538,16 +678,44 @@ async fn claim_checkin_for_account(
     };
 
     if code != 0 {
-        let raw_msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
+        let raw_msg = raw_response_msg(&body);
+        let mut status_label = checkin_code_status_with_context(http_status, code, raw_msg);
+        let mut credit = checkin_credit_amount(&payload);
+        let mut streak = val_or_zero(payload.get("streak_days"));
+        if code == 10001 && matches!(status_label, "processing" | "unknown") {
+            if status_label == "processing" {
+                tokio::time::sleep(CHECKIN_PROCESSING_RECHECK_DELAY).await;
+            }
+            if let Ok((_, re_body, _)) = checkin_post_with_retry_uid(
+                client,
+                cred,
+                uid,
+                retry_hdrs,
+                CHECKIN_STATUS_PATH,
+                base_override,
+            )
+            .await
+            {
+                if parse_checkin_code_strict(&re_body).is_ok_and(|rc| rc == 0) {
+                    if let Ok(re_st) = data_object_or_empty(&re_body) {
+                        if is_checked_in_strict(re_st.get("today_checked_in")) {
+                            status_label = "already_claimed";
+                            credit = val_or_zero(re_st.get("today_credit"));
+                            streak = val_or_zero(re_st.get("streak_days"));
+                        }
+                    }
+                }
+            }
+        }
         let msg = truncate_text(&sanitize_log_text(raw_msg), 160);
         return json!({
             "uid": uid,
             "nickname": nickname,
             "ok": false,
             "code": code,
-            "status": checkin_code_status(code),
-            "credit": val_or_zero(payload.get("credit")),
-            "streak_days": val_or_zero(payload.get("streak_days")),
+            "status": status_label,
+            "credit": credit,
+            "streak_days": streak,
             "msg": msg,
         });
     }
@@ -557,7 +725,7 @@ async fn claim_checkin_for_account(
         "nickname": nickname,
         "ok": true,
         "status": "claimed",
-        "credit": val_or_zero(payload.get("credit")),
+        "credit": checkin_credit_amount(&payload),
         "streak_days": val_or_zero(payload.get("streak_days")),
     })
 }
@@ -604,6 +772,7 @@ pub async fn claim_checkin_all(
     let mut claimed = 0usize;
     let mut already_claimed = 0usize;
     let mut event_ended = 0usize;
+    let mut skipped_enterprise = 0usize;
     let mut failed = 0usize;
 
     for (uid, sess) in accounts {
@@ -638,6 +807,13 @@ pub async fn claim_checkin_all(
                     &format!("- 一键签到 {nickname}: 签到活动已结束"),
                 );
             }
+            "enterprise_not_supported" => {
+                skipped_enterprise += 1;
+                storage.write_log(
+                    LogLevel::Info,
+                    &format!("- 一键签到 {nickname}: 企业账号不支持每日签到"),
+                );
+            }
             _ => {
                 failed += 1;
                 let msg = result
@@ -658,7 +834,7 @@ pub async fn claim_checkin_all(
     storage.write_log(
         LogLevel::Info,
         &format!(
-            "一键签到完成: 共 {total} 个账号，成功 {claimed}，已签到 {already_claimed}，活动结束 {event_ended}，失败 {failed}"
+            "一键签到完成: 共 {total} 个账号，成功 {claimed}，已签到 {already_claimed}，活动结束 {event_ended}，企业跳过 {skipped_enterprise}，失败 {failed}"
         ),
     );
 
@@ -670,6 +846,7 @@ pub async fn claim_checkin_all(
             "claimed": claimed,
             "already_claimed": already_claimed,
             "event_ended": event_ended,
+            "skipped_enterprise": skipped_enterprise,
             "failed": failed,
             "results": results,
         }),
@@ -1192,5 +1369,136 @@ mod tests {
         assert!(parse_checkin_code_strict(&json!({ "code": "0" })).is_err());
         assert!(data_object_or_empty(&json!({ "data": {} })).is_ok());
         assert!(data_object_or_empty(&json!({ "data": "bad" })).is_err());
+        assert_eq!(
+            checkin_credit_amount(&json!({ "credit": 0, "daily_credit": 50, "bonus_credit": 30 })),
+            json!(80)
+        );
+        assert_eq!(
+            checkin_credit_amount(&json!({ "daily_credit": 100 })),
+            json!(100)
+        );
+        assert_eq!(
+            checkin_credit_amount(&json!({ "credit": 25, "daily_credit": 50, "bonus_credit": 30 })),
+            json!(25)
+        );
+        assert!(is_checkin_already_message("今天已签到，请明天再来"));
+        assert!(is_checkin_already_message("already checked in"));
+        assert!(!is_checkin_already_message("已签到失败，请重试"));
+        assert!(!is_checkin_already_message("未签到"));
+    }
+
+    #[tokio::test]
+    async fn checkin_10001_splits_enterprise_retryable_processing_and_unknown() {
+        async fn run_case(
+            claim_status: StatusCode,
+            claim_body: Value,
+            recheck_checked_in: bool,
+        ) -> Value {
+            let dir = std::env::temp_dir().join(format!("wb2a_chk10001_{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let status_hits = Arc::new(AtomicUsize::new(0));
+            let status_hits_c = Arc::clone(&status_hits);
+
+            let app = Router::new()
+                .route(
+                    CHECKIN_STATUS_PATH,
+                    post(move || {
+                        let hits = Arc::clone(&status_hits_c);
+                        async move {
+                            let n = hits.fetch_add(1, Ordering::SeqCst);
+                            let checked = if n == 0 { false } else { recheck_checked_in };
+                            Json(json!({
+                                "code": 0,
+                                "data": { "active": true, "today_checked_in": checked, "streak_days": 5 }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    CHECKIN_CLAIM_PATH,
+                    post(move || {
+                        let b = claim_body.clone();
+                        async move { (claim_status, Json(b)) }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let now_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+            let acc = json!({
+                "active_uid": "u1",
+                "accounts": {
+                    "u1": {
+                        "auth": { "accessToken": "tok", "expiresAt": now_ms },
+                        "account": { "uid": "u1" }
+                    }
+                }
+            });
+            std::fs::write(dir.join("accounts.json"), acc.to_string()).unwrap();
+
+            let storage = Arc::new(StorageService::new(KernelPaths {
+                app_dir: dir.clone(),
+                ..Default::default()
+            }));
+            let turing = Arc::new(TuringTokenProvider::with_fetcher(|| Box::pin(async { None })));
+            let base = format!("http://{addr}");
+            let cred = CredentialManager::new(Arc::clone(&storage), turing, None)
+                .with_test_overrides(None, Some(base.clone()), None);
+            let client = reqwest::Client::new();
+            let (_, body) =
+                claim_checkin_with_delay(&client, Some(&cred), &storage, Some(&base), Duration::ZERO)
+                    .await;
+            let _ = std::fs::remove_dir_all(&dir);
+            body
+        }
+
+        // Enterprise denial (400 + 10001 + 企业) must NOT be reported as already_claimed.
+        let ent = run_case(
+            StatusCode::BAD_REQUEST,
+            json!({ "code": 10001, "msg": "企业账号不支持该操作" }),
+            false,
+        )
+        .await;
+        assert_eq!(ent["status"], "enterprise_not_supported", "got: {ent}");
+
+        // Transient failure (500 + 10001 + 稍后重试) must NOT be reported as already_claimed.
+        let retryable = run_case(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "code": 10001, "msg": "签到失败，请稍后重试" }),
+            false,
+        )
+        .await;
+        assert_eq!(retryable["status"], "retryable", "got: {retryable}");
+
+        // Processing 429 confirmed claimed on recheck -> already_claimed.
+        let proc_done = run_case(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "code": 10001, "msg": "请求处理中，请勿重复操作" }),
+            true,
+        )
+        .await;
+        assert_eq!(proc_done["status"], "already_claimed", "got: {proc_done}");
+
+        // Processing 429 still unchecked on recheck -> processing.
+        let proc_wait = run_case(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "code": 10001, "msg": "请求处理中，请勿重复操作" }),
+            false,
+        )
+        .await;
+        assert_eq!(proc_wait["status"], "processing", "got: {proc_wait}");
+
+        // Unknown 10001 business error without fresh checked_in -> unknown (never already_claimed).
+        let unk = run_case(
+            StatusCode::BAD_REQUEST,
+            json!({ "code": 10001, "msg": "10001:eventCode is empty or not string" }),
+            false,
+        )
+        .await;
+        assert_eq!(unk["status"], "unknown", "got: {unk}");
     }
 }

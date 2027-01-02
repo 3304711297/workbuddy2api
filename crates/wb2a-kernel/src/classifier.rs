@@ -62,7 +62,7 @@ pub fn semantic_text(data: &Value) -> String {
         return String::new();
     };
     let mut parts = Vec::new();
-    for key in ["msg", "message", "displayMsg"] {
+    for key in ["msg", "message", "displayMsg", "displayTips"] {
         match map.get(key) {
             Some(Value::String(s)) => parts.push(s.as_str()),
             Some(Value::Object(sub_map)) => {
@@ -260,14 +260,43 @@ pub fn classify_11140(_status_code: u16, err_text: &str) -> Class11140 {
     };
 
     let low = msg.to_ascii_lowercase();
-    if msg.contains("账号存在异常行为")
-        || msg.contains("已被限制")
-        || low.contains("unusual activity")
+    if [
+        "rate-limiting",
+        "rate limiting",
+        "rate limit",
+        "too many requests",
+        "usage limit",
+        "请求过于频繁",
+        "限流",
+    ]
+    .iter()
+    .any(|m| low.contains(m) || msg.contains(m))
+    {
+        return Class11140::ModelRate;
+    }
+    if [
+        "account restricted",
+        "account is restricted",
+        "account has been restricted",
+        "restricted account",
+        "account illegal",
+        "unusual activity",
+        "账号受限",
+        "账号被限制",
+        "账号存在异常行为",
+        "账号异常",
+        "账号非法",
+        "账户受限",
+        "账户被限制",
+        "账户存在异常行为",
+        "账户异常",
+        "账户非法",
+        "已被限制",
+    ]
+    .iter()
+    .any(|m| low.contains(m) || msg.contains(m))
     {
         return Class11140::AccountRestricted;
-    }
-    if low.contains("rate-limiting") || low.contains("rate limiting") {
-        return Class11140::ModelRate;
     }
     Class11140::Content
 }
@@ -580,5 +609,31 @@ mod tests {
         h_dt.insert("retry-after", http::HeaderValue::from_str(&future).unwrap());
         let parsed = parse_retry_after_secs(&h_dt).expect("HTTP-date should parse");
         assert!((80.0..=95.0).contains(&parsed), "unexpected parsed Retry-After: {parsed}");
+    }
+
+    #[test]
+    fn classify_11140_scans_display_tips_and_excludes_rate_limit_markers() {
+        assert_eq!(
+            classify_11140(
+                400,
+                r#"{"code":11140,"msg":"denied","displayTips":"Account has been restricted"}"#
+            ),
+            Class11140::AccountRestricted
+        );
+        assert_eq!(
+            classify_11140(
+                400,
+                r#"{"code":11140,"msg":"账号异常","displayTips":"too many requests, please retry"}"#
+            ),
+            Class11140::ModelRate
+        );
+        assert_eq!(
+            classify_11140(400, r#"{"code":11140,"msg":"账户受限，请联系客服"}"#),
+            Class11140::AccountRestricted
+        );
+        assert_eq!(
+            classify_11140(400, r#"{"code":11140,"msg":"usage limit exceeded"}"#),
+            Class11140::ModelRate
+        );
     }
 }
