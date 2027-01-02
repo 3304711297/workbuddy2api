@@ -173,10 +173,7 @@ pub fn is_waf_block(status_code: u16, err_text: &str) -> bool {
         return false;
     }
     let t = err_text.trim();
-    if t.is_empty() || is_json_business_envelope(t) || is_gateway_auth_html(status_code, t) {
-        return false;
-    }
-    true
+    !t.is_empty() && !is_json_business_envelope(t) && !is_gateway_auth_html(status_code, t)
 }
 
 fn is_nonzero_code(v: &Value) -> bool {
