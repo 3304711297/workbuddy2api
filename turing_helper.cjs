@@ -119,22 +119,103 @@ function listSortedVersionDirs(parent, prefixFilter) {
   }
 }
 
-function readSdkVariant(dir) {
+function countTopLevelVariantKeys(raw) {
+  let i = 0;
+  let depth = 0;
+  let count = 0;
+  const skipWs = () => {
+    while (i < raw.length && /\s/.test(raw[i])) i += 1;
+  };
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "\"") {
+      const start = i;
+      i += 1;
+      while (i < raw.length) {
+        if (raw[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (raw[i] === "\"") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (depth === 1) {
+        const token = raw.slice(start, i);
+        skipWs();
+        if (raw[i] === ":") {
+          let decoded;
+          try {
+            decoded = JSON.parse(token);
+          } catch (_) {
+            return -1;
+          }
+          if (decoded === "variant") count += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth < 0) return -1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? count : -1;
+}
+
+function inspectSdkVariant(dir) {
   const candidates = [
     path.join(dir, "build", "Release", "turing-sdk-variant.json"),
     path.join(dir, "turing-sdk-variant.json"),
   ];
+  let resolved = null;
   for (const p of candidates) {
+    let stat;
     try {
-      const meta = JSON.parse(fs.readFileSync(p, "utf8"));
-      if (meta && typeof meta.variant === "string" && meta.variant.trim()) {
-        return meta.variant.trim().toLowerCase();
-      }
-    } catch (_) {
-      // ignore missing or malformed variant marker
+      stat = fs.lstatSync(p);
+    } catch (e) {
+      if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) continue;
+      return { status: "invalid", variant: null };
     }
+    if (!stat.isFile()) return { status: "invalid", variant: null };
+    let raw;
+    try {
+      raw = fs.readFileSync(p, "utf8");
+    } catch (_) {
+      return { status: "invalid", variant: null };
+    }
+    const clean = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    if (countTopLevelVariantKeys(clean) !== 1) {
+      return { status: "invalid", variant: null };
+    }
+    let meta;
+    try {
+      meta = JSON.parse(clean);
+    } catch (_) {
+      return { status: "invalid", variant: null };
+    }
+    if (!meta || typeof meta !== "object" || Array.isArray(meta) || typeof meta.variant !== "string") {
+      return { status: "invalid", variant: null };
+    }
+    const v = meta.variant.trim().toLowerCase();
+    if (!v) return { status: "invalid", variant: null };
+    if (resolved !== null && resolved !== v) {
+      return { status: "invalid", variant: null };
+    }
+    resolved = v;
   }
-  return null;
+  return resolved === null
+    ? { status: "none", variant: null }
+    : { status: "valid", variant: resolved };
+}
+
+function readSdkVariant(dir) {
+  const res = inspectSdkVariant(dir);
+  return res.status === "valid" ? res.variant : null;
 }
 
 function appendAppRootCandidates(add, appRoot) {
@@ -218,18 +299,24 @@ function findSdkDir(preferredVariant) {
   for (const dir of dirs) {
     if (explicit && path.resolve(dir) === explicit) continue;
     if (!looksLikeSdk(dir, true)) continue;
-    const variant = readSdkVariant(dir);
+    const check = inspectSdkVariant(dir);
+    if (check.status === "invalid") continue;
     if (wantOverseas) {
-      if (variant === "overseas") return dir;
+      if (check.status === "valid" && check.variant === "overseas") return dir;
       continue;
     }
-    if (variant === "domestic") return dir;
-    if (variant === "overseas") continue;
+    if (check.status === "valid" && check.variant === "domestic") return dir;
+    if (check.status === "valid") continue;
     if (!fallbackUnspecified) fallbackUnspecified = dir;
   }
   if (!wantOverseas && fallbackUnspecified) return fallbackUnspecified;
-  // 第二轮：显式 env 路径走用户显式信任（宽松特征：index.cjs 存在即可）
-  if (explicit && looksLikeSdk(explicit, false)) return explicit;
+  // 第二轮：显式 env 路径走用户显式信任（宽松特征：index.cjs 存在即可，但仍拒损坏/错配区域标记）
+  if (explicit && looksLikeSdk(explicit, false)) {
+    const check = inspectSdkVariant(explicit);
+    if (check.status === "none" || (check.status === "valid" && check.variant === (wantOverseas ? "overseas" : "domestic"))) {
+      return explicit;
+    }
+  }
   return null;
 }
 
@@ -245,6 +332,20 @@ if (require.main === module) {
     process.stderr.write("\n若你已安装桌面端但目录特殊，请设置 WORKBUDDY_TURING_SDK_DIR 后重试。\n");
     process.exit(1);
   }
+
+  const preCheck = inspectSdkVariant(sdkDir);
+  if (preCheck.status === "invalid" || (preCheck.status === "valid" && preCheck.variant !== requestedVariant)) {
+    process.stderr.write("turing sdk variant check failed for requested variant: " + requestedVariant + "\n");
+    process.stderr.write("SDK dir: " + sdkDir + "\n");
+    process.exit(1);
+  }
+
+  // 独立运行时的兜底退出 watchdog（略大于 fetchDeviceToken 的 15s 超时）
+  const watchdog = setTimeout(() => {
+    process.stderr.write("turing helper watchdog timeout\n");
+    process.exit(1);
+  }, 17000);
+  if (typeof watchdog.unref === "function") watchdog.unref();
 
   // 把 SDK 目录及其 build/Release 加入 DLL 搜索路径，提升 TuringShieldSDK.dll 解析成功率
   try {
@@ -302,7 +403,7 @@ if (require.main === module) {
       if (isOverseas && tmfServerUrl) {
         turing.configure(channelId, productName, productVersion, false, tmfServerUrl);
       } else {
-        turing.configure(channelId, productName, productVersion);
+        turing.configure(channelId, productName, productVersion, false);
       }
       const token = await turing.fetchDeviceToken({
         usingCachedMessage: true,
@@ -324,5 +425,5 @@ if (require.main === module) {
     }
   })();
 } else {
-  module.exports = { looksLikeSdk, findNativeNode, collectCandidateDirs, findSdkDir };
+  module.exports = { looksLikeSdk, findNativeNode, collectCandidateDirs, findSdkDir, inspectSdkVariant };
 }

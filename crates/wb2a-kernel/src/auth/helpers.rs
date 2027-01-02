@@ -234,13 +234,20 @@ pub fn find_auth_file(paths: &KernelPaths) -> Option<PathBuf> {
             return Some(desktop_info);
         }
         if let Ok(entries) = std::fs::read_dir(d) {
-            let mut info_files: Vec<PathBuf> = entries
+            let mut info_files: Vec<(std::time::SystemTime, PathBuf)> = entries
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("info"))
+                .map(|p| {
+                    let mtime = std::fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (mtime, p)
+                })
                 .collect();
-            info_files.sort();
-            for f in info_files {
+            // Newest valid backup first; tie-break deterministically by path ascending.
+            info_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, f) in info_files {
                 let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name.starts_with('.') || name.starts_with('_') || name.ends_with(".tmp") || name.ends_with(".bak") {
                     continue;
@@ -337,5 +344,40 @@ pub(super) fn refresh_failure_detail(status: u16, data: &Value) -> String {
         let shape = if data.is_string() { "非 JSON 响应" } else { "响应不是 JSON 对象" };
         let raw = truncate_text(&sanitize_log_text(&data.to_string()), 120);
         format!("HTTP {status}，kind={kind}（{shape}）：{raw}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+    use uuid::Uuid;
+
+    #[test]
+    fn find_auth_file_prefers_desktop_info_and_sorts_backups_by_newest_mtime() {
+        let dir = std::env::temp_dir().join(format!("wb2a_auth_info_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("aaa-older.info");
+        let newer = dir.join("zzz-newer.info");
+        std::fs::write(&older, r#"{"accessToken":"old"}"#).unwrap();
+        std::fs::write(&newer, r#"{"accessToken":"new"}"#).unwrap();
+
+        let t_old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_new = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_001_000);
+        std::fs::File::options().write(true).open(&older).unwrap().set_modified(t_old).unwrap();
+        std::fs::File::options().write(true).open(&newer).unwrap().set_modified(t_new).unwrap();
+
+        let paths = KernelPaths {
+            auth_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        assert_eq!(find_auth_file(&paths).as_deref(), Some(newer.as_path()));
+
+        let primary = dir.join("workbuddy-desktop.info");
+        std::fs::write(&primary, r#"{"accessToken":"primary"}"#).unwrap();
+        std::fs::File::options().write(true).open(&primary).unwrap().set_modified(t_old).unwrap();
+        assert_eq!(find_auth_file(&paths).as_deref(), Some(primary.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

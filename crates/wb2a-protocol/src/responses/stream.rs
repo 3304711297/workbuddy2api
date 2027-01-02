@@ -29,6 +29,7 @@ pub struct ResponsesStreamConverter {
     usage: Option<Value>,
     failed: bool,
     saw_terminal: bool,
+    incomplete_reason: Option<&'static str>,
     next_output_index: usize,
     msg_output_idx: Option<usize>,
     ns_map: NamespaceToolMap,
@@ -51,6 +52,7 @@ impl ResponsesStreamConverter {
             usage: None,
             failed: false,
             saw_terminal: false,
+            incomplete_reason: None,
             next_output_index: 0,
             msg_output_idx: None,
             ns_map: NamespaceToolMap::default(),
@@ -213,6 +215,13 @@ impl ResponsesStreamConverter {
                         &format!("upstream stream aborted (finish_reason={reason})"),
                         "upstream_aborted",
                     );
+                }
+                if let Some(reason_raw) = fr.and_then(Value::as_str).map(str::trim) {
+                    if reason_raw.eq_ignore_ascii_case("length") {
+                        self.incomplete_reason = Some("max_output_tokens");
+                    } else if reason_raw.eq_ignore_ascii_case("content_filter") {
+                        self.incomplete_reason = Some("content_filter");
+                    }
                 }
                 if fr.is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty)) {
                     self.saw_terminal = true;
@@ -403,6 +412,11 @@ impl ResponsesStreamConverter {
         }
 
         let mut events = String::new();
+        let terminal_status = if self.incomplete_reason.is_some() {
+            "incomplete"
+        } else {
+            "completed"
+        };
         if self.emitted_content_part {
             let oi = self.msg_output_idx.unwrap_or(0);
             let mut m1 = Map::new();
@@ -427,7 +441,7 @@ impl ResponsesStreamConverter {
             let mut m = Map::new();
             m.insert("response_id".into(), json!(self.resp_id));
             m.insert("output_index".into(), json!(oi));
-            m.insert("item".into(), self.build_msg_item("completed", false));
+            m.insert("item".into(), self.build_msg_item(terminal_status, false));
             events.push_str(&self.fmt("response.output_item.done", m));
         }
 
@@ -441,7 +455,7 @@ impl ResponsesStreamConverter {
                     tc.fc_id.clone(),
                     Self::effective_call_id(&self.resp_id, tc),
                     tc.args.clone(),
-                    Self::build_fc_item(&self.resp_id, tc, "completed", &self.ns_map),
+                    Self::build_fc_item(&self.resp_id, tc, terminal_status, &self.ns_map),
                 )
             })
             .collect();
@@ -462,9 +476,19 @@ impl ResponsesStreamConverter {
             events.push_str(&self.fmt("response.output_item.done", m2));
         }
 
-        let mut m = Map::new();
-        m.insert("response".into(), self.build_response_obj("completed"));
-        events.push_str(&self.fmt("response.completed", m));
+        if let Some(reason) = self.incomplete_reason {
+            let mut resp = self.build_response_obj("incomplete");
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("incomplete_details".into(), json!({ "reason": reason }));
+            }
+            let mut m = Map::new();
+            m.insert("response".into(), resp);
+            events.push_str(&self.fmt("response.incomplete", m));
+        } else {
+            let mut m = Map::new();
+            m.insert("response".into(), self.build_response_obj("completed"));
+            events.push_str(&self.fmt("response.completed", m));
+        }
         events
     }
 
@@ -640,5 +664,39 @@ mod tests {
             replay["tool_calls"][0]["function"]["name"],
             "mcp__muselink__muselink_claim_task"
         );
+    }
+
+    #[test]
+    fn length_and_content_filter_emit_response_incomplete_not_completed() {
+        for (finish_reason, expected_reason) in [
+            ("length", "max_output_tokens"),
+            ("content_filter", "content_filter"),
+        ] {
+            let mut conv = ResponsesStreamConverter::new("gpt-5", 1700000000);
+            let _ = conv.feed_chunk(&json!({
+                "choices": [{ "delta": { "content": "partial" }, "finish_reason": null }]
+            }));
+            let _ = conv.feed_chunk(&json!({
+                "choices": [{ "delta": {}, "finish_reason": finish_reason }]
+            }));
+            let fin_ev = conv.finish();
+            assert!(!conv.is_failed(), "reason={finish_reason}");
+            assert!(
+                fin_ev.contains("\"type\":\"response.incomplete\""),
+                "reason={finish_reason} fin_ev={fin_ev}"
+            );
+            assert!(
+                fin_ev.contains(&format!("\"reason\":\"{expected_reason}\"")),
+                "reason={finish_reason} fin_ev={fin_ev}"
+            );
+            assert!(
+                fin_ev.contains("\"status\":\"incomplete\""),
+                "reason={finish_reason} fin_ev={fin_ev}"
+            );
+            assert!(
+                !fin_ev.contains("response.completed"),
+                "reason={finish_reason} fin_ev={fin_ev}"
+            );
+        }
     }
 }

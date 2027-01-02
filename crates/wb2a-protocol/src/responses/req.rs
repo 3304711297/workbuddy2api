@@ -346,6 +346,42 @@ fn extract_content(content: Option<&Value>) -> Value {
     }
 }
 
+fn merge_assistant_content(previous: Option<Value>, next: Value) -> Value {
+    let Some(prev) = previous else {
+        return next;
+    };
+    let prev_empty = matches!(&prev, Value::String(s) if s.is_empty())
+        || matches!(&prev, Value::Array(a) if a.is_empty());
+    let next_empty = matches!(&next, Value::String(s) if s.is_empty())
+        || matches!(&next, Value::Array(a) if a.is_empty());
+    if prev_empty {
+        return next;
+    }
+    if next_empty {
+        return prev;
+    }
+    match (prev, next) {
+        (Value::String(mut a), Value::String(b)) => {
+            a.push_str(&b);
+            Value::String(a)
+        }
+        (p, n) => {
+            let mut parts = Vec::new();
+            match p {
+                Value::String(s) => parts.push(json!({ "type": "text", "text": s })),
+                Value::Array(arr) => parts.extend(arr),
+                other => parts.push(other),
+            }
+            match n {
+                Value::String(s) => parts.push(json!({ "type": "text", "text": s })),
+                Value::Array(arr) => parts.extend(arr),
+                other => parts.push(other),
+            }
+            Value::Array(parts)
+        }
+    }
+}
+
 fn convert_input_items(
     items: &[Value],
     ns_map: &NamespaceToolMap,
@@ -414,14 +450,25 @@ fn convert_input_items(
         }
 
         if matches!(item_type, None | Some("message")) && role == "assistant" {
-            flush_assistant(
-                &mut messages,
-                &mut pending_assistant_content,
-                &mut pending_tool_calls,
-                &mut pending_reasoning,
-            );
-            pending_assistant_content = Some(extract_content(obj.get("content")));
-            if let Some(inline_calls) = obj.get("tool_calls").and_then(Value::as_array) {
+            let incoming_calls = obj.get("tool_calls").and_then(Value::as_array);
+            let incoming_has_calls = incoming_calls.is_some_and(|arr| arr.iter().any(Value::is_object));
+            let merge_with_pending = !pending_tool_calls.is_empty()
+                || (incoming_has_calls && pending_assistant_content.is_some());
+            if !merge_with_pending {
+                flush_assistant(
+                    &mut messages,
+                    &mut pending_assistant_content,
+                    &mut pending_tool_calls,
+                    &mut pending_reasoning,
+                );
+            }
+            let incoming_content = extract_content(obj.get("content"));
+            pending_assistant_content = Some(if merge_with_pending {
+                merge_assistant_content(pending_assistant_content.take(), incoming_content)
+            } else {
+                incoming_content
+            });
+            if let Some(inline_calls) = incoming_calls {
                 for tc in inline_calls {
                     if tc.is_object() {
                         pending_tool_calls.push(tc.clone());
@@ -1113,5 +1160,42 @@ mod tests {
         assert_eq!(msgs[0]["tool_calls"][0]["function"]["name"], collided_flat);
         assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "removed_ns__old_tool");
         assert!(ns_map.restore("removed_ns__old_tool").is_none());
+    }
+
+    #[test]
+    fn merges_assistant_commentary_and_function_calls_into_single_turn_without_flattening_images() {
+        let out = responses_request_to_chat(&json!({
+            "model": "glm-5.3",
+            "input": [
+                { "type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"p\":\"a\"}" },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        { "type": "output_text", "text": "checking next" },
+                        { "type": "input_image", "url": "data:image/png;base64,AA==" }
+                    ]
+                },
+                { "type": "function_call", "call_id": "c2", "name": "read_file", "arguments": "{\"p\":\"b\"}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "ok-a" },
+                { "type": "function_call_output", "call_id": "c2", "output": "ok-b" }
+            ]
+        }))
+        .unwrap();
+
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "assistant message must stay merged with c1/c2: {msgs:?}");
+        assert_eq!(msgs[0]["role"], "assistant");
+        let tcs = msgs[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "c1");
+        assert_eq!(tcs[1]["id"], "c2");
+        let parts = msgs[0]["content"].as_array().expect("image part must not be stringified");
+        assert_eq!(parts[0], json!({ "type": "text", "text": "checking next" }));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "c1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "c2");
     }
 }

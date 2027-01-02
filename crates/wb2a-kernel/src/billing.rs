@@ -21,7 +21,7 @@ fn json_float(v: Option<&Value>) -> f64 {
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     };
-    parsed.filter(|f| f.is_finite()).unwrap_or(0.0)
+    parsed.filter(|f| f.is_finite()).map(|f| f.max(0.0)).unwrap_or(0.0)
 }
 
 fn json_truthy(v: Option<&Value>) -> bool {
@@ -47,7 +47,11 @@ pub fn parse_usage_payload(data: &Value) -> Value {
             let Some(p_obj) = p.as_object() else {
                 continue;
             };
-            let unit_raw = p_obj.get("CapacityUnit").and_then(Value::as_str);
+            let unit_raw = p_obj
+                .get("CapacityUnit")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p_obj.get("OriginUnit").and_then(Value::as_str));
             if !is_credit_unit(unit_raw) {
                 continue;
             }
@@ -336,6 +340,21 @@ mod tests {
                     "CycleRemainCapacity": 80,
                     "CycleUsedCapacity": 20,
                     "CapacityUnit": "  "
+                },
+                {
+                    "PackageCode": "PKG-ORIGIN-POINT",
+                    "CycleTotalCapacity": 999,
+                    "CycleRemainCapacity": 999,
+                    "CycleUsedCapacity": 0,
+                    "CapacityUnit": " ",
+                    "OriginUnit": "point"
+                },
+                {
+                    "PackageCode": "PKG-NEGATIVE-CLAMP",
+                    "CycleTotalCapacity": -50,
+                    "CycleRemainCapacity": -10,
+                    "CycleUsedCapacity": -5,
+                    "OriginUnit": "credits"
                 }
             ]
         });
@@ -344,10 +363,14 @@ mod tests {
         assert!((parsed["remain"].as_f64().unwrap() - 204.0).abs() < 1e-6);
         assert!((parsed["used"].as_f64().unwrap() - 396.0).abs() < 1e-6);
         let pkgs = parsed["packages"].as_array().unwrap();
-        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs.len(), 3);
         assert_eq!(pkgs[0]["code"], "PKG-CREDITS");
         assert_eq!(pkgs[1]["code"], "PKG-LEGACY-EMPTY-UNIT");
         assert_eq!(pkgs[1]["unit"], "credits");
+        assert_eq!(pkgs[2]["code"], "PKG-NEGATIVE-CLAMP");
+        assert_eq!(pkgs[2]["total"], 0.0);
+        assert_eq!(pkgs[2]["remain"], 0.0);
+        assert_eq!(pkgs[2]["used"], 0.0);
     }
 
     #[tokio::test]

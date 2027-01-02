@@ -17,7 +17,7 @@ pub const ACCOUNT_FAULT_CODES: &[&str] = &["14015", "14016", "14017"];
 pub const DAILY_QUOTA_CODES: &[&str] = &["6004", "6008"];
 pub const REQUEST_RATE_CODES: &[&str] = &["14003"];
 pub const RATE_LIMIT_CODES: &[&str] = &[
-    "6000", "6001", "6002", "6003", "6004", "6005", "6006", "6007", "6008", "14003",
+    "6000", "6001", "6002", "6003", "6004", "6005", "6006", "6007", "6008", "14003", "14024",
 ];
 
 const CREDIT_EXHAUSTED_PHRASES: &[&str] = &[
@@ -398,6 +398,23 @@ mod tests {
             Some(400),
             r#"{"code":6004,"msg":"使用量已超出频率限制"}"#
         ));
+        assert!(is_rate_limit_signal(
+            Some(400),
+            r#"{"code":14024,"msg":"model pool usage limit exceeded"}"#
+        ));
+        assert!(is_rate_limit_signal(
+            Some(429),
+            r#"{"code":14024,"msg":"UsageLimitExceededModelPool"}"#
+        ));
+        assert!(!is_credit_exhausted_signal(
+            Some(429),
+            r#"{"code":14024,"msg":"UsageLimitExceededModelPool"}"#
+        ));
+        assert!(!is_account_fault_signal(
+            Some(429),
+            r#"{"code":14024,"msg":"UsageLimitExceededModelPool"}"#
+        ));
+        assert!(!REQUEST_RATE_CODES.contains(&"14024"));
         assert!(is_credit_exhausted_signal(
             Some(403),
             r#"{"error":{"data":{"code":14018,"msg":"credit exhausted"}}}"#

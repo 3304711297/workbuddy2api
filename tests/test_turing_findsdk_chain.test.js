@@ -27,7 +27,7 @@ const require = createRequire(import.meta.url);
 
 // 被测模块通过 require.main 区分「直接运行」与「被引用」，被引用时导出三个函数。
 // 注意：模块读取 process.env 是在函数调用时（而非 require 时），故可在调用前设 env。
-const { looksLikeSdk, collectCandidateDirs, findSdkDir } = require(path.join(rootDir, 'turing_helper.cjs'));
+const { looksLikeSdk, collectCandidateDirs, findSdkDir, inspectSdkVariant } = require(path.join(rootDir, 'turing_helper.cjs'));
 
 // ---------- 环境变量隔离：这些用例会改 process.env，必须逐一还原 ----------
 function withEnv(overrides, fn) {
@@ -260,6 +260,49 @@ test('turing_helper 生产链路（findSdkDir 选择与优先级）', async (t) 
       assert.strictEqual(findSdkDir('domestic'), domesticSdk);
       assert.strictEqual(findSdkDir('overseas'), null, '仅装国内版时请求 overseas 必须返回 null，严禁误用国内 SDK');
     });
+  });
+
+  await t.test('M. turing-sdk-variant.json 严格双位置校验：拒绝重复键、转义重复键、双位置冲突与损坏 JSON', () => {
+    const dupSdk = makeDir(sandbox, 'variant-dup');
+    writeStrictSdk(dupSdk);
+    fs.writeFileSync(path.join(dupSdk, 'turing-sdk-variant.json'), '{"variant":"domestic","variant":"overseas"}');
+    assert.deepStrictEqual(inspectSdkVariant(dupSdk), { status: 'invalid', variant: null });
+
+    const escDupSdk = makeDir(sandbox, 'variant-esc-dup');
+    writeStrictSdk(escDupSdk);
+    fs.writeFileSync(path.join(escDupSdk, 'turing-sdk-variant.json'), '{"variant":"domestic","v\\u0061riant":"overseas"}');
+    assert.deepStrictEqual(inspectSdkVariant(escDupSdk), { status: 'invalid', variant: null });
+
+    const conflictSdk = makeDir(sandbox, 'variant-conflict');
+    fs.mkdirSync(path.join(conflictSdk, 'build', 'Release'), { recursive: true });
+    writeStrictSdk(conflictSdk);
+    fs.writeFileSync(path.join(conflictSdk, 'turing-sdk-variant.json'), '{"variant":"domestic"}');
+    fs.writeFileSync(path.join(conflictSdk, 'build', 'Release', 'turing-sdk-variant.json'), '{"variant":"overseas"}');
+    assert.deepStrictEqual(inspectSdkVariant(conflictSdk), { status: 'invalid', variant: null });
+
+    const badJsonSdk = makeDir(sandbox, 'variant-bad-json');
+    writeStrictSdk(badJsonSdk);
+    fs.writeFileSync(path.join(badJsonSdk, 'turing-sdk-variant.json'), '{not-json');
+    assert.deepStrictEqual(inspectSdkVariant(badJsonSdk), { status: 'invalid', variant: null });
+
+    withEnv({ ...redirectBases(sandbox), WORKBUDDY_TURING_SDK_DIR: conflictSdk, WORKBUDDY_TURING_DRIVES: undefined }, () => {
+      assert.strictEqual(findSdkDir('domestic'), null, '冲突标记必须拒绝显式目录');
+      assert.strictEqual(findSdkDir('overseas'), null, '冲突标记必须拒绝显式目录');
+    });
+
+    const overseasSdk = makeDir(sandbox, 'variant-overseas-explicit');
+    writeStrictSdk(overseasSdk);
+    fs.writeFileSync(path.join(overseasSdk, 'turing-sdk-variant.json'), '{"variant":"overseas"}');
+    withEnv({ ...redirectBases(sandbox), WORKBUDDY_TURING_SDK_DIR: overseasSdk, WORKBUDDY_TURING_DRIVES: undefined }, () => {
+      assert.strictEqual(findSdkDir('domestic'), null, '显式 overseas 目录不得用于 domestic');
+      assert.strictEqual(findSdkDir('overseas'), overseasSdk, '显式 overseas 目录可用于 overseas');
+    });
+
+    const helperSrc = fs.readFileSync(path.join(rootDir, 'turing_helper.cjs'), 'utf8');
+    assert.ok(
+      helperSrc.includes('turing.configure(channelId, productName, productVersion, false);'),
+      '国内分支必须显式传第 4 参数 false 关闭系统钥匙串写入'
+    );
   });
 });
 

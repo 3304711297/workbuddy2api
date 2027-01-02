@@ -8,8 +8,9 @@ use crate::rotator::{failover_jitter, record_inband_penalty, AccountRotator};
 use crate::storage::{truncate_text, LogLevel, StorageService};
 use crate::upstream_prep::{map_model, KernelUpstreamConfig};
 use reqwest::header::HeaderMap;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
+use wb2a_protocol::chat_errors::authoritative_code;
 use wb2a_types::models::GPT_FALLBACK_MAP;
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub struct AttemptState {
     pub fallback_tried: bool,
     pub fallback_reason: Option<String>,
     pub auth_refresh_tried: bool,
+    pub after_tools_tried: bool,
 }
 
 impl AttemptState {
@@ -57,8 +59,47 @@ impl AttemptState {
             fallback_tried: false,
             fallback_reason: None,
             auth_refresh_tried: false,
+            after_tools_tried: false,
         }
     }
+}
+
+pub fn is_after_tools_refusal(status: u16, err_str: &str) -> bool {
+    if !(400..500).contains(&status) {
+        return false;
+    }
+    if let Ok(ref data @ Value::Object(_)) = serde_json::from_str::<Value>(err_str) {
+        if authoritative_code(data).as_deref() == Some("11153") {
+            return true;
+        }
+    }
+    err_str.to_ascii_lowercase().contains("must end with a user message")
+}
+
+/// Insert an empty assistant message between trailing `tool` results and trailing `user` turns
+/// to satisfy upstream 11153 ("must end with a user message") without rotating accounts.
+pub fn repair_after_tools_payload(body: &mut Value) -> bool {
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if msgs.is_empty() {
+        return false;
+    }
+    let role_of = |v: &Value| {
+        v.get("role")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let mut idx = msgs.len();
+    while idx > 0 && role_of(&msgs[idx - 1]) == "user" {
+        idx -= 1;
+    }
+    if idx == 0 || idx == msgs.len() || role_of(&msgs[idx - 1]) != "tool" {
+        return false;
+    }
+    msgs.insert(idx, json!({ "role": "assistant", "content": "" }));
+    true
 }
 
 pub enum RetryAction {
@@ -119,6 +160,19 @@ pub async fn handle_http_failure(
             usage_error: "HTTP 400 (11140 content rejected)".to_owned(),
             is_content_rejected: true,
         };
+    }
+
+    if !st.after_tools_tried
+        && attempt + 1 < max_attempts
+        && is_after_tools_refusal(status, &err_str)
+        && repair_after_tools_payload(&mut st.body)
+    {
+        st.after_tools_tried = true;
+        ctx.storage.write_log(
+            LogLevel::Info,
+            &format!("[{rid}] ⚠️ 上游返回 11153（工具结果后须衔接助手回合），同号补空 assistant 消息重试一次"),
+        );
+        return RetryAction::RetrySameAccount;
     }
 
     let nick = ctx.rotator.nickname_for(&st.uid);
@@ -259,5 +313,52 @@ pub async fn handle_stream_failure(
         raw: err_payload.as_bytes().to_vec(),
         usage_error: format!("upstream error: {err_display}"),
         is_content_rejected: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_and_repairs_11153_after_tools_payload() {
+        assert!(is_after_tools_refusal(
+            400,
+            r#"{"code":11153,"msg":"bad request"}"#
+        ));
+        assert!(is_after_tools_refusal(
+            400,
+            r#"{"error":{"message":"conversation must end with a user message"}}"#
+        ));
+        assert!(!is_after_tools_refusal(
+            500,
+            r#"{"code":11153,"msg":"must end with a user message"}"#
+        ));
+        assert!(!is_after_tools_refusal(
+            400,
+            r#"{"code":11102,"msg":"unauthorized"}"#
+        ));
+
+        let mut body = json!({
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "", "tool_calls": [{ "id": "c1" }] },
+                { "role": "tool", "tool_call_id": "c1", "content": "ok" },
+                { "role": "user", "content": "continue" }
+            ]
+        });
+        assert!(repair_after_tools_payload(&mut body));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[3], json!({ "role": "assistant", "content": "" }));
+        assert_eq!(msgs[4]["role"], "user");
+
+        // Idempotent: second repair must return false (already separated by empty assistant).
+        assert!(!repair_after_tools_payload(&mut body));
+
+        // Plain user message without preceding tool turn must not be modified.
+        let mut normal = json!({ "messages": [{ "role": "user", "content": "hello" }] });
+        assert!(!repair_after_tools_payload(&mut normal));
     }
 }

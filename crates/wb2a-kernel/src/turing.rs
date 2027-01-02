@@ -57,9 +57,52 @@ impl SdkVariant {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct VariantMeta {
-    variant: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SdkVariantStatus {
+    None,
+    Valid(String),
+    Invalid,
+}
+
+struct StrictVariantMarker(String);
+
+impl<'de> Deserialize<'de> for StrictVariantMarker {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MarkerVisitor;
+        impl<'de> serde::de::Visitor<'de> for MarkerVisitor {
+            type Value = StrictVariantMarker;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with a single non-empty string 'variant' field")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "variant" {
+                        if found.is_some() {
+                            return Err(serde::de::Error::duplicate_field("variant"));
+                        }
+                        let raw: String = map.next_value()?;
+                        let trimmed = raw.trim().to_ascii_lowercase();
+                        if trimmed.is_empty() {
+                            return Err(serde::de::Error::custom("empty variant"));
+                        }
+                        found = Some(trimmed);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                found
+                    .map(StrictVariantMarker)
+                    .ok_or_else(|| serde::de::Error::missing_field("variant"))
+            }
+        }
+        deserializer.deserialize_map(MarkerVisitor)
+    }
 }
 
 fn parse_version_tuple(name: &str) -> Vec<u32> {
@@ -81,25 +124,45 @@ fn parse_version_tuple(name: &str) -> Vec<u32> {
     nums
 }
 
-fn read_sdk_variant(dir: &Path) -> Option<String> {
+fn inspect_sdk_variant(dir: &Path) -> SdkVariantStatus {
+    let mut resolved: Option<String> = None;
     for p in [
         dir.join("build").join("Release").join("turing-sdk-variant.json"),
         dir.join("turing-sdk-variant.json"),
     ] {
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return SdkVariantStatus::Invalid,
+            Ok(meta) if !meta.file_type().is_file() => return SdkVariantStatus::Invalid,
+            Ok(_) => {}
+        }
         let Ok(raw) = std::fs::read_to_string(&p) else {
-            continue;
+            return SdkVariantStatus::Invalid;
         };
-        if let Ok(meta) = serde_json::from_str::<VariantMeta>(&raw) {
-            if let Some(v) = meta
-                .variant
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-            {
-                return Some(v);
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let Ok(marker) = serde_json::from_str::<StrictVariantMarker>(clean) else {
+            return SdkVariantStatus::Invalid;
+        };
+        if let Some(ref prev) = resolved {
+            if prev != &marker.0 {
+                return SdkVariantStatus::Invalid;
             }
+        } else {
+            resolved = Some(marker.0);
         }
     }
-    None
+    match resolved {
+        Some(v) => SdkVariantStatus::Valid(v),
+        None => SdkVariantStatus::None,
+    }
+}
+
+fn explicit_variant_allowed(dir: &Path, target: SdkVariant) -> bool {
+    match inspect_sdk_variant(dir) {
+        SdkVariantStatus::None => true,
+        SdkVariantStatus::Valid(v) => v == target.as_str(),
+        SdkVariantStatus::Invalid => false,
+    }
 }
 
 fn list_sorted_version_dirs(parent: &Path, prefix_filter: Option<&str>) -> Vec<PathBuf> {
@@ -351,13 +414,17 @@ pub fn find_sdk_dir_for_variant_with(env: &SdkSearchEnv, variant: SdkVariant) ->
         if !looks_like_sdk(cand, true) {
             continue;
         }
-        let sdk_var = read_sdk_variant(cand);
-        match (variant, sdk_var.as_deref()) {
-            (SdkVariant::Overseas, Some("overseas")) => return Some(cand.clone()),
+        match (variant, inspect_sdk_variant(cand)) {
+            (SdkVariant::Overseas, SdkVariantStatus::Valid(ref v)) if v == "overseas" => {
+                return Some(cand.clone())
+            }
             (SdkVariant::Overseas, _) => continue,
-            (SdkVariant::Domestic, Some("domestic")) => return Some(cand.clone()),
-            (SdkVariant::Domestic, Some("overseas")) => continue,
-            (SdkVariant::Domestic, _) => {
+            (SdkVariant::Domestic, SdkVariantStatus::Valid(ref v)) if v == "domestic" => {
+                return Some(cand.clone())
+            }
+            (SdkVariant::Domestic, SdkVariantStatus::Valid(_))
+            | (SdkVariant::Domestic, SdkVariantStatus::Invalid) => continue,
+            (SdkVariant::Domestic, SdkVariantStatus::None) => {
                 if fallback_unspecified.is_none() {
                     fallback_unspecified = Some(cand.clone());
                 }
@@ -369,12 +436,12 @@ pub fn find_sdk_dir_for_variant_with(env: &SdkSearchEnv, variant: SdkVariant) ->
     }
 
     if let Some(exp) = explicit_root {
-        if looks_like_sdk(&exp, false) {
+        if looks_like_sdk(&exp, false) && explicit_variant_allowed(&exp, variant) {
             return Some(exp);
         }
         for rel in REL_SDK_PATHS {
             let sub = join_rel(&exp, rel);
-            if looks_like_sdk(&sub, false) {
+            if looks_like_sdk(&sub, false) && explicit_variant_allowed(&sub, variant) {
                 return Some(sub);
             }
         }
@@ -534,6 +601,41 @@ pub fn is_valid_device_token(tok: &str) -> bool {
         && tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+#[cfg(any(windows, test))]
+const MINIMAL_WINDOWS_ENV_KEYS: [&str; 17] = [
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "ComSpec",
+    "PATH",
+    "PATHEXT",
+    "WORKBUDDY_TURING_CHANNEL_ID",
+    "WORKBUDDY_TURING_PRODUCT_NAME",
+    "WORKBUDDY_TURING_VERSION",
+    "WORKBUDDY_TURING_TMF_SERVER_URL",
+    "WORKBUDDY_TURING_DRIVES",
+];
+
+#[cfg(any(windows, test))]
+fn select_minimal_windows_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| {
+            MINIMAL_WINDOWS_ENV_KEYS
+                .iter()
+                .any(|allowed| k.eq_ignore_ascii_case(allowed))
+        })
+        .collect()
+}
+
 async fn run_subprocess_helper(
     helper: &Path,
     sdk_dir: Option<&Path>,
@@ -553,6 +655,18 @@ async fn run_subprocess_helper(
                 c
             }
         };
+        #[cfg(windows)]
+        {
+            cmd.env_clear();
+            for (k, v) in select_minimal_windows_env(std::env::vars()) {
+                cmd.env(k, v);
+            }
+            if matches!(rt, NodeRuntime::ElectronAsNode(_)) {
+                cmd.env("ELECTRON_RUN_AS_NODE", "1");
+            }
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.arg(helper)
             .env("WORKBUDDY_TURING_VARIANT", variant.as_str())
             .env_remove("NODE_OPTIONS")
@@ -562,11 +676,6 @@ async fn run_subprocess_helper(
             .kill_on_drop(true);
         if let Some(sdk) = sdk_dir {
             cmd.env("WORKBUDDY_TURING_SDK_DIR", sdk);
-        }
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let Ok(child) = cmd.spawn() else {
             continue;
@@ -997,5 +1106,105 @@ mod tests {
         assert!(looks_like_sdk(&valid_bare, true));
 
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn inspect_sdk_variant_rejects_duplicate_keys_conflicts_and_malformed_markers() {
+        let sandbox =
+            std::env::temp_dir().join(format!("wb2a_var_strict_{}", Uuid::new_v4().simple()));
+        let make_sdk = |name: &str| {
+            let dir = sandbox.join(name);
+            std::fs::create_dir_all(dir.join("build").join("Release")).unwrap();
+            std::fs::write(dir.join("index.cjs"), "// ok").unwrap();
+            std::fs::write(dir.join("turing_sdk.node"), "bin").unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"name":"workbuddy-turing-sdk"}"#).unwrap();
+            dir
+        };
+
+        let none_sdk = make_sdk("none");
+        assert_eq!(inspect_sdk_variant(&none_sdk), SdkVariantStatus::None);
+
+        let bom_ok = make_sdk("bom-ok");
+        std::fs::write(
+            bom_ok.join("turing-sdk-variant.json"),
+            "\u{feff}{\"variant\":\"Domestic\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            bom_ok.join("build").join("Release").join("turing-sdk-variant.json"),
+            r#"{"variant":"domestic"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_sdk_variant(&bom_ok),
+            SdkVariantStatus::Valid("domestic".to_owned())
+        );
+
+        let dup = make_sdk("dup");
+        std::fs::write(
+            dup.join("turing-sdk-variant.json"),
+            r#"{"variant":"domestic","variant":"overseas"}"#,
+        )
+        .unwrap();
+        assert_eq!(inspect_sdk_variant(&dup), SdkVariantStatus::Invalid);
+
+        let conflict = make_sdk("conflict");
+        std::fs::write(conflict.join("turing-sdk-variant.json"), r#"{"variant":"domestic"}"#).unwrap();
+        std::fs::write(
+            conflict.join("build").join("Release").join("turing-sdk-variant.json"),
+            r#"{"variant":"overseas"}"#,
+        )
+        .unwrap();
+        assert_eq!(inspect_sdk_variant(&conflict), SdkVariantStatus::Invalid);
+
+        let bad_dir = make_sdk("marker-dir");
+        std::fs::create_dir_all(bad_dir.join("turing-sdk-variant.json")).unwrap();
+        assert_eq!(inspect_sdk_variant(&bad_dir), SdkVariantStatus::Invalid);
+
+        let empty_env = SdkSearchEnv {
+            explicit_sdk_dir: Some(conflict.to_string_lossy().into_owned()),
+            drives: None,
+            base_dirs: Vec::new(),
+        };
+        assert_eq!(find_sdk_dir_for_variant_with(&empty_env, SdkVariant::Domestic), None);
+        assert_eq!(find_sdk_dir_for_variant_with(&empty_env, SdkVariant::Overseas), None);
+
+        let overseas_sdk = make_sdk("ov-explicit");
+        std::fs::write(
+            overseas_sdk.join("turing-sdk-variant.json"),
+            r#"{"variant":"overseas"}"#,
+        )
+        .unwrap();
+        let ov_env = SdkSearchEnv {
+            explicit_sdk_dir: Some(overseas_sdk.to_string_lossy().into_owned()),
+            drives: None,
+            base_dirs: Vec::new(),
+        };
+        assert_eq!(find_sdk_dir_for_variant_with(&ov_env, SdkVariant::Domestic), None);
+        assert_eq!(
+            find_sdk_dir_for_variant_with(&ov_env, SdkVariant::Overseas).as_deref(),
+            Some(overseas_sdk.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn select_minimal_windows_env_strips_secrets_and_node_options() {
+        let input = vec![
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            ("Path".to_owned(), "C:\\Windows\\System32".to_owned()),
+            ("USERPROFILE".to_owned(), "C:\\Users\\demo".to_owned()),
+            ("WORKBUDDY_TURING_CHANNEL_ID".to_owned(), "109144".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("NODE_OPTIONS".to_owned(), "--inspect".to_owned()),
+            ("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned()),
+        ];
+        let kept = select_minimal_windows_env(input);
+        let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["SystemRoot", "Path", "USERPROFILE", "WORKBUDDY_TURING_CHANNEL_ID"]
+        );
     }
 }
